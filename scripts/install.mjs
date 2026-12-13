@@ -294,6 +294,7 @@ log(`部署目标：${TARGET}`);
 fs.mkdirSync(TARGET, { recursive: true });
 safeRemove(path.join(TARGET, 'dist'), 'dist');
 safeRemove(path.join(TARGET, 'sidecars'), 'sidecars');
+safeRemove(path.join(TARGET, 'assets'), 'assets');
 safeRemove(path.join(TARGET, 'hooks.json'), 'hooks.json');
 safeRemove(path.join(TARGET, 'plugin.json'), 'plugin.json');
 
@@ -303,8 +304,11 @@ copyFile(
   path.join(ROOT, 'sidecars', 'tavern', 'sidecar.json'),
   path.join(TARGET, 'sidecars', 'tavern', 'sidecar.json'),
 );
+if (fs.existsSync(path.join(ROOT, 'assets'))) {
+  copyDirectory(path.join(ROOT, 'assets'), path.join(TARGET, 'assets'));
+}
 copyDirectory(path.join(ROOT, 'dist'), path.join(TARGET, 'dist'));
-log('已部署 plugin.json / hooks.json / sidecars/tavern/sidecar.json / dist/');
+log('已部署 plugin.json / hooks.json / sidecars/tavern/sidecar.json / assets/ / dist/');
 
 /* ------------------------------------------------------------------ *
  * 3. 安装官方 ST + 同步 Bridge 资产
