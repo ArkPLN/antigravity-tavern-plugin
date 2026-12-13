@@ -5,6 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-10b981.svg)](./LICENSE)
+[![Mentioned in Awesome Antigravity Plugins](https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?logo=google&logoColor=white)](https://github.com/biTQ-m/awesome-antigravity-plugins)
 [![Bilibili Overview](https://img.shields.io/badge/Bilibili-Overview%20Video-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
 
 A zero-dependency, compliant bridge plugin that connects **Google Antigravity** to **unmodified official SillyTavern** via the official **ACP protocol** (`agy acp --stdio`).
