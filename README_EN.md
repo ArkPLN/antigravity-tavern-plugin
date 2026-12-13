@@ -2,10 +2,28 @@
 
 [简体中文](./README.md) | **English**
 
+[![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
+[![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache--2.0-10b981.svg)](./LICENSE)
+[![Bilibili Demo](https://img.shields.io/badge/Bilibili-Demo%20Video-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
+
 A zero-dependency, compliant bridge plugin that connects **Google Antigravity** to **unmodified official SillyTavern** via the official **ACP protocol** (`agy acp --stdio`).
 
 > [!NOTE]
 > The plugin control panel and UI extension are currently in Chinese (`UI currently in Chinese`). All core bridge features, SillyTavern compatibility, and cross-platform installers work normally regardless of your locale.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/images/console-usage.png" alt="Dark-blue Console v0.0.3: Token Usage, Cache Hit Rate & Quota" />
+      <br /><sub>Control Panel (v0.0.3) · Token Usage, 81%+ Prefix Cache Hit & Official Quotas</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/console-prompt-tools.png" alt="Dark-blue Console v0.0.3: Prompt Orchestration & Read-Only Tool Prompts" />
+      <br /><sub>Prompt Orchestration & Read-Only Tool Prompts (SKILL.md / Native Skill)</sub>
+    </td>
+  </tr>
+</table>
 
 ## Key Highlights
 

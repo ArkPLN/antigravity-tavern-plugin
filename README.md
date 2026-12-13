@@ -1,6 +1,11 @@
 # Antigravity Tavern Plugin
 
-[English](./README_EN.md)
+[English](./README_EN.md) · [合规与安全声明](#合规与安全声明)
+
+[![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
+[![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache--2.0-10b981.svg)](./LICENSE)
+[![B站演示视频](https://img.shields.io/badge/Bilibili-%E5%AE%9E%E6%9C%BA%E6%BC%94%E7%A4%BA%E8%A7%86%E9%A2%91-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
 
 通过官方标准 **ACP 协议**（`agy acp --stdio`），将 Google Antigravity 无缝接入**原版 SillyTavern** 的零依赖合规桥接插件。
 
@@ -13,6 +18,18 @@
 - **三端一键部署**：支持 Windows、Linux / WSL2、Docker / NAS 一行命令安装，覆盖桌面 Aux Pane、本机大屏浏览器与局域网/手机访问。
 - **开箱即用**：装完默认走 **ACP 模式**，接口自动配置并连接，只需在酒馆内点一次「网页登录」即可开始对话。
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/images/console-usage.png" alt="深色亮蓝控制台 v0.0.3：Token 用量、缓存命中率与官方配额" />
+      <br /><sub>深色亮蓝控制台（v0.0.3）· Token 用量、81%+ 前缀缓存命中与官方配额</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/images/console-prompt-tools.png" alt="深色亮蓝控制台 v0.0.3：提示词编排与按需工具提示词库" />
+      <br /><sub>提示词编排 & 按需工具提示词（read_file）· 支持 SKILL.md 与原生 Skill</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -131,7 +148,8 @@ bash /tmp/docker-setup.sh status                              # 查看运行状�
 > - `agy` CLI 的登录态与 Antigravity 桌面端相互独立，即使在桌面端侧边栏内首次使用，也需点一次「网页登录」，授权后会持久保存。
 > - 若新账号提示**资格核验**，按浏览器页面指引完成验证或更换可用个人账号即可。
 
-### 日常如何运行、启停与查看地址
+<details>
+<summary>展开查看：日常如何运行、启停与查看访问地址</summary>
 
 - **Windows**：
   - 独立安装（菜单选 `1`）：直接双击桌面的 **`启动酒馆.bat`**，保持命令行窗口开启，浏览器打开窗口打印的地址即可；关闭窗口即停止服务。
@@ -146,7 +164,10 @@ bash /tmp/docker-setup.sh status                              # 查看运行状�
 - **Docker / NAS**：
   - 安装完成后容器已在后台常驻运行，浏览器直接访问 `http://<NAS或服务器IP>:<端口>/`（忘记地址、暂停切回官方镜像或重新开启时，SSH 进终端在**任意目录**重新粘贴上方 Docker 一键命令弹出菜单，选 **`5` 查看状态与访问地址**、**`2` 暂停**、**`1` 开启**）。
 
-### 如何更新已部署版本
+</details>
+
+<details>
+<summary>展开查看：如何更新已部署版本（保留角色卡、聊天记录与登录态）</summary>
 
 无需卸载重装，不会影响角色卡、聊天记录、端口设置或 Google 登录态。**不用找安装目录，打开对应终端在任意目录直接复制执行即可**：
 
@@ -168,6 +189,8 @@ bash /tmp/docker-setup.sh status                              # 查看运行状�
   curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o /tmp/docker-setup.sh && bash /tmp/docker-setup.sh update
   ```
   （如需顺便拉取最新官方 SillyTavern 基础镜像，在末尾追加 `--pull`；或执行 `bash /tmp/docker-setup.sh` 进菜单后输入 **`3`** 回车）
+
+</details>
 
 ---
 
@@ -230,6 +253,28 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 ## 控制台与提示词编排（v0.0.2 / v0.0.3）
 
+![酒馆底部 ACP 状态栏胶囊](./docs/images/statusbar.png)
+
+<table>
+  <tr>
+    <td width="66%" valign="top">
+      <b>酒馆底部状态栏胶囊一览：</b>
+      <ul>
+        <li><b>ACP 模式</b>：实时显示当前桥接引擎与在线状态（绿灯即就绪）。</li>
+        <li><b>模型与思考强度下拉框</b>：直切当前账号可用的全系模型与思考档位（Gemini 4 系列、Orchestrator、Claude 5.5 等）。</li>
+        <li><b>上下文 % / 缓存 %</b>：实时监控有状态会话的上下文占用与隐式前缀缓存命中率。</li>
+        <li><b>G5h / G周</b>：实时显示官方 5 小时与每周剩余配额，免切窗口。</li>
+        <li><b>✨ 换新会话 / 距上轮</b>：查看距上轮发言耗时（判断缓存保鲜度），长对话一键切新会话。</li>
+        <li><b>控制台 / 收起</b>：呼出 5 页签深色亮蓝控制台，或一键收起状态栏让出屏幕空间。</li>
+      </ul>
+    </td>
+    <td align="center" width="34%" valign="top">
+      <img src="./docs/images/model-dropdown.png" alt="模型与思考强度切换下拉菜单" width="230" />
+      <br /><sub>全系模型与思考强度一键切换</sub>
+    </td>
+  </tr>
+</table>
+
 点击酒馆状态栏右侧的 **「用量与控制台」** 即可打开全新深色亮蓝风格控制台（支持侧边收起与展开、自动记忆上次页签及再点状态栏按钮直接关闭），包含 5 个页签：
 
 | 页签 | 核心能力 |
@@ -239,6 +284,9 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 | **控制中心** | 网页登录 / 切换账号、**会话保鲜策略**（常规增量 / 大改自动洗白 / 每轮无状态）、服务与局域网访问开关 |
 | **提示词编排** | 仅 ACP 模式生效：三层提示词可视化编辑 + Raw 原文双模式、单对话独立定制，以及 **v0.0.3 新增**的工具提示词库（支持 `SKILL.md` / 原生 Skill 模式） |
 | **诊断日志** | 查看并一键复制桥接与 ACP 运行诊断日志（绝不记录任何提示词或对话正文） |
+
+<details>
+<summary>展开查看：三层提示词编排、单对话定制与工具提示词库（v0.0.3）详解</summary>
 
 ### 三层提示词各司其职
 
@@ -264,9 +312,12 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 - **强制读取 / 按需读取切换**：默认 **「强制读取」**（会话首次未读时必先读完全文，已读不重读）；切为 **「按需读取」** 则仅在剧情相关时触发读取。
 - **只读导入与宏展开**：支持一键读取酒馆当前活跃预设、上传预设 JSON 勾选导入及手动新建，全程绝不修改酒馆原预设；发消息前在内存中静默展开 `{{char}}` / `{{user}}` 等酒馆宏并按哈希增量同步，内容无变化时零网络请求、零写盘。
 
+</details>
+
 ---
 
-## 使用注意事项
+<details>
+<summary>展开查看：使用注意事项（缓存保鲜、长对话换新会话、局域网安全访问）</summary>
 
 1. **长对话切勿中途切换思考强度（Effort）**：切换思考强度会破坏服务端隐式前缀缓存，导致整段历史全量重算、显著增加配额消耗与延迟。建议在开新档或对话初期固定配置。
 2. **合理安排三层提示词的修改时机**：`AGENTS.md` 位于最前排，对话中途改动会使前缀缓存重新计算，推荐开新对话前定好；`systemPrompt` 修改后需「换新会话」才会对已有对话生效；对话中途想临时补充约束且不想破坏缓存，请使用「尾部提醒」。
@@ -280,9 +331,12 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
    - **安全提醒**：放开局域网监听后（SillyTavern 1.19+ 默认 `whitelistMode: true`，浏览器遇 403 时请把信任设备 IP 加入 `whitelist`），请务必开启 `basicAuthMode` 密码或配合反向代理 / 防火墙控制访问，**不要为了省事在不可信网络中关闭安全开关**。
 5. **预设与提示词需自行准备**：本插件仅负责协议桥接，不内置任何破限提示词或酒馆预设；不同预设的实际表现与适配度存在差异，请自行寻找合适的酒馆预设按需测试使用。
 
----
+</details>
 
-## 信息收集说明与第三方请求域名披露
+<details>
+<summary>展开查看：隐私声明、第三方请求域名披露与本地开发验证命令</summary>
+
+### 信息收集说明与第三方请求域名披露
 
 **信息收集说明**：本插件不进行任何形式的信息收集、遥测或数据上报，所有对话、配置与统计记录均仅存储于用户本地设备。
 
@@ -292,7 +346,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 **一键安装脚本**（仅部署阶段按需访问）：github.com、raw.githubusercontent.com、api.github.com（获取本仓库、SillyTavern 与 Git）；antigravity.google（安装官方 agy CLI）；nodejs.org、deb.nodesource.com（环境缺失时补装 Node.js）。
 
-## 开发与验证
+### 开发与验证
 
 ```bash
 npm run typecheck       # TypeScript 严格类型检查
@@ -300,6 +354,8 @@ npm run build           # 类型检查 + 6 路 esbuild 打包 + node:* 依赖纯
 npm test                # 隔离单测（运行于 os.tmpdir()，不触碰真实运行目录）
 agy plugin validate .   # 官方插件清单与 hooks 校验
 ```
+
+</details>
 
 ---
 
