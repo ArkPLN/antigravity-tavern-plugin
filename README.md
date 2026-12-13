@@ -1,5 +1,7 @@
 # Antigravity Tavern Plugin
 
+[English](./README_EN.md)
+
 通过官方标准 **ACP 协议**（`agy acp --stdio`），将 Google Antigravity 无缝接入**原版 SillyTavern** 的零依赖合规桥接插件。
 
 - **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、3ms 实时打断、1M 超长上下文直发~~别这么做~~、90%+ 隐式前缀缓存命中。
