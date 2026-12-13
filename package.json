@@ -3,6 +3,7 @@
   "version": "0.0.3",
   "private": true,
   "type": "module",
+  "license": "Apache-2.0",
   "description": "Host official SillyTavern inside Antigravity Aux Pane with compliant one-way human trigger.",
   "engines": {
     "node": ">=20.0.0"
