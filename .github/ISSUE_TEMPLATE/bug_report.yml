@@ -1,0 +1,72 @@
+name: 问题反馈（Bug Report）
+description: 反馈安装失败、连接异常、酒馆报错或功能缺陷
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交日志前请务必**脱敏处理**，切勿包含个人 Google 账号邮箱、Cookie、OAuth Token、授权码或 `bridgeSecret`。
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows 11 / Windows 10
+        - Linux（Ubuntu / Debian / CentOS 等）
+        - WSL2
+        - Docker / NAS（群晖 / 飞牛 FnOS / Unraid 等）
+        - macOS
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署形态
+      options:
+        - Windows 一键独立安装（Headless CLI + 独立酒馆）
+        - Windows 接入现有 SillyTavern
+        - Windows Antigravity 桌面端（Aux Pane 内嵌）
+        - Linux / WSL2 无头部署
+        - Docker / NAS 部署
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本与环境版本
+      description: 可在控制台右上角或 `package.json` 查看插件版本
+      placeholder: 例如：插件 v0.0.3 / Node v20.x / agy 1.5.x
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 请按顺序描述触发问题前的操作
+      placeholder: |
+        1. 运行一键安装命令并选择菜单第 X 项
+        2. 在酒馆内点击「网页登录」
+        3. 发送消息后出现……
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: 预期行为与实际表现
+      description: 简述原本预期发生什么，以及实际发生了什么
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关报错日志（请先脱敏）
+      description: 可粘贴终端报错或控制台诊断日志（再次确认无凭据/Token 泄露）
+      render: text
+    validations:
+      required: false
