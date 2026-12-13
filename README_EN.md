@@ -5,12 +5,13 @@
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-10b981.svg)](./LICENSE)
-[![Bilibili Demo](https://img.shields.io/badge/Bilibili-Demo%20Video-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
+[![Bilibili Overview](https://img.shields.io/badge/Bilibili-Overview%20Video-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
 
 A zero-dependency, compliant bridge plugin that connects **Google Antigravity** to **unmodified official SillyTavern** via the official **ACP protocol** (`agy acp --stdio`).
 
 > [!NOTE]
-> The plugin control panel and UI extension are currently in Chinese (`UI currently in Chinese`). All core bridge features, SillyTavern compatibility, and cross-platform installers work normally regardless of your locale.
+> - **UI Language**: The plugin control panel and UI extension are currently in Chinese (`UI currently in Chinese`). All core bridge features and cross-platform installers work normally regardless of your locale.
+> - **Known Compatibility Note**: The underlying ACP protocol does not accept third-party synthetic tool-call results. Presets or extensions that rewrite user input or World Info into API-only tool-call result blocks (such as certain community presets like 小猫之神 / 双马尾) are incompatible; use standard text-assembled presets instead.
 
 <table>
   <tr>

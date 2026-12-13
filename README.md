@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache--2.0-10b981.svg)](./LICENSE)
-[![B站演示视频](https://img.shields.io/badge/Bilibili-%E5%AE%9E%E6%9C%BA%E6%BC%94%E7%A4%BA%E8%A7%86%E9%A2%91-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
+[![B站功能介绍](https://img.shields.io/badge/Bilibili-%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D%E8%A7%86%E9%A2%91-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
 
 通过官方标准 **ACP 协议**（`agy acp --stdio`），将 Google Antigravity 无缝接入**原版 SillyTavern** 的零依赖合规桥接插件。
 
@@ -30,6 +30,9 @@
     </td>
   </tr>
 </table>
+
+> [!NOTE]
+> **已知兼容性提示**：ACP 协议底层不接受第三方工具调用结果，因此与**小猫之神、双马尾**等会将用户输入、世界书改写为「工具调用结果」的插件或预设存在冲突（此类写法仅兼容直连 API，使用本插件请选用常规文本拼装预设）。
 
 ---
 
@@ -329,7 +332,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
      - **无头模式命令行**：启动时传入 `--host 0.0.0.0`（或设置环境变量 `AGY_TAVERN_ST_HOST=0.0.0.0`）；
      - **手动改配置文件**：直接修改托管目录下的 `config.yaml`（设置 `listen: true`、`listenAddress.ipv4: 0.0.0.0`，插件后续启动不会覆盖你的修改），或在 `<PLUGIN_DATA>/bridge-config.json` 中显式配置 `"stHost": "0.0.0.0"` 后重启服务。
    - **安全提醒**：放开局域网监听后（SillyTavern 1.19+ 默认 `whitelistMode: true`，浏览器遇 403 时请把信任设备 IP 加入 `whitelist`），请务必开启 `basicAuthMode` 密码或配合反向代理 / 防火墙控制访问，**不要为了省事在不可信网络中关闭安全开关**。
-5. **预设与提示词需自行准备**：本插件仅负责协议桥接，不内置任何破限提示词或酒馆预设；不同预设的实际表现与适配度存在差异，请自行寻找合适的酒馆预设按需测试使用。
+5. **预设与提示词需自行准备（注意 ACP 兼容性）**：本插件仅负责协议桥接，不内置任何破限提示词或酒馆预设；不同预设的实际表现与适配度存在差异，请自行寻找合适的酒馆预设按需测试使用。注意：ACP 底层不接受第三方工具调用结果，因此与小猫之神、双马尾等将消息/世界书改写为工具调用结果的插件或预设冲突。
 
 </details>
 
