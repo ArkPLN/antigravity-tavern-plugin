@@ -69,27 +69,43 @@ function syncJsonManifestVersion(relativeFile, version) {
   return true;
 }
 
+const onlyRemoteNode = process.argv.includes('--only-remote-node');
+const skipTypecheck = process.argv.includes('--skip-typecheck');
 const PLUGIN_VERSION = readPackageVersion();
+const gitHead = fs.existsSync(path.join(ROOT, '.git'))
+  ? spawnSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    })
+  : null;
+const envCommitRaw = typeof process.env.AGY_PLUGIN_COMMIT === 'string'
+  ? process.env.AGY_PLUGIN_COMMIT.trim()
+  : '';
+const envCommit = /^[0-9a-f]{7,40}$/i.test(envCommitRaw) ? envCommitRaw.slice(0, 7) : '';
+const PLUGIN_COMMIT = (gitHead?.status === 0 ? gitHead.stdout.trim() : '') || envCommit;
 log(`插件版本真相源（package.json）：v${PLUGIN_VERSION}`);
-syncJsonManifestVersion('plugin.json', PLUGIN_VERSION);
-syncJsonManifestVersion('src/st-ui-extension/manifest.json', PLUGIN_VERSION);
+if (!onlyRemoteNode) {
+  syncJsonManifestVersion('plugin.json', PLUGIN_VERSION);
+  syncJsonManifestVersion('src/st-ui-extension/manifest.json', PLUGIN_VERSION);
+}
 
 /* ------------------------------------------------------------------ *
  * 1. 类型检查
  * ------------------------------------------------------------------ */
 
-const tscBin = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
-if (!fs.existsSync(tscBin)) {
-  fail(`未找到 TypeScript：${tscBin}，请先运行 npm install。`);
-}
+if (!skipTypecheck) {
+  const tscBin = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
+  if (!fs.existsSync(tscBin)) {
+    fail(`未找到 TypeScript：${tscBin}，请先运行 npm install。`);
+  }
 
-log('tsc --noEmit …');
-const tsc = spawnSync(process.execPath, [tscBin, '--noEmit'], {
-  cwd: ROOT,
-  stdio: 'inherit',
-});
-if (tsc.status !== 0) {
-  fail(`类型检查失败（exit ${String(tsc.status)}）。`);
+  log('tsc --noEmit …');
+  const tsc = spawnSync(process.execPath, [tscBin, '--noEmit'], {
+    cwd: ROOT,
+    stdio: 'inherit',
+  });
+  if (tsc.status !== 0) {
+    fail(`类型检查失败（exit ${String(tsc.status)}）。`);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -148,6 +164,13 @@ const ENTRIES = [
     format: 'esm',
   },
   {
+    name: 'remote-node',
+    entry: 'src/remote-node/index.ts',
+    outfile: 'dist/remote-node/index.mjs',
+    platform: 'node',
+    format: 'esm',
+  },
+  {
     name: 'st-ui-extension',
     entry: 'src/st-ui-extension/index.ts',
     outfile: 'dist/st-ui-extension/index.js',
@@ -157,7 +180,8 @@ const ENTRIES = [
   },
 ];
 
-for (const entry of ENTRIES) {
+const selectedEntries = onlyRemoteNode ? ENTRIES.filter(entry => entry.name === 'remote-node') : ENTRIES;
+for (const entry of selectedEntries) {
   if (!fs.existsSync(path.join(ROOT, entry.entry))) {
     fail(`必需入口缺失：${entry.entry}`);
   }
@@ -167,9 +191,9 @@ for (const entry of ENTRIES) {
  * 3. 打包
  * ------------------------------------------------------------------ */
 
-fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
+if (!onlyRemoteNode) fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
 
-for (const entry of ENTRIES) {
+for (const entry of selectedEntries) {
   const absoluteEntry = path.join(ROOT, entry.entry);
   const outfile = path.join(ROOT, entry.outfile);
 
@@ -198,6 +222,7 @@ for (const entry of ENTRIES) {
     define: {
       'process.env.NODE_ENV': '"production"',
       __AGY_PLUGIN_VERSION__: JSON.stringify(PLUGIN_VERSION),
+      __AGY_PLUGIN_COMMIT__: JSON.stringify(PLUGIN_COMMIT),
     },
   });
 
@@ -209,15 +234,17 @@ for (const entry of ENTRIES) {
  * 4. UI 扩展静态资产
  * ------------------------------------------------------------------ */
 
-const uiDistDir = path.join(ROOT, 'dist', 'st-ui-extension');
-const uiSourceDir = path.join(ROOT, 'src', 'st-ui-extension');
-for (const file of ['manifest.json', 'style.css']) {
-  const source = path.join(uiSourceDir, file);
-  if (!fs.existsSync(source)) fail(`缺少 UI 扩展静态资产：${source}`);
-  fs.copyFileSync(source, path.join(uiDistDir, file));
-  log(
-    `复制 UI 资产：dist/st-ui-extension/${file}（${(fs.statSync(source).size / 1024).toFixed(1)} KB）`,
-  );
+if (!onlyRemoteNode) {
+  const uiDistDir = path.join(ROOT, 'dist', 'st-ui-extension');
+  const uiSourceDir = path.join(ROOT, 'src', 'st-ui-extension');
+  for (const file of ['manifest.json', 'style.css']) {
+    const source = path.join(uiSourceDir, file);
+    if (!fs.existsSync(source)) fail(`缺少 UI 扩展静态资产：${source}`);
+    fs.copyFileSync(source, path.join(uiDistDir, file));
+    log(
+      `复制 UI 资产：dist/st-ui-extension/${file}（${(fs.statSync(source).size / 1024).toFixed(1)} KB）`,
+    );
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -244,9 +271,12 @@ function assertNodeOnlyImports(relativeFile) {
   );
 }
 
-assertNodeOnlyImports('dist/hooks/pre-invocation.mjs');
-assertNodeOnlyImports('dist/hooks/stop.mjs');
-assertNodeOnlyImports('dist/hooks/pre-tool-use.mjs');
-assertNodeOnlyImports('dist/st-server-plugin/index.mjs');
+if (!onlyRemoteNode) {
+  assertNodeOnlyImports('dist/hooks/pre-invocation.mjs');
+  assertNodeOnlyImports('dist/hooks/stop.mjs');
+  assertNodeOnlyImports('dist/hooks/pre-tool-use.mjs');
+  assertNodeOnlyImports('dist/st-server-plugin/index.mjs');
+}
+assertNodeOnlyImports('dist/remote-node/index.mjs');
 
 log('全部构建通过。');

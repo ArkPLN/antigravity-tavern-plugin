@@ -104,14 +104,30 @@ function resolveInitialCustomSystemPromptAppend(
 /** 会话记录文件名（位于 `<dataDir>/acp-sessions.json`）。 */
 export const ACP_SESSIONS_FILE_NAME = 'acp-sessions.json';
 
-/** 会话记录文件结构版本号。 */
-export const ACP_SESSIONS_STORE_VERSION = 1;
+/** 会话记录文件结构版本号（v2 支持按 `nodeId` 隔离 `sessionsByNode`，同时镜像顶层 `sessions`）。 */
+export const ACP_SESSIONS_STORE_VERSION = 2;
+
+/** 默认本地节点 ID（与 `src/shared/remote-node-protocol.ts` 的 `LOCAL_NODE_ID` 同口径）。 */
+export const DEFAULT_ACP_SESSION_NODE_ID = 'local';
 
 /** 全局默认模型（与官方默认值一致）。 */
 export const DEFAULT_ACP_MODEL_ID = 'gemini-4-neon-high';
 
 /** `stChatKey` 的长度上限（防御异常超长键撑爆记录文件）。 */
 const CHAT_KEY_MAX_LENGTH = 256;
+
+/** `nodeId` 的合法形状（安全短 ID，绝不含控制字符或空白）。 */
+const SESSION_NODE_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** 归一化会话归属 `nodeId`：非法或空值一律回落 `'local'`。 */
+export function normalizeAcpSessionNodeId(raw: unknown): string {
+  if (typeof raw !== 'string') return DEFAULT_ACP_SESSION_NODE_ID;
+  const value = raw.trim();
+  if (!value || value === '__active__' || value === '__all__') {
+    return DEFAULT_ACP_SESSION_NODE_ID;
+  }
+  return SESSION_NODE_ID_PATTERN.test(value) ? value : DEFAULT_ACP_SESSION_NODE_ID;
+}
 
 /** 会话标题长度上限。 */
 const SESSION_TITLE_MAX_LENGTH = 120;
@@ -151,14 +167,184 @@ function normalizeSessionRecord(raw: unknown): AcpSessionRecord | null {
   };
 }
 
+/** 从磁盘无损读取 `acp-sessions.json`（兼容 v1 顶层 `sessions` 与 v2 `sessionsByNode`）。 */
+export function readAcpSessionStoreSync(sessionsFile: string): {
+  version: number;
+  selectedModel: string;
+  sessionsByNode: Record<string, Record<string, AcpSessionRecord>>;
+  corrupted: boolean;
+} {
+  const empty = {
+    version: 1,
+    selectedModel: '',
+    sessionsByNode: {} as Record<string, Record<string, AcpSessionRecord>>,
+    corrupted: false,
+  };
+  let raw: string;
+  try {
+    raw = fs.readFileSync(sessionsFile, 'utf8');
+  } catch {
+    return empty;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ...empty, corrupted: true };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return empty;
+  }
+  const store = parsed as Record<string, unknown>;
+  const rawVersion = Number(store.version);
+  const version = Number.isFinite(rawVersion) && rawVersion >= 1 ? Math.trunc(rawVersion) : 1;
+  const selectedModel = normalizeAcpModelId(store.selectedModel);
+  const sessionsByNode: Record<string, Record<string, AcpSessionRecord>> = {};
+
+  const mergeBucket = (nodeId: string, rawBucket: unknown): void => {
+    if (!rawBucket || typeof rawBucket !== 'object' || Array.isArray(rawBucket)) return;
+    const bucket = sessionsByNode[nodeId] ?? (sessionsByNode[nodeId] = {});
+    for (const [rawKey, rawRecord] of Object.entries(rawBucket as Record<string, unknown>)) {
+      const key = normalizeAcpChatKey(rawKey);
+      if (!key) continue;
+      const record = normalizeSessionRecord(rawRecord);
+      if (!record) continue;
+      bucket[key] = record;
+    }
+  };
+
+  // 先加载 v2 `sessionsByNode`（各节点隔离桶）。
+  if (
+    store.sessionsByNode &&
+    typeof store.sessionsByNode === 'object' &&
+    !Array.isArray(store.sessionsByNode)
+  ) {
+    for (const [rawNodeId, rawBucket] of Object.entries(
+      store.sessionsByNode as Record<string, unknown>,
+    )) {
+      const nodeId = normalizeAcpSessionNodeId(rawNodeId);
+      mergeBucket(nodeId, rawBucket);
+    }
+  }
+
+  // 再无损合并 v1 顶层 `sessions` 到 `'local'` 桶（仅补齐 `sessionsByNode['local']` 缺失的键）。
+  if (store.sessions && typeof store.sessions === 'object' && !Array.isArray(store.sessions)) {
+    const localBucket =
+      sessionsByNode[DEFAULT_ACP_SESSION_NODE_ID] ??
+      (sessionsByNode[DEFAULT_ACP_SESSION_NODE_ID] = {});
+    for (const [rawKey, rawRecord] of Object.entries(store.sessions as Record<string, unknown>)) {
+      const key = normalizeAcpChatKey(rawKey);
+      if (!key || Object.prototype.hasOwnProperty.call(localBucket, key)) continue;
+      const record = normalizeSessionRecord(rawRecord);
+      if (!record) continue;
+      localBucket[key] = record;
+    }
+  }
+
+  return { version, selectedModel, sessionsByNode, corrupted: false };
+}
+
+/**
+ * 原子合并并写入单个运行节点的会话桶到 `acp-sessions.json`：
+ * - 先回读磁盘其它节点的桶并原样保留，杜绝本地管理器与远端客户端互相覆盖；
+ * - 始终将 `sessionsByNode['local']` 镜像到顶层 `sessions`，保证旧读取器与既有单测 100% 兼容；
+ * - 仅存在本地单节点且尚未升级为 v2 时保持 `version: 1`，一旦出现任意远端节点桶或已为 v2 即写 `version: 2`。
+ */
+export function writeAcpSessionNodeBucketSync(
+  sessionsFile: string,
+  options: {
+    nodeId: string;
+    sessions: ReadonlyMap<string, AcpSessionRecord>;
+    selectedModel?: string;
+    logger?: AcpLogger;
+  },
+): void {
+  const nodeId = normalizeAcpSessionNodeId(options.nodeId);
+  const existing = readAcpSessionStoreSync(sessionsFile);
+  const mergedByNode: Record<string, Record<string, AcpSessionRecord>> = {};
+
+  for (const [existingNodeId, bucket] of Object.entries(existing.sessionsByNode)) {
+    if (existingNodeId === nodeId) continue;
+    const sortedBucket: Record<string, AcpSessionRecord> = {};
+    for (const key of Object.keys(bucket).sort()) {
+      const rec = bucket[key];
+      if (rec) sortedBucket[key] = rec;
+    }
+    if (existingNodeId === DEFAULT_ACP_SESSION_NODE_ID || Object.keys(sortedBucket).length > 0) {
+      mergedByNode[existingNodeId] = sortedBucket;
+    }
+  }
+
+  const ownBucket: Record<string, AcpSessionRecord> = {};
+  for (const key of Array.from(options.sessions.keys()).sort()) {
+    const rec = options.sessions.get(key);
+    if (rec) ownBucket[key] = rec;
+  }
+  if (nodeId === DEFAULT_ACP_SESSION_NODE_ID || Object.keys(ownBucket).length > 0) {
+    mergedByNode[nodeId] = ownBucket;
+  }
+  if (!mergedByNode[DEFAULT_ACP_SESSION_NODE_ID]) {
+    mergedByNode[DEFAULT_ACP_SESSION_NODE_ID] = {};
+  }
+
+  const sortedByNode: Record<string, Record<string, AcpSessionRecord>> = {};
+  for (const id of Object.keys(mergedByNode).sort()) {
+    sortedByNode[id] = mergedByNode[id]!;
+  }
+
+  const hasRemoteNodes = Object.keys(sortedByNode).some(
+    (id) => id !== DEFAULT_ACP_SESSION_NODE_ID && Object.keys(sortedByNode[id] ?? {}).length > 0,
+  );
+  const effectiveVersion =
+    hasRemoteNodes || nodeId !== DEFAULT_ACP_SESSION_NODE_ID || existing.version >= 2
+      ? ACP_SESSIONS_STORE_VERSION
+      : 1;
+
+  const selectedModel =
+    normalizeAcpModelId(options.selectedModel) ||
+    existing.selectedModel ||
+    DEFAULT_ACP_MODEL_ID;
+
+  const data: AcpSessionStoreData = {
+    version: effectiveVersion,
+    updatedAt: Date.now(),
+    selectedModel,
+    sessions: { ...sortedByNode[DEFAULT_ACP_SESSION_NODE_ID] },
+    sessionsByNode: sortedByNode,
+  };
+
+  const tempPath = `${sessionsFile}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(16)
+    .slice(2, 8)}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(sessionsFile), { recursive: true });
+    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.renameSync(tempPath, sessionsFile);
+  } catch (error) {
+    try {
+      fs.copyFileSync(tempPath, sessionsFile);
+      options.logger?.('debug', '会话记录已用 copy fallback 写入 code=' + describeErrorCode(error));
+    } catch {
+      options.logger?.('warn', '会话记录写入失败 code=' + describeErrorCode(error));
+    }
+  } finally {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // 忽略。
+    }
+  }
+}
+
 /**
  * ACP 会话管理器。
  *
- * 持久化：`<dataDir>/acp-sessions.json`（临时文件 + rename 原子写入）。
+ * 持久化：`<dataDir>/acp-sessions.json`（临时文件 + rename 原子写入，按 `nodeId` 隔离）。
  */
 export class AcpSessionManager {
   private readonly dataDir: string;
   private readonly sessionsFile: string;
+  private readonly nodeId: string;
   private readonly workspaceDir: string;
   /** 自定义 systemPrompt 追加（护栏永远由 compose 强制前置，绝不存完整拼接结果）。 */
   private customSystemPromptAppend: string;
@@ -187,6 +373,7 @@ export class AcpSessionManager {
     }
     this.dataDir = path.resolve(dataDir);
     this.sessionsFile = path.join(this.dataDir, ACP_SESSIONS_FILE_NAME);
+    this.nodeId = normalizeAcpSessionNodeId(options?.nodeId);
     this.logger =
       typeof options?.logger === 'function' ? options.logger : createDefaultAcpLogger();
     this.customSystemPromptAppend = resolveInitialCustomSystemPromptAppend(options);
@@ -202,72 +389,35 @@ export class AcpSessionManager {
     this.loadStore();
   }
 
+  /** 当前会话管理器归属的运行节点 ID（缺省 `'local'`）。 */
+  getNodeId(): string {
+    return this.nodeId;
+  }
+
   /* ---------------- 持久化 ---------------- */
 
   private loadStore(): void {
-    let raw: string;
-    try {
-      raw = fs.readFileSync(this.sessionsFile, 'utf8');
-    } catch {
-      return;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
+    const store = readAcpSessionStoreSync(this.sessionsFile);
+    if (store.corrupted) {
       this.log('warn', '会话记录文件损坏，已按空记录启动');
       return;
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-    const store = parsed as Record<string, unknown>;
-    const selectedModel = normalizeAcpModelId(store.selectedModel);
-    if (selectedModel) this.selectedModel = selectedModel;
-    const sessions = store.sessions;
-    if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) return;
-    for (const [rawKey, rawRecord] of Object.entries(sessions as Record<string, unknown>)) {
-      const key = normalizeAcpChatKey(rawKey);
-      if (!key) continue;
-      const record = normalizeSessionRecord(rawRecord);
-      if (!record) continue;
+    if (store.selectedModel) this.selectedModel = store.selectedModel;
+    const ownBucket = store.sessionsByNode[this.nodeId];
+    if (!ownBucket) return;
+    for (const [key, record] of Object.entries(ownBucket)) {
       this.sessions.set(key, record);
     }
   }
 
-  /** 原子写入：先写临时文件再 rename，杜绝半截 JSON。 */
+  /** 原子写入：先回读并保留其它节点桶，再写临时文件并 rename，杜绝半截 JSON 或跨节点覆盖。 */
   private persist(): void {
-    const data: AcpSessionStoreData = {
-      version: ACP_SESSIONS_STORE_VERSION,
-      updatedAt: Date.now(),
+    writeAcpSessionNodeBucketSync(this.sessionsFile, {
+      nodeId: this.nodeId,
+      sessions: this.sessions,
       selectedModel: this.selectedModel,
-      sessions: {},
-    };
-    for (const key of Array.from(this.sessions.keys()).sort()) {
-      const record = this.sessions.get(key);
-      if (record) data.sessions[key] = record;
-    }
-    // 唯一临时文件名：同一进程内串行覆盖，绝不残留半截 JSON。
-    const tempPath = `${this.sessionsFile}.${process.pid}.tmp`;
-    try {
-      fs.mkdirSync(this.dataDir, { recursive: true });
-      fs.writeFileSync(tempPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-      fs.renameSync(tempPath, this.sessionsFile);
-    } catch (error) {
-      // Windows 上目标文件被杀毒 / 索引服务短暂占用时 rename 会失败：
-      // 退化为「同目录 copyFileSync 覆盖」同样保证不会写出半截内容。
-      try {
-        fs.copyFileSync(tempPath, this.sessionsFile);
-        this.log('debug', '会话记录已用 copy fallback 写入 code=' + describeErrorCode(error));
-      } catch {
-        this.log('warn', '会话记录写入失败 code=' + describeErrorCode(error));
-      }
-    } finally {
-      // 无论成功失败都清理临时文件（copy fallback 后同样必须删除）。
-      try {
-        fs.rmSync(tempPath, { force: true });
-      } catch {
-        // 忽略。
-      }
-    }
+      logger: this.logger,
+    });
   }
 
   /* ---------------- 会话生命周期 ---------------- */

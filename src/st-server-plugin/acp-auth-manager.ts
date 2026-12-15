@@ -285,6 +285,7 @@ export const ACP_AUTH_MESSAGES = Object.freeze({
    * 红线：零禁用方向词、零「已代你同意」暗示；只如实说明「已登录但暂未读到邮箱」，
    * 并给出人类可自行决定是否执行的操作建议。
    */
+  accountOnboardingRequired: '请在节点终端运行 agy 完成首次引导后再登录。',
   accountOnboardingNoEmail:
     '官方 CLI 尚未完成首次终端引导，当前已正常登录但暂未读到邮箱；如需显示邮箱，可按需运行一次 agy 完成引导。',
 });
@@ -1472,6 +1473,8 @@ export interface AcpAuthChangedOutcome {
 
 /** AcpAuthManager 的构造选项。 */
 export interface AcpAuthManagerOptions {
+  workspaceDir?: string;
+  onboardingMeansSignedOut?: boolean;
   /** 插件数据目录（bridge-config.json 所在目录）。 */
   pluginDataDir: string;
   /** 日志出口（缺省静默；只允许脱敏字符串）。 */
@@ -1530,6 +1533,8 @@ export interface AcpAuthManagerOptions {
  * 幂等：dispose() 后所有动作都收敛为脱敏失败响应，绝不抛错。
  */
 export class AcpAuthManager {
+  private readonly workspaceDir?: string;
+  private readonly onboardingMeansSignedOut: boolean;
   private readonly pluginDataDir: string;
   private readonly logger: (message: string) => void;
   private readonly clock: () => number;
@@ -1588,6 +1593,8 @@ export class AcpAuthManager {
     if (!options || !options.pluginDataDir) {
       throw new TypeError('AcpAuthManager 需要合法的 pluginDataDir');
     }
+    this.workspaceDir = options.workspaceDir;
+    this.onboardingMeansSignedOut = options.onboardingMeansSignedOut === true;
     this.pluginDataDir = String(options.pluginDataDir).trim();
     this.logger = typeof options.logger === 'function' ? options.logger : () => {};
     this.clock = typeof options.now === 'function' ? options.now : () => Date.now();
@@ -1647,6 +1654,13 @@ export class AcpAuthManager {
    */
   getAccountLabel(): string {
     return this.resolveDisplayAccountLabel();
+  }
+
+  getAccountEvidence() {
+    return {
+      source: this.accountLabelSource,
+      probe: this.accountCheckedAt === null ? null : this.lastProbeStatus,
+    };
   }
 
   /** 账号手动刷新的剩余冷却秒数（0 = 可立即刷新）。 */
@@ -1763,7 +1777,12 @@ export class AcpAuthManager {
         this.accountLabelSource = normalizedEmail ? 'live' : 'none';
         // 探针命中 = 真实账号：无感落盘一份纯展示元数据（重启后无需再等探针）。
         if (normalizedEmail) this.persistAccountHint(normalizedEmail, 'probe');
-      } else if (outcome.status === 'empty') {
+      } else if (outcome.status === 'empty' ||
+        (this.onboardingMeansSignedOut && outcome.status === 'onboarding')) {
+        if (this.onboardingMeansSignedOut) {
+          this.lastLoginAt = null;
+          if (this.flowState === 'success') this.flowState = 'idle';
+        }
         // 探针完整跑通且屏幕里确实没有邮箱 = 明确未登录：内存与磁盘一并清空。
         this.accountLabel = '';
         this.accountLabelSource = 'none';
@@ -1780,7 +1799,9 @@ export class AcpAuthManager {
         } else if (outcome.status === 'onboarding') {
           // #6：命中首次终端引导页且确实没有邮箱 → 给出简洁可操作提示
           // （零禁用方向词、绝不暗示已代用户完成 ToS 同意）。
-          this.message = ACP_AUTH_MESSAGES.accountOnboardingNoEmail;
+          this.message = this.onboardingMeansSignedOut
+            ? ACP_AUTH_MESSAGES.accountOnboardingRequired
+            : ACP_AUTH_MESSAGES.accountOnboardingNoEmail;
         } else {
           this.message = ACP_AUTH_MESSAGES.accountUnread;
         }
@@ -2098,7 +2119,12 @@ export class AcpAuthManager {
       this.candidateIndex += 1;
       let child: ChildProcessWithoutNullStreams;
       try {
-        child = this.spawnLogin(bin, ACP_AUTH_ARGS, buildLoginSpawnOptions(process.env));
+        const options = buildLoginSpawnOptions(process.env);
+        if (this.workspaceDir) {
+          fs.mkdirSync(this.workspaceDir, { recursive: true, mode: 0o700 });
+          options.cwd = this.workspaceDir;
+        }
+        child = this.spawnLogin(bin, ACP_AUTH_ARGS, options);
       } catch (error) {
         this.log('登录子进程启动失败 code=' + describeAuthError(error));
         continue;
@@ -2327,7 +2353,8 @@ export class AcpAuthManager {
    */
   private async completeLogin(): Promise<void> {
     if (this.flowState === 'success') return;
-    const bannerEmail = extractAccountEmail(this.childBuffer);
+    // Redact again across chunk boundaries before extracting any persistent display metadata.
+    const bannerEmail = extractAccountEmail(this.redactPendingCode(this.childBuffer));
     // 立刻丢弃子进程输出（可能含回显），并清空授权码（只在内存中存在过）。
     this.childBuffer = '';
     this.pendingCode = '';
@@ -2338,6 +2365,7 @@ export class AcpAuthManager {
     this.lastLoginAt = this.nowMs();
     this.message = ACP_AUTH_MESSAGES.success;
     if (bannerEmail) {
+      this.lastProbeStatus = 'found';
       this.accountLabel = bannerEmail;
       this.accountLabelSource = 'live';
       this.accountCheckedAt = this.nowMs();

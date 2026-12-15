@@ -52,6 +52,29 @@ export interface RuntimeInfo {
  */
 export type BridgeEngineMode = 'acp' | 'safe';
 
+/** 旧版服务端可以省略版本信息。基线比较与上游明确要求升级是独立信号。 */
+export interface AcpVersionStatus {
+  readonly agyVersion?: string;
+  readonly agyOutdated?: boolean;
+  readonly agyCliUpdateRequired?: boolean;
+  readonly minRecommendedAgyVersion?: string;
+  readonly pluginCommit?: string;
+  readonly updateMode?: 'git' | 'docker-hot' | 'docker-readonly' | 'readonly';
+}
+
+/** GET /ui/acp/status 的轻量快照。 */
+export interface AcpStatusResponse extends AcpVersionStatus {
+  readonly ok: boolean;
+  readonly pluginVersion: string;
+  readonly runtimeEnv: 'docker' | 'linux' | 'windows' | 'macos' | 'unknown';
+  readonly paused: boolean;
+  readonly engineMode?: BridgeEngineMode;
+  readonly acpAvailable?: boolean;
+  readonly acpConnected?: boolean;
+  readonly bridgeV1Url?: string;
+  readonly keepAlivePendingOnce?: boolean;
+}
+
 /**
  * 单次 ACP 会话的官方 Token 用量快照（脱敏，绝不含任何凭据）。
  *
@@ -108,18 +131,31 @@ export interface AcpContextBreakdown {
  * ACP 会话保鲜策略（三档互斥枚举）。
  *
  * - `sticky`（默认）：1:1 有状态增量，仅向前端推送温和提醒，绝不自动换新；
- * - `auto_clean`：平时同样走有状态增量，仅在命中实质脏改时于下一轮发送前
- *   自动 `session/close` + `session/new` 全量重建（`context_high` 永不自动换新）；
+ * - `auto_refresh`：平时同样走有状态增量，达到轮数或上下文阈值时于下一轮发送前
+ *   自动 `session/close` + `session/new` 全量重建；
  * - `stateless`（实验）：每一轮都先回收旧会话再新建并发全量 `messages`。
  */
-export type AcpSessionPolicy = 'sticky' | 'auto_clean' | 'stateless';
+export type AcpSessionPolicy = 'sticky' | 'auto_refresh' | 'stateless';
+
+/** 定期自动换新配置（持久化于 `bridge-config.json`）。 */
+export interface AcpAutoRefreshConfig {
+  /** 是否按对话轮数自动换新（默认 true）。 */
+  byTurns: boolean;
+  /** 满 N 轮后在下一轮发消息前自动换新（整数，范围 2..200，默认 25）。 */
+  maxTurns: number;
+  /** 是否按上下文占用自动换新（默认 true）。 */
+  byContext: boolean;
+  /** 上下文占用达到该 Token 数后自动换新（整数，范围 10_000..1_000_000，默认 350_000）。 */
+  maxContextTokens: number;
+}
 
 /** 触达会话保鲜提醒的信号类别。 */
 export type AcpSessionRefreshReason =
   | 'deep_divergence'
   | 'swipe_noise'
   | 'preset_switch'
-  | 'context_high';
+  | 'context_high'
+  | 'auto_refresh_context_exceeded';
 
 /** 会话保鲜提醒（纯本地文案，绝不含任何正文）。 */
 export interface AcpSessionRefreshHint {
@@ -201,6 +237,10 @@ export interface AcpUsageLedgerRecord {
   sessionRecreated?: boolean;
   /** 本轮是否在同会话内发生前缀改写（切预设 / 改旧楼分叉）；旧账本缺失时为 undefined。 */
   prefixChanged?: boolean;
+  /** 归属运行节点 ID（缺省视为 `'local'`，向后兼容旧账本）。 */
+  nodeId?: string;
+  /** 归属运行节点展示名（脱敏短标签，最长 48 字符；旧账本缺失时为 undefined）。 */
+  nodeName?: string;
 }
 
 /** 用量趋势图单个时间桶。 */
@@ -295,6 +335,10 @@ export interface AcpUsageDashboardResponse {
   authenticated?: boolean;
   /** 账号手动刷新剩余冷却秒数（`0` = 可立即刷新）。 */
   accountCooldownRemainingSec?: number;
+  /** 本次聚合生效的节点筛选范围（`'__active__'` | `'__all__'` | `<nodeId>`）。 */
+  nodeScope?: string;
+  /** 当前活跃运行节点 ID（供前端展示与筛选回显）。 */
+  activeNodeId?: string;
 }
 
 /** `POST /ui/acp/quota/refresh` 响应体。 */
@@ -366,6 +410,17 @@ export interface AcpAuthStatusResponse {
    * 缺省（旧服务端）时前端按 `Boolean(accountLabel)` 向后兼容推断。
    */
   authenticated?: boolean;
+  /** 当前活跃运行节点 ID（`'local'` 或 `node-*`，向后兼容可选字段）。 */
+  activeNodeId?: string;
+  /** 当前活跃运行节点展示名（向后兼容可选字段）。 */
+  activeNodeName?: string;
+  /** 当前活跃运行节点类型（`'local'` | `'remote'`，向后兼容可选字段）。 */
+  activeNodeType?: 'local' | 'remote';
+  authMode?: 'local_web' | 'remote_web' | 'remote_terminal';
+  accountLabelSource?: 'live' | 'cached' | 'none';
+  accountEmail?: string;
+  /** 远端节点只读登录态快照（仅远端节点有效）。 */
+  remoteAuthState?: 'authenticated' | 'unauthenticated' | 'unknown';
 }
 
 /** `POST /ui/restart-service` 响应体。 */
@@ -1053,6 +1108,12 @@ export interface CurrentChatBindingSummary {
  * 供酒馆顶部状态条实时展示当前会话的同步进度（Step 12B）。
  */
 export interface StatusUpdatePayload {
+  readonly agyVersion?: string;
+  readonly agyOutdated?: boolean;
+  readonly agyCliUpdateRequired?: boolean;
+  readonly minRecommendedAgyVersion?: string;
+  readonly pluginCommit?: string;
+  readonly updateMode?: 'git' | 'docker-hot' | 'docker-readonly' | 'readonly';
   enabled: boolean;
   conversationEnabled?: boolean;
   conversationId?: string;
@@ -1155,10 +1216,28 @@ export interface StatusUpdatePayload {
   canRestartService?: boolean;
   /** 当前 ACP 会话保鲜策略（可选；旧版服务端省略时前端按 `sticky` 处理）。 */
   acpSessionPolicy?: AcpSessionPolicy;
+  /** 独立开关：命中实质脏改时是否自动洗白（可选；缺省 `false`）。 */
+  acpAutoCleanOnDirty?: boolean;
+  /** 定期自动换新配置（可选；缺省双条件启用，25 轮 / 350K Token）。 */
+  acpAutoRefresh?: AcpAutoRefreshConfig;
+  /** 当前活跃对话在当前 ACP 会话内已完成的轮数（含划卡；未开始或刚换新为 `0`）。 */
+  sessionTurnCount?: number;
   /** 当前待处理的会话保鲜提醒（可选；无提醒时为 `null` / 省略）。 */
   sessionRefreshHint?: AcpSessionRefreshHint | null;
   /** 当前长对话预设保活配置（可选；省略时前端按默认 `off` 处理）。 */
   acpKeepAlive?: AcpKeepAliveConfig;
+  /** 当前活跃运行节点 ID（`'local'` 或 `node-*`，向后兼容可选字段）。 */
+  activeNodeId?: string;
+  /** 当前活跃运行节点展示名（向后兼容可选字段）。 */
+  activeNodeName?: string;
+  /** 当前活跃运行节点类型（`'local'` | `'remote'`，向后兼容可选字段）。 */
+  activeNodeType?: 'local' | 'remote';
+  /** 本机是否检测到 `agy` 可执行文件（向后兼容可选字段）。 */
+  localAgyAvailable?: boolean;
+  /** 本机无 `agy` 且未配置任何远端节点时为 `true`（温和引导态）。 */
+  noAvailableNodes?: boolean;
+  /** 已配置的远端节点数量（向后兼容可选字段）。 */
+  remoteNodeCount?: number;
   /** 方案 C 缓存保鲜估算（可选；无数据时为 `null` / 省略）。 */
   cacheFreshness?: AcpCacheFreshnessInfo | null;
   /**

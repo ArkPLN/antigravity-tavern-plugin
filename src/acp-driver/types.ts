@@ -214,13 +214,16 @@ export interface AcpSessionRecord {
   lastContextUsage?: AcpContextUsage | null;
 }
 
-/** <dataDir>/acp-sessions.json 的磁盘结构。 */
+/** <dataDir>/acp-sessions.json 的磁盘结构（兼容 v1 与 v2 按节点隔离）。 */
 export interface AcpSessionStoreData {
   version: number;
   updatedAt: number;
   /** 全局默认模型（新建会话与无绑定会话时的回落值）。 */
   selectedModel: string;
+  /** 向后兼容镜像：始终镜像 `sessionsByNode['local']`。 */
   sessions: Record<string, AcpSessionRecord>;
+  /** v2 按运行节点隔离的会话桶：`nodeId -> (chatKey -> AcpSessionRecord)`。 */
+  sessionsByNode?: Record<string, Record<string, AcpSessionRecord>>;
 }
 
 /** AcpClient 构造参数（command / args / env 可注入，便于单测跑 Mock ACP stdio 脚本）。 */
@@ -382,6 +385,8 @@ export interface AcpTailDispatchWriteResult {
 export interface AcpSessionManagerOptions {
   /** 持久化根目录（通常是 PLUGIN_DATA）；会话记录写入 <dataDir>/acp-sessions.json。 */
   dataDir: string;
+  /** 归属运行节点 ID（缺省 `'local'`，用于 `acp-sessions.json` v2 按节点隔离读写）。 */
+  nodeId?: string;
   /** 注入的传输层（单测用）；缺省按 clientOptions 新建 AcpClient。 */
   client?: AcpTransport;
   /** 新建 AcpClient 时的参数。 */

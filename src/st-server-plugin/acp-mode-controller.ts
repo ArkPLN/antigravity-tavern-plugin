@@ -21,6 +21,7 @@ import {
   AcpSessionManager,
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
   cleanupStaleTailDispatches,
+  ensureAcpNarrativeWorkspace,
   syncWorkspaceAgentsMd,
   type NarrativeToolGuardrailMode,
 } from '../acp-driver/index.js';
@@ -44,6 +45,7 @@ import {
   type PromptLayersScope,
 } from '../shared/prompt-layers.js';
 import type {
+  AcpAutoRefreshConfig,
   AcpCacheFreshnessInfo,
   AcpContextBreakdown,
   AcpKeepAliveConfig,
@@ -52,6 +54,7 @@ import type {
   AcpSessionRefreshHint,
   AcpUsageOverview,
   BridgeEngineMode,
+  OfficialQuotaSnapshot,
   StatusUpdatePayload,
 } from '../shared/protocol.js';
 import {
@@ -79,6 +82,7 @@ import {
 } from './acp-handler.js';
 import {
   emptyAcpPromptsResponse,
+  isValidAcpSessionId,
   type AcpPromptsResponse,
 } from './acp-prompt-inspector.js';
 import type { AcpPromptChunkedNotice } from './acp-prompt-chunker.js';
@@ -86,6 +90,12 @@ import {
   AcpDiagnosticLog,
   type AcpTurnErrorPayload,
 } from './acp-diagnostic-log.js';
+import {
+  AcpNodeRegistry,
+  AcpNodeRouter,
+  type AcpNodesPublicState,
+  type ActiveNodeInfo,
+} from './acp-node-registry.js';
 
 /* ------------------------------------------------------------------ *
  * 常量契约
@@ -265,14 +275,26 @@ export function persistCompatAssistantPrefill(
 
 /** `bridge-config.json` 中「ACP 会话保鲜策略」的字段名。 */
 export const ACP_SESSION_POLICY_KEY = 'acpSessionPolicy';
+/** `bridge-config.json` 中「大改自动洗白」独立开关的字段名。 */
+export const ACP_AUTO_CLEAN_ON_DIRTY_KEY = 'acpAutoCleanOnDirty';
+/** `bridge-config.json` 中「定期自动换新配置」的字段名。 */
+export const ACP_AUTO_REFRESH_KEY = 'acpAutoRefresh';
 /** `bridge-config.json` 中「长对话预设保活」的字段名。 */
 export const ACP_KEEP_ALIVE_KEY = 'acpKeepAlive';
 /** 会话保鲜策略白名单（顺序即 UI 展示顺序）。 */
 export const ACP_SESSION_POLICIES: readonly AcpSessionPolicy[] = Object.freeze([
   'sticky',
-  'auto_clean',
+  'auto_refresh',
   'stateless',
 ]);
+/** 定期自动换新：轮数触发的合法范围与默认值。 */
+export const ACP_AUTO_REFRESH_TURNS_MIN = 2;
+export const ACP_AUTO_REFRESH_TURNS_MAX = 200;
+export const ACP_AUTO_REFRESH_DEFAULT_TURNS = 25;
+/** 定期自动换新：上下文 Token 阈值的合法范围与默认值。 */
+export const ACP_AUTO_REFRESH_CONTEXT_MIN_TOKENS = 10_000;
+export const ACP_AUTO_REFRESH_CONTEXT_MAX_TOKENS = 1_000_000;
+export const ACP_AUTO_REFRESH_DEFAULT_CONTEXT_TOKENS = 350_000;
 /** 长对话保活模式白名单。 */
 export const ACP_KEEP_ALIVE_MODES: readonly AcpKeepAliveMode[] = Object.freeze([
   'off',
@@ -286,6 +308,60 @@ export const ACP_KEEP_ALIVE_INTERVAL_MAX = 50;
 export const ACP_KEEP_ALIVE_TEXT_MAX_LENGTH = 12_000;
 /** 缺省保活刷新间隔（轮）。 */
 export const ACP_KEEP_ALIVE_DEFAULT_INTERVAL_TURNS = 5;
+
+/** 缺省定期自动换新配置（双条件默认启用：25 轮 / 350K Token）。 */
+export function defaultAcpAutoRefreshConfig(): AcpAutoRefreshConfig {
+  return {
+    byTurns: true,
+    maxTurns: ACP_AUTO_REFRESH_DEFAULT_TURNS,
+    byContext: true,
+    maxContextTokens: ACP_AUTO_REFRESH_DEFAULT_CONTEXT_TOKENS,
+  };
+}
+
+/** 把自动换新轮数夹取到 `[2, 200]` 的整数（非法值回落默认 25）。 */
+export function clampAcpAutoRefreshTurns(raw: unknown): number {
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return ACP_AUTO_REFRESH_DEFAULT_TURNS;
+  }
+  return Math.min(
+    ACP_AUTO_REFRESH_TURNS_MAX,
+    Math.max(ACP_AUTO_REFRESH_TURNS_MIN, Math.trunc(numeric)),
+  );
+}
+
+/** 把自动换新上下文阈值夹取到 `[10_000, 1_000_000]` 的整数（非法值回落默认 350_000）。 */
+export function clampAcpAutoRefreshContextTokens(raw: unknown): number {
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return ACP_AUTO_REFRESH_DEFAULT_CONTEXT_TOKENS;
+  }
+  return Math.min(
+    ACP_AUTO_REFRESH_CONTEXT_MAX_TOKENS,
+    Math.max(ACP_AUTO_REFRESH_CONTEXT_MIN_TOKENS, Math.trunc(numeric)),
+  );
+}
+
+/** 防御式归一化定期自动换新配置（两项同时为 false 时 fail-safe 回落 `byTurns: true`）。 */
+export function normalizeAcpAutoRefreshConfig(raw: unknown): AcpAutoRefreshConfig {
+  const defaults = defaultAcpAutoRefreshConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaults;
+  }
+  const source = raw as Record<string, unknown>;
+  let byTurns = typeof source.byTurns === 'boolean' ? source.byTurns : defaults.byTurns;
+  const byContext = typeof source.byContext === 'boolean' ? source.byContext : defaults.byContext;
+  if (!byTurns && !byContext) {
+    byTurns = true;
+  }
+  return {
+    byTurns,
+    maxTurns: clampAcpAutoRefreshTurns(source.maxTurns),
+    byContext,
+    maxContextTokens: clampAcpAutoRefreshContextTokens(source.maxContextTokens),
+  };
+}
 
 /** 缺省保活配置（关闭，0 字节）。 */
 export function defaultAcpKeepAliveConfig(): AcpKeepAliveConfig {
@@ -307,6 +383,11 @@ export function normalizeAcpSessionPolicy(raw: unknown): AcpSessionPolicy | '' {
   return (ACP_SESSION_POLICIES as readonly string[]).includes(value)
     ? (value as AcpSessionPolicy)
     : '';
+}
+
+/** 判断原始值是否为历史遗留的 `'auto_clean'` 策略值（用于无缝迁移）。 */
+function isLegacyAutoCleanPolicy(raw: unknown): boolean {
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'auto_clean';
 }
 
 /** 严格归一化保活模式（白名单外返回空串）。 */
@@ -348,12 +429,36 @@ export function normalizeAcpKeepAliveConfig(raw: unknown): AcpKeepAliveConfig {
   };
 }
 
-/** 从 `<pluginDataDir>/bridge-config.json` 解析会话保鲜策略（缺省 `sticky`）。 */
+/** 从 `<pluginDataDir>/bridge-config.json` 解析会话保鲜策略（缺省 `sticky`，旧 `auto_clean` 无缝回落 `sticky`）。 */
 export function resolveAcpSessionPolicy(pluginDataDir: string): AcpSessionPolicy {
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir) return 'sticky';
   const config = readJsonObject(path.join(dir, BRIDGE_CONFIG_FILE_NAME));
-  return normalizeAcpSessionPolicy(config?.[ACP_SESSION_POLICY_KEY]) || 'sticky';
+  const raw = config?.[ACP_SESSION_POLICY_KEY];
+  if (isLegacyAutoCleanPolicy(raw)) return 'sticky';
+  return normalizeAcpSessionPolicy(raw) || 'sticky';
+}
+
+/** 从 `<pluginDataDir>/bridge-config.json` 解析「大改自动洗白」独立开关（兼容旧 `auto_clean` 无缝升级为 `true`）。 */
+export function resolveAcpAutoCleanOnDirty(pluginDataDir: string): boolean {
+  const dir = String(pluginDataDir ?? '').trim();
+  if (!dir) return false;
+  const config = readJsonObject(path.join(dir, BRIDGE_CONFIG_FILE_NAME));
+  if (typeof config?.[ACP_AUTO_CLEAN_ON_DIRTY_KEY] === 'boolean') {
+    return config[ACP_AUTO_CLEAN_ON_DIRTY_KEY] === true;
+  }
+  if (isLegacyAutoCleanPolicy(config?.[ACP_SESSION_POLICY_KEY])) {
+    return true;
+  }
+  return false;
+}
+
+/** 从 `<pluginDataDir>/bridge-config.json` 解析定期自动换新配置（缺省双条件启用）。 */
+export function resolveAcpAutoRefreshConfig(pluginDataDir: string): AcpAutoRefreshConfig {
+  const dir = String(pluginDataDir ?? '').trim();
+  if (!dir) return defaultAcpAutoRefreshConfig();
+  const config = readJsonObject(path.join(dir, BRIDGE_CONFIG_FILE_NAME));
+  return normalizeAcpAutoRefreshConfig(config?.[ACP_AUTO_REFRESH_KEY]);
 }
 
 /** 从 `<pluginDataDir>/bridge-config.json` 解析保活配置（缺省关闭）。 */
@@ -364,10 +469,12 @@ export function resolveAcpKeepAliveConfig(pluginDataDir: string): AcpKeepAliveCo
   return normalizeAcpKeepAliveConfig(config?.[ACP_KEEP_ALIVE_KEY]);
 }
 
-/** `POST /ui/acp/preferences` 的单次 Patch 载荷（三者任意子集）。 */
+/** `POST /ui/acp/preferences` 的单次 Patch 载荷（任意非空子集）。 */
 export interface AcpPreferencesPatch {
   compatAssistantPrefill?: boolean;
   acpSessionPolicy?: AcpSessionPolicy;
+  acpAutoCleanOnDirty?: boolean;
+  acpAutoRefresh?: AcpAutoRefreshConfig;
   acpKeepAlive?: AcpKeepAliveConfig;
 }
 
@@ -379,12 +486,12 @@ export type AcpPreferencesValidation =
 /**
  * 严格校验 `POST /ui/acp/preferences` 的 Patch 载荷（纯函数，零副作用）。
  *
- * 语义（100% 向后兼容旧的「只传 compatAssistantPrefill」请求）：
- * 1. 三者**至少**传 1 个，全空 → 校验失败（路由层回 400 `invalid_preference`）；
- * 2. `compatAssistantPrefill` 必须是布尔；
- * 3. `acpSessionPolicy` 必须命中白名单；
- * 4. `acpKeepAlive` 必须是对象：`mode` 命中白名单、`intervalTurns` 为有限数值
- *    （随后夹取 `1..50`）、`customText` 为字符串（随后截断至 12000 字符）。
+ * 语义（100% 向后兼容旧的请求与旧版 `auto_clean` 值）：
+ * 1. 五个字段**至少**传 1 个，全空 → 校验失败（路由层回 400 `invalid_preference`）；
+ * 2. `compatAssistantPrefill` / `acpAutoCleanOnDirty` 必须是布尔；
+ * 3. `acpSessionPolicy` 必须命中白名单（兼容旧客户端 `auto_clean` 自动映射为 `sticky` + `acpAutoCleanOnDirty: true`）；
+ * 4. `acpAutoRefresh` 必须是对象，且 `byTurns` 与 `byContext` 至少一项为 `true`；
+ * 5. `acpKeepAlive` 必须是对象：`mode` 命中白名单、`intervalTurns` 为有限数值、`customText` 为字符串。
  */
 export function validateAcpPreferencesPatch(body: unknown): AcpPreferencesValidation {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -396,12 +503,17 @@ export function validateAcpPreferencesPatch(body: unknown): AcpPreferencesValida
     COMPAT_ASSISTANT_PREFILL_KEY,
   );
   const hasPolicy = Object.prototype.hasOwnProperty.call(source, ACP_SESSION_POLICY_KEY);
+  const hasAutoClean = Object.prototype.hasOwnProperty.call(
+    source,
+    ACP_AUTO_CLEAN_ON_DIRTY_KEY,
+  );
+  const hasAutoRefresh = Object.prototype.hasOwnProperty.call(source, ACP_AUTO_REFRESH_KEY);
   const hasKeepAlive = Object.prototype.hasOwnProperty.call(source, ACP_KEEP_ALIVE_KEY);
-  if (!hasPrefill && !hasPolicy && !hasKeepAlive) {
+  if (!hasPrefill && !hasPolicy && !hasAutoClean && !hasAutoRefresh && !hasKeepAlive) {
     return {
       ok: false,
       message:
-        'at least one of compatAssistantPrefill / acpSessionPolicy / acpKeepAlive is required.',
+        'at least one of compatAssistantPrefill / acpSessionPolicy / acpAutoCleanOnDirty / acpAutoRefresh / acpKeepAlive is required.',
     };
   }
   const patch: AcpPreferencesPatch = {};
@@ -414,15 +526,76 @@ export function validateAcpPreferencesPatch(body: unknown): AcpPreferencesValida
   }
   if (hasPolicy) {
     const raw = source[ACP_SESSION_POLICY_KEY];
-    const policy = normalizeAcpSessionPolicy(raw);
-    if (!policy) {
+    if (isLegacyAutoCleanPolicy(raw)) {
+      patch.acpSessionPolicy = 'sticky';
+      if (!hasAutoClean) {
+        patch.acpAutoCleanOnDirty = true;
+      }
+    } else {
+      const policy = normalizeAcpSessionPolicy(raw);
+      if (!policy) {
+        return {
+          ok: false,
+          message:
+            'acpSessionPolicy must be one of: ' + ACP_SESSION_POLICIES.join(' / ') + '.',
+        };
+      }
+      patch.acpSessionPolicy = policy;
+    }
+  }
+  if (hasAutoClean) {
+    const raw = source[ACP_AUTO_CLEAN_ON_DIRTY_KEY];
+    if (typeof raw !== 'boolean') {
+      return { ok: false, message: 'acpAutoCleanOnDirty must be a boolean.' };
+    }
+    patch.acpAutoCleanOnDirty = raw;
+  }
+  if (hasAutoRefresh) {
+    const raw = source[ACP_AUTO_REFRESH_KEY];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ok: false, message: 'acpAutoRefresh must be a JSON object.' };
+    }
+    const arSource = raw as Record<string, unknown>;
+    if (
+      Object.prototype.hasOwnProperty.call(arSource, 'byTurns') &&
+      typeof arSource.byTurns !== 'boolean'
+    ) {
+      return { ok: false, message: 'acpAutoRefresh.byTurns must be a boolean.' };
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(arSource, 'byContext') &&
+      typeof arSource.byContext !== 'boolean'
+    ) {
+      return { ok: false, message: 'acpAutoRefresh.byContext must be a boolean.' };
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(arSource, 'maxTurns') &&
+      (typeof arSource.maxTurns !== 'number' || !Number.isFinite(arSource.maxTurns))
+    ) {
+      return { ok: false, message: 'acpAutoRefresh.maxTurns must be a finite number.' };
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(arSource, 'maxContextTokens') &&
+      (typeof arSource.maxContextTokens !== 'number' ||
+        !Number.isFinite(arSource.maxContextTokens))
+    ) {
       return {
         ok: false,
-        message:
-          'acpSessionPolicy must be one of: ' + ACP_SESSION_POLICIES.join(' / ') + '.',
+        message: 'acpAutoRefresh.maxContextTokens must be a finite number.',
       };
     }
-    patch.acpSessionPolicy = policy;
+    const defaults = defaultAcpAutoRefreshConfig();
+    const effectiveByTurns =
+      typeof arSource.byTurns === 'boolean' ? arSource.byTurns : defaults.byTurns;
+    const effectiveByContext =
+      typeof arSource.byContext === 'boolean' ? arSource.byContext : defaults.byContext;
+    if (!effectiveByTurns && !effectiveByContext) {
+      return {
+        ok: false,
+        message: 'acpAutoRefresh must enable at least one of byTurns or byContext.',
+      };
+    }
+    patch.acpAutoRefresh = normalizeAcpAutoRefreshConfig(arSource);
   }
   if (hasKeepAlive) {
     const raw = source[ACP_KEEP_ALIVE_KEY];
@@ -483,6 +656,12 @@ export function persistAcpPreferences(
   if (patch.acpSessionPolicy) {
     payload[ACP_SESSION_POLICY_KEY] =
       normalizeAcpSessionPolicy(patch.acpSessionPolicy) || 'sticky';
+  }
+  if (typeof patch.acpAutoCleanOnDirty === 'boolean') {
+    payload[ACP_AUTO_CLEAN_ON_DIRTY_KEY] = patch.acpAutoCleanOnDirty;
+  }
+  if (patch.acpAutoRefresh) {
+    payload[ACP_AUTO_REFRESH_KEY] = normalizeAcpAutoRefreshConfig(patch.acpAutoRefresh);
   }
   if (patch.acpKeepAlive) {
     payload[ACP_KEEP_ALIVE_KEY] = normalizeAcpKeepAliveConfig(patch.acpKeepAlive);
@@ -585,6 +764,10 @@ export interface AcpModeControllerOptions {
    * （**缺省 `sticky`**）；显式传入时以调用方为准（主要供单测注入）。
    */
   acpSessionPolicy?: AcpSessionPolicy;
+  /** 独立开关：命中实质脏改时是否自动洗白（缺省从 bridge-config.json 读取，再缺省 `false`）。 */
+  acpAutoCleanOnDirty?: boolean;
+  /** 定期自动换新配置（缺省从 bridge-config.json 读取，再缺省双条件启用）。 */
+  acpAutoRefresh?: AcpAutoRefreshConfig;
   /**
    * 长对话预设保活配置（可选）。
    *
@@ -603,6 +786,10 @@ export interface AcpModeControllerOptions {
   acpAppDataDir?: string;
   /** 内存环形诊断日志（可选注入；缺省自建一份，绝不落盘）。 */
   diagnosticLog?: AcpDiagnosticLog;
+  /** 运行节点注册表（可选注入；用于本地/远端手动切换与状态聚合）。 */
+  nodeRegistry?: AcpNodeRegistry | null;
+  /** 运行节点路由器（可选注入；与 nodeRegistry 配套使用）。 */
+  nodeRouter?: AcpNodeRouter | null;
 }
 
 /* ------------------------------------------------------------------ *
@@ -637,6 +824,10 @@ export class AcpModeController {
   private compatPrefill = false;
   /** 会话保鲜策略的当前值（缺省 `sticky`）。 */
   private sessionPolicy: AcpSessionPolicy = 'sticky';
+  /** 独立开关：大改自动洗白（缺省 `false`）。 */
+  private autoCleanOnDirty = false;
+  /** 定期自动换新配置的当前值（缺省双条件启用）。 */
+  private autoRefresh: AcpAutoRefreshConfig = defaultAcpAutoRefreshConfig();
   /** 长对话预设保活配置的当前值（缺省关闭）。 */
   private keepAlive: AcpKeepAliveConfig = defaultAcpKeepAliveConfig();
   /**
@@ -652,6 +843,10 @@ export class AcpModeController {
   /** 是否已完成首次应用（首次应用绝不误报「需要刷新」）。 */
   private promptLayersInitialized = false;
   private readonly manager: AcpManagerLike | null;
+  private readonly nodeRegistry: AcpNodeRegistry | null;
+  private readonly nodeRouter: AcpNodeRouter | null;
+  /** 当前活跃远端节点的最近一次按需官方额度快照（切节点时立即清空，绝不跨节点混用）。 */
+  private remoteQuotaSnapshot: OfficialQuotaSnapshot | null = null;
   private readonly resolveBridgeSecretId: () => string;
   /** 对外暴露的 `/v1` 端口提供者（缺省恒 `0` = 沿用 ST 端口）。 */
   private readonly resolveV1Port: (fallbackPort: number) => number;
@@ -697,10 +892,21 @@ export class AcpModeController {
       typeof options.compatAssistantPrefill === 'boolean'
         ? options.compatAssistantPrefill
         : resolveCompatAssistantPrefill(String(options.pluginDataDir).trim());
-    // 会话保鲜策略 / 保活配置：同样「显式注入优先，否则读盘」（缺省 sticky / off）。
-    const sessionPolicy =
-      normalizeAcpSessionPolicy(options.acpSessionPolicy) ||
-      resolveAcpSessionPolicy(String(options.pluginDataDir).trim());
+    // 会话保鲜策略 / 独立洗白开关 / 定期换新 / 保活配置：同样「显式注入优先，否则读盘」。
+    const rawPolicyOption = options.acpSessionPolicy as unknown;
+    const sessionPolicy: AcpSessionPolicy = isLegacyAutoCleanPolicy(rawPolicyOption)
+      ? 'sticky'
+      : normalizeAcpSessionPolicy(rawPolicyOption) ||
+        resolveAcpSessionPolicy(String(options.pluginDataDir).trim());
+    const autoCleanOnDirty =
+      typeof options.acpAutoCleanOnDirty === 'boolean'
+        ? options.acpAutoCleanOnDirty
+        : isLegacyAutoCleanPolicy(rawPolicyOption)
+          ? true
+          : resolveAcpAutoCleanOnDirty(String(options.pluginDataDir).trim());
+    const autoRefresh = options.acpAutoRefresh
+      ? normalizeAcpAutoRefreshConfig(options.acpAutoRefresh)
+      : resolveAcpAutoRefreshConfig(String(options.pluginDataDir).trim());
     const keepAlive = options.acpKeepAlive
       ? normalizeAcpKeepAliveConfig(options.acpKeepAlive)
       : resolveAcpKeepAliveConfig(String(options.pluginDataDir).trim());
@@ -737,6 +943,8 @@ export class AcpModeController {
             diagnosticLog: this.diagnosticLog,
             compatAssistantPrefill: compatPrefill,
             acpSessionPolicy: sessionPolicy,
+            acpAutoCleanOnDirty: autoCleanOnDirty,
+            acpAutoRefresh: autoRefresh,
             acpKeepAlive: keepAlive,
             promptLayersStore: this.promptLayersStore,
             ...(acpAppDataDir ? { acpAppDataDir } : {}),
@@ -761,16 +969,44 @@ export class AcpModeController {
           ? options.engine.getCompatAssistantPrefill() === true
           : compatPrefill
         : compatPrefill;
-    // 会话保鲜策略 / 保活配置同样以引擎实时值为准（外部注入引擎自带配置）。
+    // 会话保鲜策略 / 独立洗白开关 / 定期换新 / 保活配置同样以引擎实时值为准（外部注入引擎自带配置）。
     this.sessionPolicy =
       typeof options.engine === 'object' && options.engine
         ? normalizeAcpSessionPolicy(options.engine.getSessionPolicy?.()) || sessionPolicy
         : sessionPolicy;
+    this.autoCleanOnDirty =
+      typeof options.engine === 'object' && options.engine
+        ? typeof options.engine.getAutoCleanOnDirty === 'function'
+          ? options.engine.getAutoCleanOnDirty() === true
+          : autoCleanOnDirty
+        : autoCleanOnDirty;
+    this.autoRefresh =
+      typeof options.engine === 'object' && options.engine
+        ? normalizeAcpAutoRefreshConfig(options.engine.getAutoRefreshConfig?.() ?? autoRefresh)
+        : autoRefresh;
     this.keepAlive =
       typeof options.engine === 'object' && options.engine
         ? normalizeAcpKeepAliveConfig(options.engine.getKeepAliveConfig?.() ?? keepAlive)
         : keepAlive;
     this.manager = options.manager ?? null;
+    this.nodeRouter =
+      options.nodeRouter ??
+      (options.manager instanceof AcpNodeRouter ? options.manager : null);
+    this.nodeRegistry = options.nodeRegistry ?? this.nodeRouter?.registry ?? null;
+    if (this.nodeRouter) {
+      this.nodeRouter.setBusyChecker(() => {
+        try {
+          return this.engine.isBusy();
+        } catch {
+          return false;
+        }
+      });
+    }
+    if (this.nodeRegistry) {
+      for (const secret of this.nodeRegistry.getAllSecrets()) {
+        this.diagnosticLog.registerRedactedLiteral(secret);
+      }
+    }
     // 三层编排：把存储挂到（可能是外部注入的）引擎，并注册会话重建回调。
     if (this.promptLayersStore) {
       try {
@@ -845,9 +1081,13 @@ export class AcpModeController {
       const key = normalizeAcpChatKey(chatKey) || this.getActiveChatKey();
       const idx = key.indexOf('::');
       const chatLabel = idx >= 0 ? key.slice(0, idx) : key;
+      const activeNodeId = this.nodeRegistry?.getActiveNodeId();
+      const nodeScope = this.nodeRegistry?.getUsageNodeScope();
       return this.usageLedger.getUsageOverview({
         sessionId: String(sessionId ?? ''),
         chatLabel,
+        ...(nodeScope ? { nodeScope } : {}),
+        ...(activeNodeId ? { activeNodeId } : {}),
       });
     } catch {
       return null;
@@ -860,20 +1100,195 @@ export class AcpModeController {
    * 无论当前是安全模式还是 ACP 模式都能读：账本是持久化文件，安全模式下
    * 只是 `contextUsage` 恒为 `null`。绝不发起任何网络 / 子进程调用。
    */
-  getUsageDashboard(periodRaw: unknown): AcpUsageDashboardResponse {
-    return this.usageLedger.getDashboard(periodRaw, this.getContextUsage());
+  getUsageDashboard(periodRaw: unknown, nodeScopeRaw?: string): AcpUsageDashboardResponse {
+    const explicitScope = typeof nodeScopeRaw === 'string' ? nodeScopeRaw.trim() : '';
+    const activeNodeId = this.nodeRegistry?.getActiveNodeId();
+    const persistedScope = this.nodeRegistry?.getUsageNodeScope();
+    const effectiveScope = explicitScope || persistedScope;
+    const filterOptions =
+      effectiveScope || activeNodeId
+        ? {
+            ...(effectiveScope ? { nodeScope: effectiveScope } : {}),
+            ...(activeNodeId ? { activeNodeId } : {}),
+          }
+        : undefined;
+    const dashboard = this.usageLedger.getDashboard(
+      periodRaw,
+      this.getContextUsage(),
+      filterOptions,
+    );
+    if (this.nodeRouter?.isActiveRemote()) {
+      return {
+        ...dashboard,
+        quota: this.getActiveOfficialQuotaSnapshot(),
+      };
+    }
+    return dashboard;
+  }
+
+  /* ---------------- 运行节点路由与手动切换 ---------------- */
+
+  /** 当前注入的运行节点注册表（无则 `null`）。 */
+  getNodeRegistry(): AcpNodeRegistry | null {
+    return this.nodeRegistry;
+  }
+
+  /** 当前注入的运行节点路由器（无则 `null`）。 */
+  getNodeRouter(): AcpNodeRouter | null {
+    return this.nodeRouter;
+  }
+
+  /** 读取当前节点脱敏公开状态（绝不含 secret）。 */
+  getNodesPublicState(): AcpNodesPublicState | null {
+    return this.nodeRegistry ? this.nodeRegistry.toPublicState() : null;
+  }
+
+  /** 清空活跃远端节点额度缓存（节点被切换或编辑时调用）。 */
+  clearActiveRemoteQuotaCache(): void {
+    this.remoteQuotaSnapshot = null;
+  }
+
+  /** 当前活跃远端节点的最近一次账号展示标签（仅展示用途）。 */
+  getActiveRemoteAccountLabel(): string {
+    const active = this.nodeRegistry?.getActiveNodeInfo();
+    return active?.type === 'remote' ? this.nodeRegistry?.getRemoteNode(active.id)?.lastKnownEmail ?? '' : '';
+  }
+
+  /**
+   * 获取当前活跃节点的官方额度快照：
+   * - 活跃为远端节点时，仅返回该远端节点按需刷新得到的缓存（绝不混用本机账本额度）；
+   * - 活跃为本机节点时，返回本机账本快照。
+   */
+  getActiveOfficialQuotaSnapshot(): OfficialQuotaSnapshot {
+    if (this.nodeRouter?.isActiveRemote()) {
+      return (
+        this.remoteQuotaSnapshot ?? {
+          available: false,
+          pools: [],
+          fetchedAt: null,
+          cooldownRemainingSec: 0,
+        }
+      );
+    }
+    return this.usageLedger.getQuotaSnapshot();
+  }
+
+  /**
+   * 严格纯手动切换当前活跃运行节点。
+   * 若当前正在生成，抛出 409 `REMOTE_NODE_SWITCH_BUSY`；切完立刻清空远端额度缓存、
+   * 写一条脱敏 info 诊断日志，并广播 `STATUS_UPDATE` 与异步刷新 `MODELS_UPDATED`。
+   */
+  switchActiveNode(nodeId: string): {
+    previousNodeId: string;
+    activeNode: ActiveNodeInfo;
+    changed: boolean;
+  } {
+    if (!this.nodeRouter) {
+      throw new Error('当前控制器未启用运行节点路由器。');
+    }
+    let busy = false;
+    try {
+      busy = this.engine.isBusy() === true;
+    } catch {
+      busy = false;
+    }
+    const result = this.nodeRouter.switchActiveNode(nodeId, { busy });
+    if (result.changed) {
+      this.clearActiveRemoteQuotaCache();
+      try {
+        this.diagnosticLog.record({
+          level: 'info',
+          category: 'session',
+          summary: `已手动切换运行节点: ${result.previousNodeId} -> ${result.activeNode.id} (${result.activeNode.type})`,
+          meta: {
+            previousNodeId: result.previousNodeId,
+            activeNodeId: result.activeNode.id,
+            activeNodeType: result.activeNode.type,
+          },
+        });
+      } catch {
+        // 日志异常绝不影响切换。
+      }
+      this.broadcastStatus();
+      // 异步按需拉取新活跃节点的模型列表并推送 MODELS_UPDATED（单次，绝不轮询）。
+      void this.engine
+        .listModels({ refresh: true })
+        .then((payload) => {
+          if (payload.available && Array.isArray(payload.models) && payload.models.length > 0) {
+            this.broadcastModelsUpdated(payload.models, payload.fetchedAt);
+          }
+        })
+        .catch(() => {
+          // 拉取失败静默降级，用户可在界面手动刷新。
+        });
+    }
+    return result;
+  }
+
+  /** 构造向后兼容的可选节点状态字段（仅在存在注册表时附带）。 */
+  private buildNodeStatusFields(): Record<string, unknown> {
+    if (!this.nodeRegistry) return {};
+    const state = this.nodeRegistry.toPublicState();
+    const active = this.nodeRegistry.getActiveNodeInfo();
+    return {
+      activeNodeId: active.id,
+      activeNodeName: active.name,
+      activeNodeType: active.type,
+      localAgyAvailable: state.localAgyAvailable,
+      noAvailableNodes: state.noAvailableNodes,
+      remoteNodeCount: state.remoteNodes.length,
+    };
   }
 
   /**
    * `POST /ui/acp/quota/refresh`：按需拉取一次官方额度。
    *
-   * 只在用户显式点击时执行**一次**（带缓存与并发去重由账本负责），
-   * 绝不注册任何 `setInterval` 轮询。
+   * 严格仅查询**当前活跃节点**（活跃远端节点走 `POST /node/v1/quota/refresh`，
+   * 活跃本机节点走本机账本 CLI），绝不轮询非活跃节点。
    */
   async refreshOfficialQuota(options?: {
     bypassCooldown?: boolean;
     minIntervalMs?: number;
   }): Promise<AcpQuotaRefreshResponse> {
+    if (this.nodeRouter?.isActiveRemote()) {
+      try {
+        const remoteResult = await this.nodeRouter.refreshActiveRemoteQuota();
+        const quota: OfficialQuotaSnapshot = remoteResult?.quota ?? {
+          available: false,
+          pools: [],
+          fetchedAt: Date.now(),
+          cooldownRemainingSec: 0,
+        };
+        this.remoteQuotaSnapshot = quota;
+        const refreshed = remoteResult?.refreshed === true || quota.available === true;
+        if (refreshed) {
+          this.broadcastStatus();
+        }
+        return {
+          ok: remoteResult?.ok !== false,
+          refreshed,
+          cooldown: remoteResult?.cooldown === true,
+          quota,
+          accountLabel: this.getActiveRemoteAccountLabel(),
+        };
+      } catch (error) {
+        const code = describeControllerErrorCode(error);
+        const failedQuota: OfficialQuotaSnapshot = {
+          available: false,
+          pools: [],
+          fetchedAt: Date.now(),
+          cooldownRemainingSec: 0,
+          error: code,
+        };
+        this.remoteQuotaSnapshot = failedQuota;
+        return {
+          ok: false,
+          refreshed: false,
+          cooldown: false,
+          quota: failedQuota,
+        };
+      }
+    }
     const result = await this.usageLedger.refreshOfficialQuota(options);
     if (result.refreshed) {
       this.broadcastStatus();
@@ -882,26 +1297,30 @@ export class AcpModeController {
   }
 
   /**
-   * 回收并重连后台 `agy acp --stdio` 子进程（**绝不销毁控制器**）。
+   * 回收并重连当前活跃运行端（**绝不销毁控制器**）。
    *
-   * 用途：官方网页登录换号成功后立即调用，让新账号秒级生效。
+   * - 活跃为远端节点：调用远端 `POST /node/v1/reconnect`；
+   * - 活跃为本机节点：回收并重连本机 `agy acp --stdio` 子进程。
    *
-   * 语义：
-   * 1. 引擎支持 `reconnect()` 时透传（清空加载标记 + 回收子进程 + 清空内存态）；
-   * 2. 无论重连成败都广播一次状态，让前端立刻反映「正在重连」；
-   * 3. 异常一律吞掉：重连失败绝不影响后续按需懒启动，绝不置控制器为已释放。
-   *
-   * @returns 是否确实完成了主动重连。
+   * 无论重连成败都广播一次状态；异常一律吞掉。
    */
   async reconnectAcp(): Promise<boolean> {
     if (this.disposed) return false;
-    const engine = this.engine as AcpChatEngine & { reconnect?: () => Promise<boolean> };
     let reconnected = false;
-    if (typeof engine.reconnect === 'function') {
+    if (this.nodeRouter?.isActiveRemote()) {
       try {
-        reconnected = (await engine.reconnect()) === true;
+        reconnected = (await this.nodeRouter.reconnect()) === true;
       } catch (error) {
-        this.log('warn', 'ACP 重连失败 code=' + describeControllerErrorCode(error));
+        this.log('warn', '远端 ACP 重连失败 code=' + describeControllerErrorCode(error));
+      }
+    } else {
+      const engine = this.engine as AcpChatEngine & { reconnect?: () => Promise<boolean> };
+      if (typeof engine.reconnect === 'function') {
+        try {
+          reconnected = (await engine.reconnect()) === true;
+        } catch (error) {
+          this.log('warn', 'ACP 重连失败 code=' + describeControllerErrorCode(error));
+        }
       }
     }
     try {
@@ -948,18 +1367,57 @@ export class AcpModeController {
     }
   }
 
+  /**
+   * `GET /ui/acp/prompts`（异步版）：活跃节点为远端且本地 RAM 无轨迹时，
+   * 按需从远端 `GET /node/v1/transcript/:sessionId` 拉取只读 transcript 兜底。
+   */
+  async getPromptsAsync(query?: {
+    sessionId?: string;
+    chatKey?: string;
+  }): Promise<AcpPromptsResponse> {
+    const base = this.getPrompts(query);
+    if (!this.nodeRouter?.isActiveRemote()) {
+      return base;
+    }
+    const targetSessionId = String(query?.sessionId ?? base.sessionId ?? '').trim();
+    if (!targetSessionId || !isValidAcpSessionId(targetSessionId)) {
+      return base;
+    }
+    // 已有内存轨迹时直接返回，减少多余网络往返；为空时再向远端拉取。
+    if (base.turns.length > 0) {
+      return base;
+    }
+    try {
+      const remote = await this.nodeRouter.fetchActiveRemoteTranscript(targetSessionId);
+      if (remote && remote.ok && Array.isArray(remote.turns) && remote.turns.length > 0) {
+        return {
+          ...base,
+          sessionId: targetSessionId,
+          source: 'transcript',
+          turns: remote.turns as AcpPromptsResponse['turns'],
+        };
+      }
+    } catch {
+      // 远端 transcript 读取失败静默回落到本地 RAM 视图。
+    }
+    return base;
+  }
+
   /** `GET /ui/acp/prompts` 的 HTTP 处理器（ACP 模式）。 */
   handleGetPrompts(req: AcpModeRequestLike, res: AcpResponseLike): void {
     const sessionId = readQueryValue(req, 'sessionId');
     const chatKey = readQueryValue(req, 'chatKey');
-    this.writeJson(
-      res,
-      200,
-      this.getPrompts({
-        ...(sessionId ? { sessionId } : {}),
-        ...(chatKey ? { chatKey } : {}),
-      }),
-    );
+    const query = {
+      ...(sessionId ? { sessionId } : {}),
+      ...(chatKey ? { chatKey } : {}),
+    };
+    if (this.nodeRouter?.isActiveRemote()) {
+      void this.getPromptsAsync(query)
+        .then((payload) => this.writeJson(res, 200, payload))
+        .catch(() => this.writeJson(res, 200, this.getPrompts(query)));
+      return;
+    }
+    this.writeJson(res, 200, this.getPrompts(query));
   }
 
   /* ---------------- 三层提示词编排（AGENTS.md / systemPrompt / 尾部提醒） ---------------- */
@@ -1945,6 +2403,72 @@ export class AcpModeController {
     return this.sessionPolicy;
   }
 
+  /** 当前「大改自动洗白」独立开关（缺省 `false`）。 */
+  getAutoCleanOnDirty(): boolean {
+    try {
+      if (typeof this.engine.getAutoCleanOnDirty === 'function') {
+        this.autoCleanOnDirty = this.engine.getAutoCleanOnDirty() === true;
+      }
+    } catch {
+      // 读取失败保持上一次已知值。
+    }
+    return this.autoCleanOnDirty === true;
+  }
+
+  /** 设置「大改自动洗白」独立开关（运行期内存态）。 */
+  setAutoCleanOnDirty(enabled: boolean): boolean {
+    const next = enabled === true;
+    try {
+      if (typeof this.engine.setAutoCleanOnDirty === 'function') {
+        this.autoCleanOnDirty = this.engine.setAutoCleanOnDirty(next) === true;
+      } else {
+        this.autoCleanOnDirty = next;
+      }
+    } catch {
+      this.autoCleanOnDirty = next;
+    }
+    this.broadcastStatus(this.getActiveChatKey());
+    return this.autoCleanOnDirty === true;
+  }
+
+  /** 当前定期自动换新配置（缺省双条件启用）。 */
+  getAutoRefreshConfig(): AcpAutoRefreshConfig {
+    try {
+      if (typeof this.engine.getAutoRefreshConfig === 'function') {
+        this.autoRefresh = normalizeAcpAutoRefreshConfig(this.engine.getAutoRefreshConfig());
+      }
+    } catch {
+      // 读取失败保持上一次已知值。
+    }
+    return { ...this.autoRefresh };
+  }
+
+  /** 设置定期自动换新配置（运行期内存态）。 */
+  setAutoRefreshConfig(config: AcpAutoRefreshConfig): AcpAutoRefreshConfig {
+    const next = normalizeAcpAutoRefreshConfig(config);
+    try {
+      this.autoRefresh = normalizeAcpAutoRefreshConfig(
+        this.engine.setAutoRefreshConfig?.(next) ?? next,
+      );
+    } catch {
+      this.autoRefresh = next;
+    }
+    this.broadcastStatus(this.getActiveChatKey());
+    return { ...this.autoRefresh };
+  }
+
+  /** 当前会话在当前 ACP 会话内已完成的轮数（含划卡；未开始或刚换新为 `0`）。 */
+  getSessionTurnCount(chatKey?: string): number {
+    try {
+      if (typeof this.engine.getSessionTurnCount === 'function') {
+        return Math.max(0, Math.trunc(Number(this.engine.getSessionTurnCount(chatKey)) || 0));
+      }
+      return 0;
+    } catch {
+      return 0;
+    }
+  }
+
   /** 当前长对话预设保活配置（缺省关闭）。 */
   getKeepAliveConfig(): AcpKeepAliveConfig {
     try {
@@ -2090,12 +2614,18 @@ export class AcpModeController {
       this.setCompatAssistantPrefill(patch.compatAssistantPrefill);
     }
     if (patch.acpSessionPolicy) this.setSessionPolicy(patch.acpSessionPolicy);
+    if (typeof patch.acpAutoCleanOnDirty === 'boolean') {
+      this.setAutoCleanOnDirty(patch.acpAutoCleanOnDirty);
+    }
+    if (patch.acpAutoRefresh) this.setAutoRefreshConfig(patch.acpAutoRefresh);
     if (patch.acpKeepAlive) this.setKeepAliveConfig(patch.acpKeepAlive);
     // 逐字段 setter 已各广播一次；这里只回执完整当前生效偏好。
     this.writeJson(res, 200, {
       ok: true,
       compatAssistantPrefill: this.getCompatAssistantPrefill(),
       acpSessionPolicy: this.getSessionPolicy(),
+      acpAutoCleanOnDirty: this.getAutoCleanOnDirty(),
+      acpAutoRefresh: this.getAutoRefreshConfig(),
       acpKeepAlive: this.getKeepAliveConfig(),
       engineMode: 'acp',
     });
@@ -2451,12 +2981,13 @@ export class AcpModeController {
       contextUsage: snapshot.contextUsage,
       contextBreakdown: this.getContextBreakdown(),
       usageOverview: this.getUsageOverview(this.getActiveChatKey(), snapshot.acpSessionId),
-      officialQuota: this.usageLedger.getQuotaSnapshot(),
+      officialQuota: this.getActiveOfficialQuotaSnapshot(),
       busy: snapshot.busy,
       activeChatKey: this.getActiveChatKey(),
       // 兼容预填总开关：前端据此回显设置项，无需额外请求。
       compatAssistantPrefill: this.getCompatAssistantPrefill(),
       ...this.buildBatch2Fields(this.getActiveChatKey()),
+      ...this.buildNodeStatusFields(),
     });
   }
 
@@ -2620,12 +3151,13 @@ export class AcpModeController {
       contextUsage: snapshot.contextUsage,
       contextBreakdown: this.getContextBreakdown(),
       usageOverview: this.getUsageOverview(this.getActiveChatKey(), snapshot.acpSessionId),
-      officialQuota: this.usageLedger.getQuotaSnapshot(),
+      officialQuota: this.getActiveOfficialQuotaSnapshot(),
       busy: snapshot.busy,
       activeChatKey: this.getActiveChatKey(),
       // 兼容预填总开关：HELLO 首屏即可回显设置项。
       compatAssistantPrefill: this.getCompatAssistantPrefill(),
       ...this.buildBatch2Fields(this.getActiveChatKey()),
+      ...this.buildNodeStatusFields(),
     };
   }
 
@@ -2652,6 +3184,7 @@ export class AcpModeController {
       enabled: true,
       conversationEnabled: true,
       ...this.buildBatch2Fields(chatKeyHint),
+      ...this.buildNodeStatusFields(),
     } as AcpStatusPayload & Record<string, unknown>;
   }
 
@@ -2662,6 +3195,9 @@ export class AcpModeController {
    */
   private buildBatch2Fields(chatKey?: string): {
     acpSessionPolicy: AcpSessionPolicy;
+    acpAutoCleanOnDirty: boolean;
+    acpAutoRefresh: AcpAutoRefreshConfig;
+    sessionTurnCount: number;
     sessionRefreshHint: AcpSessionRefreshHint | null;
     acpKeepAlive: AcpKeepAliveConfig;
     cacheFreshness: AcpCacheFreshnessInfo | null;
@@ -2669,6 +3205,9 @@ export class AcpModeController {
   } {
     return {
       acpSessionPolicy: this.getSessionPolicy(),
+      acpAutoCleanOnDirty: this.getAutoCleanOnDirty(),
+      acpAutoRefresh: this.getAutoRefreshConfig(),
+      sessionTurnCount: this.getSessionTurnCount(chatKey),
       sessionRefreshHint: this.getSessionRefreshHint(chatKey),
       acpKeepAlive: this.getKeepAliveConfig(),
       cacheFreshness: this.getCacheFreshness(chatKey),
@@ -3006,6 +3545,10 @@ export function createAcpModeController(
     compatAssistantPrefill?: boolean;
     /** 会话保鲜策略（缺省从 bridge-config.json 读取，再缺省 `sticky`）。 */
     acpSessionPolicy?: AcpSessionPolicy;
+    /** 独立开关：大改自动洗白（缺省从 bridge-config.json 读取，再缺省 `false`）。 */
+    acpAutoCleanOnDirty?: boolean;
+    /** 定期自动换新配置（缺省从 bridge-config.json 读取，再缺省双条件启用）。 */
+    acpAutoRefresh?: AcpAutoRefreshConfig;
     /** 长对话预设保活配置（缺省从 bridge-config.json 读取，再缺省关闭）。 */
     acpKeepAlive?: AcpKeepAliveConfig;
     /** 三层提示词编排存储（生产由 index.ts 注入同一实例）。 */
@@ -3014,6 +3557,12 @@ export function createAcpModeController(
     acpAppDataDir?: string;
     /** 上游对话链路明确命中登录失效（401 / -32000）时的联动回调（可选）。 */
     onAuthInvalidated?: () => void;
+    /** 复用外部持有的运行节点注册表（生产由 index.ts 注入同一份）。 */
+    nodeRegistry?: AcpNodeRegistry | null;
+    /** 复用外部持有的运行节点路由器（可选；缺省自动创建）。 */
+    nodeRouter?: AcpNodeRouter | null;
+    /** 本机 agy 可用性探测函数（单测可注入模拟无本机 agy 场景）。 */
+    probeLocalAgy?: () => boolean;
   } = {},
 ): AcpModeController {
   const dir = String(pluginDataDir ?? '').trim();
@@ -3025,15 +3574,77 @@ export function createAcpModeController(
   if (acpConfig.acpAppDataDir) acpClientOptions.appDataDir = acpConfig.acpAppDataDir;
   if (acpConfig.acpCommand) acpClientOptions.command = acpConfig.acpCommand;
   if (acpConfig.acpArgs) acpClientOptions.args = acpConfig.acpArgs;
-  const manager: AcpSessionManager | AcpManagerLike =
-    options.manager ??
-    new AcpSessionManager({
+
+  let nodeRegistry: AcpNodeRegistry | null = options.nodeRegistry ?? null;
+  let nodeRouter: AcpNodeRouter | null = options.nodeRouter ?? null;
+  let manager: AcpSessionManager | AcpManagerLike;
+
+  if (options.manager) {
+    manager = options.manager;
+    if (!nodeRouter && manager instanceof AcpNodeRouter) {
+      nodeRouter = manager;
+    }
+    if (!nodeRegistry && nodeRouter) {
+      nodeRegistry = nodeRouter.registry;
+    }
+  } else if (nodeRouter) {
+    manager = nodeRouter;
+    if (!nodeRegistry) {
+      nodeRegistry = nodeRouter.registry;
+    }
+  } else {
+    if (!nodeRegistry) {
+      nodeRegistry = new AcpNodeRegistry({
+        dataDir: dir,
+        ...(typeof options.probeLocalAgy === 'function'
+          ? { probeLocalAgy: options.probeLocalAgy }
+          : {}),
+        ...(options.diagnosticLog
+          ? {
+              onSecretsChanged: (secrets) => {
+                for (const s of secrets) {
+                  options.diagnosticLog!.registerRedactedLiteral(s);
+                }
+              },
+            }
+          : {}),
+      });
+    }
+    const localManager = nodeRegistry.isLocalAgyAvailable()
+      ? new AcpSessionManager({
+          dataDir: dir,
+          ...(Object.keys(acpClientOptions).length > 0
+            ? { clientOptions: acpClientOptions }
+            : {}),
+          ...(options.logger ? { logger: options.logger } : {}),
+        })
+      : null;
+    let workspaceDir: string | undefined;
+    try {
+      workspaceDir =
+        options.promptLayersStore?.getWorkspaceDir() || ensureAcpNarrativeWorkspace(dir);
+    } catch {
+      workspaceDir = undefined;
+    }
+    nodeRouter = new AcpNodeRouter({
+      registry: nodeRegistry,
+      localManager,
       dataDir: dir,
-      ...(Object.keys(acpClientOptions).length > 0
-        ? { clientOptions: acpClientOptions }
+      ...(workspaceDir ? { workspaceDir } : {}),
+      ...(options.promptLayersStore
+        ? {
+            resolvePromptLibraryScopes: (chatKey?: string) => {
+              const scopeDir = options.promptLayersStore!.getToolPromptScopeDir(chatKey);
+              const name = path.basename(scopeDir);
+              return name ? [name] : [];
+            },
+          }
         : {}),
       ...(options.logger ? { logger: options.logger } : {}),
     });
+    manager = nodeRouter;
+  }
+
   if (!options.engine && !fs.existsSync(path.join(dir, ACP_SESSIONS_FILE_NAME))) {
     // 仅当 ACP 侧从无持久化记录时才继承安全模式的已选模型。
     const prevState = readJsonObject(path.join(dir, BRIDGE_STATE_FILE_NAME));
@@ -3054,6 +3665,8 @@ export function createAcpModeController(
   return new AcpModeController({
     pluginDataDir: dir,
     manager,
+    ...(nodeRegistry ? { nodeRegistry } : {}),
+    ...(nodeRouter ? { nodeRouter } : {}),
     ...(options.engine ? { engine: options.engine } : {}),
     ...(options.humanIntentGate ? { humanIntentGate: options.humanIntentGate } : {}),
     ...(options.resolveBridgeSecretId
@@ -3070,6 +3683,10 @@ export function createAcpModeController(
       ? { compatAssistantPrefill: options.compatAssistantPrefill }
       : {}),
     ...(options.acpSessionPolicy ? { acpSessionPolicy: options.acpSessionPolicy } : {}),
+    ...(typeof options.acpAutoCleanOnDirty === 'boolean'
+      ? { acpAutoCleanOnDirty: options.acpAutoCleanOnDirty }
+      : {}),
+    ...(options.acpAutoRefresh ? { acpAutoRefresh: options.acpAutoRefresh } : {}),
     ...(options.acpKeepAlive ? { acpKeepAlive: options.acpKeepAlive } : {}),
     ...(options.promptLayersStore !== undefined
       ? { promptLayersStore: options.promptLayersStore }

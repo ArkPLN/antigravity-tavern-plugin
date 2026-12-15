@@ -97,3 +97,17 @@ export {
   composeNarrativeSystemPromptAppend,
   normalizeAcpChatKey,
 } from './session-manager.js';
+export {
+  DEFAULT_REMOTE_CANCEL_RETRY_DELAYS_MS,
+  DEFAULT_REMOTE_PROMPT_TIMEOUT_MS,
+  DEFAULT_REMOTE_REQUEST_TIMEOUT_MS,
+  RemoteAcpNodeClient,
+  RemoteNodeProtocolError,
+  scanLocalManagedWorkspace,
+} from './remote-acp-client.js';
+export type {
+  RemoteAcpNodeClientOptions,
+  RemoteAcpPromptStreamOptions,
+  RemoteNodeConnectionTestResult,
+  RemoteWorkspaceSyncOutcome,
+} from './remote-acp-client.js';

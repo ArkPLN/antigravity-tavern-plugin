@@ -40,6 +40,10 @@ import type {
   OfficialQuotaSnapshot,
   OfficialQuotaWindow,
 } from '../shared/protocol.js';
+/** 本机默认节点 ID 与用量统计节点筛选常量（保持账本模块零跨模块耦合）。 */
+const LOCAL_NODE_ID = 'local';
+const USAGE_NODE_SCOPE_ACTIVE = '__active__';
+const USAGE_NODE_SCOPE_ALL = '__all__';
 
 /* ------------------------------------------------------------------ *
  * 常量
@@ -303,6 +307,70 @@ export function sanitizeShortSessionId(raw: unknown): string {
   return cleaned.slice(0, SHORT_SESSION_ID_MAX_LENGTH);
 }
 
+/** 合法节点 ID 形状（安全短 ID，绝不含控制字符或空白）。 */
+const LEDGER_NODE_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
+
+/** 节点展示名最大长度（与聊天标签一致）。 */
+export const NODE_NAME_MAX_LENGTH = 48;
+
+/** 归一化账本记录的归属节点 ID：缺失、非法或保留筛选字一律回落 `'local'`。 */
+export function sanitizeLedgerNodeId(raw: unknown): string {
+  if (typeof raw !== 'string') return LOCAL_NODE_ID;
+  const value = raw.trim();
+  if (!value || value === USAGE_NODE_SCOPE_ACTIVE || value === USAGE_NODE_SCOPE_ALL) {
+    return LOCAL_NODE_ID;
+  }
+  return LEDGER_NODE_ID_PATTERN.test(value) ? value : LOCAL_NODE_ID;
+}
+
+/**
+ * 脱敏节点展示名（纯函数）：
+ * - 去除控制字符并折叠空白，截断至 48 字符；
+ * - 命中敏感密钥/令牌特征或空串一律返回 `undefined`，绝不落盘凭据。
+ */
+export function sanitizeLedgerNodeName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const flattened = raw
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!flattened) return undefined;
+  if (SENSITIVE_LABEL_PATTERNS.some((pattern) => pattern.test(flattened))) {
+    return undefined;
+  }
+  const truncated = flattened.slice(0, NODE_NAME_MAX_LENGTH).trim();
+  return truncated || undefined;
+}
+
+/** 解析单条账本记录归属的节点 ID（老记录缺省无损视为 `'local'`）。 */
+export function resolveRecordNodeId(
+  record: { nodeId?: string } | null | undefined,
+): string {
+  return record?.nodeId ? sanitizeLedgerNodeId(record.nodeId) : LOCAL_NODE_ID;
+}
+
+/** 节点筛选参数（可选；未传 `nodeScope` 时默认 `'__all__'` 以保持向后兼容）。 */
+export interface AcpUsageNodeFilterOptions {
+  nodeScope?: string;
+  activeNodeId?: string;
+}
+
+/** 解析 `nodeScope` + `activeNodeId` 为规范筛选范围及目标 `nodeId`（`null` 表示全部节点）。 */
+export function resolveUsageNodeFilter(
+  options?: AcpUsageNodeFilterOptions,
+): { scope: string; activeNodeId: string; targetNodeId: string | null } {
+  const activeNodeId = sanitizeLedgerNodeId(options?.activeNodeId);
+  const rawScope = typeof options?.nodeScope === 'string' ? options.nodeScope.trim() : '';
+  if (!rawScope || rawScope === USAGE_NODE_SCOPE_ALL || rawScope === 'all') {
+    return { scope: USAGE_NODE_SCOPE_ALL, activeNodeId, targetNodeId: null };
+  }
+  if (rawScope === USAGE_NODE_SCOPE_ACTIVE || rawScope === 'active') {
+    return { scope: USAGE_NODE_SCOPE_ACTIVE, activeNodeId, targetNodeId: activeNodeId };
+  }
+  const specific = sanitizeLedgerNodeId(rawScope);
+  return { scope: specific, activeNodeId, targetNodeId: specific };
+}
+
 /**
  * 计算每秒输出 Token（含思考 Token）。
  *
@@ -511,13 +579,60 @@ export function describeQuotaError(error: unknown): string {
   return 'OFFICIAL_QUOTA_FAILED';
 }
 
+/** 官方 CLI 执行选项（支持透传隔离的 `--app-data-dir`）。 */
+export interface ExecOfficialQuotaCliOptions {
+  timeoutMs?: number;
+  appDataDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
 /**
- * 执行一次 `agy -p "/usage" --output-format text` 并返回 stdout。
+ * 构造官方额度 CLI 的参数表（纯函数）。
  *
- * - 参数**恒定**为 {@link OFFICIAL_QUOTA_ARGS} 静态常量，绝不拼接任何外部输入；
+ * - 未提供 `appDataDir` 时严格返回 {@link OFFICIAL_QUOTA_ARGS} 的副本；
+ * - 提供非空且不含控制字符的 `appDataDir` 时追加 `['--app-data-dir', trimmed]`。
+ */
+export function buildOfficialQuotaArgs(appDataDir?: string): string[] {
+  const trimmed = typeof appDataDir === 'string' ? appDataDir.trim() : '';
+  if (!trimmed || /[\0\r\n]/.test(trimmed)) {
+    return [...OFFICIAL_QUOTA_ARGS];
+  }
+  return [...OFFICIAL_QUOTA_ARGS, '--app-data-dir', trimmed];
+}
+
+/** 将单个参数安全转义为 Windows `cmd.exe` 可识别的字面量（防空格拆参、防 `%VAR%` 展开与元字符注入）。 */
+function quoteWindowsCmdToken(token: string): string {
+  if (token.length === 0) return '""';
+  if (/^[A-Za-z0-9._:/\\-]+$/.test(token)) return token;
+  const escaped = token
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, '$1$1')
+    .replace(/%/g, '"^%"');
+  return `"${escaped}"`;
+}
+
+/** 为 Windows `.cmd` / `.bat` 构造 `cmd.exe /d /s /c` 安全命令行。 */
+function buildWindowsCmdQuotaInvocation(
+  bin: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): { command: string; args: string[] } {
+  const comspecRaw = env.ComSpec ?? env.COMSPEC ?? 'cmd.exe';
+  const command = typeof comspecRaw === 'string' && comspecRaw.trim() ? comspecRaw.trim() : 'cmd.exe';
+  const inner = [quoteWindowsCmdToken(bin), ...args.map(quoteWindowsCmdToken)].join(' ');
+  return {
+    command,
+    args: ['/d', '/s', '/c', `"${inner}"`],
+  };
+}
+
+/**
+ * 执行一次 `agy -p "/usage" --output-format text`（可选透传 `--app-data-dir`）并返回 stdout。
+ *
+ * - 基础参数恒定为 {@link OFFICIAL_QUOTA_ARGS} 静态常量，仅在显式提供 `appDataDir` 时追加 `--app-data-dir`；
  * - 使用 `stdio: ['ignore', 'pipe', 'pipe']` 彻底关闭 stdin，避免无头模式阻塞等 EOF；
  * - 在系统临时目录执行、注入 `AGY_TAVERN_ACP_CHILD=1`、`windowsHide: true`、超时与 maxBuffer；
- * - Windows 下按候选名平滑重试，兜底 `%LOCALAPPDATA%\agy\bin\agy.exe`，只有 `.cmd` 才启用 shell；
+ * - Windows 下按候选名平滑重试，兜底 `%LOCALAPPDATA%\agy\bin\agy.exe`，`.cmd` / `.bat` 走安全 `cmd.exe /d /s /c` 转义；
  * - stderr **仅在本进程内**按 {@link OFFICIAL_QUOTA_MAX_STDERR_BYTES} 有界采集，用于把
  *   「账号未通过资格核验 / 未登录」识别成稳定脱敏错误码
  *   （{@link classifyOfficialQuotaStderrCode}）；原文、验证 URL、Token、邮箱与
@@ -525,20 +640,34 @@ export function describeQuotaError(error: unknown): string {
  * - 失败时 reject 原始 error（由调用方收敛成脱敏错误码）。
  */
 export function execOfficialQuotaCli(
-  timeoutMs: number = OFFICIAL_QUOTA_TIMEOUT_MS,
+  timeoutOrOptions: number | ExecOfficialQuotaCliOptions = OFFICIAL_QUOTA_TIMEOUT_MS,
+  extraOptions?: { appDataDir?: string; env?: NodeJS.ProcessEnv },
 ): Promise<string> {
+  const rawTimeout =
+    typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null
+      ? timeoutOrOptions.timeoutMs
+      : timeoutOrOptions;
+  const appDataDir =
+    typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null
+      ? timeoutOrOptions.appDataDir
+      : extraOptions?.appDataDir;
+  const baseEnv =
+    typeof timeoutOrOptions === 'object' && timeoutOrOptions !== null && timeoutOrOptions.env
+      ? timeoutOrOptions.env
+      : extraOptions?.env ?? process.env;
+  const cliArgs = buildOfficialQuotaArgs(appDataDir);
   const candidates = [...resolveOfficialQuotaCommandCandidates()];
   if (process.platform === 'win32') {
     const localAppData =
-      typeof process.env.LOCALAPPDATA === 'string' && process.env.LOCALAPPDATA.trim()
-        ? process.env.LOCALAPPDATA.trim()
+      typeof baseEnv.LOCALAPPDATA === 'string' && baseEnv.LOCALAPPDATA.trim()
+        ? baseEnv.LOCALAPPDATA.trim()
         : path.join(os.homedir(), 'AppData', 'Local');
     const directExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
     if (!candidates.includes(directExe) && fs.existsSync(directExe)) {
       candidates.push(directExe);
     }
   }
-  const effectiveTimeout = normalizePositiveInt(timeoutMs, OFFICIAL_QUOTA_TIMEOUT_MS);
+  const effectiveTimeout = normalizePositiveInt(rawTimeout, OFFICIAL_QUOTA_TIMEOUT_MS);
   return new Promise<string>((resolve, reject) => {
     const attempt = (index: number): void => {
       const bin = candidates[index];
@@ -557,18 +686,29 @@ export function execOfficialQuotaCli(
       try {
         const execOpts = buildOfficialQuotaExecOptions(
           effectiveTimeout,
-          process.env,
+          baseEnv,
           process.platform,
           bin,
         );
-        const child = spawn(bin, [...OFFICIAL_QUOTA_ARGS], {
-          cwd: os.tmpdir(),
-          stdio: ['ignore', 'pipe', 'pipe'],
-          timeout: effectiveTimeout,
-          windowsHide: execOpts.windowsHide,
-          env: execOpts.env,
-          ...(execOpts.shell ? { shell: true } : {}),
-        });
+        const child = execOpts.shell
+          ? (() => {
+              const cmdSpec = buildWindowsCmdQuotaInvocation(bin, cliArgs, execOpts.env);
+              return spawn(cmdSpec.command, cmdSpec.args, {
+                cwd: os.tmpdir(),
+                stdio: ['ignore', 'pipe', 'pipe'],
+                timeout: effectiveTimeout,
+                windowsHide: execOpts.windowsHide,
+                windowsVerbatimArguments: true,
+                env: execOpts.env,
+              });
+            })()
+          : spawn(bin, cliArgs, {
+              cwd: os.tmpdir(),
+              stdio: ['ignore', 'pipe', 'pipe'],
+              timeout: effectiveTimeout,
+              windowsHide: execOpts.windowsHide,
+              env: execOpts.env,
+            });
         const chunks: Buffer[] = [];
         let totalBytes = 0;
         let overflowed = false;
@@ -742,6 +882,20 @@ export interface AcpUsageArchivedHourEntry {
   calls: number;
 }
 
+/** 按日归档桶中单个运行节点的聚合统计（脱敏纯数值）。 */
+export interface AcpUsageDailyArchiveNodeStats {
+  calls: number;
+  totalTokens: number;
+  inputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  hourly?: Record<string, AcpUsageArchivedHourEntry>;
+  byModel: Record<string, AcpUsageArchivedRankEntry>;
+  byChat: Record<string, AcpUsageArchivedRankEntry>;
+}
+
 /** 被滚动淘汰的历史明细折叠成的按日归档桶（脱敏纯数值，绝不含正文与凭据）。 */
 export interface AcpUsageDailyArchiveBucket {
   /** 本地自然日（YYYY-MM-DD）。 */
@@ -756,6 +910,8 @@ export interface AcpUsageDailyArchiveBucket {
   hourly?: Record<string, AcpUsageArchivedHourEntry>;
   byModel: Record<string, AcpUsageArchivedRankEntry>;
   byChat: Record<string, AcpUsageArchivedRankEntry>;
+  /** 按运行节点拆分的归档统计；旧账本缺失此字段时整桶无损归属 `'local'`。 */
+  byNode?: Record<string, AcpUsageDailyArchiveNodeStats>;
 }
 
 /** 合法自然日键格式（YYYY-MM-DD）。 */
@@ -792,7 +948,41 @@ function filterArchivedDays(
   return result;
 }
 
-/** 将一条即将被滚动淘汰的明细折叠进按日归档桶（原地累加）。 */
+/** 按目标 `nodeId` 投影按日归档桶（旧桶缺失 `byNode` 时无损归属 `'local'`）。 */
+function projectArchivedDaysForNode(
+  archivedDays: readonly AcpUsageDailyArchiveBucket[] | undefined,
+  targetNodeId: string | null,
+): AcpUsageDailyArchiveBucket[] {
+  if (!Array.isArray(archivedDays) || archivedDays.length === 0) return [];
+  if (targetNodeId === null) return archivedDays.slice();
+  const projected: AcpUsageDailyArchiveBucket[] = [];
+  for (const bucket of archivedDays) {
+    if (!bucket || typeof bucket.date !== 'string') continue;
+    if (bucket.byNode && Object.keys(bucket.byNode).length > 0) {
+      const nodeStats = bucket.byNode[targetNodeId];
+      if (!nodeStats || (nodeStats.calls <= 0 && nodeStats.totalTokens <= 0)) continue;
+      projected.push({
+        date: bucket.date,
+        calls: nodeStats.calls,
+        totalTokens: nodeStats.totalTokens,
+        inputTokens: nodeStats.inputTokens,
+        cachedReadTokens: nodeStats.cachedReadTokens,
+        cachedWriteTokens: nodeStats.cachedWriteTokens,
+        outputTokens: nodeStats.outputTokens,
+        thoughtTokens: nodeStats.thoughtTokens,
+        ...(nodeStats.hourly ? { hourly: nodeStats.hourly } : {}),
+        byModel: nodeStats.byModel,
+        byChat: nodeStats.byChat,
+      });
+    } else if (targetNodeId === LOCAL_NODE_ID) {
+      // 向后兼容：旧归档桶不含 `byNode` 时整桶无损归属 `'local'`。
+      projected.push(bucket);
+    }
+  }
+  return projected;
+}
+
+/** 将一条即将被滚动淘汰的明细折叠进按日归档桶（同时更新总计与 `byNode[nodeId]`）。 */
 function foldRecordIntoDailyArchive(
   archive: Map<string, AcpUsageDailyArchiveBucket>,
   record: AcpUsageLedgerRecord,
@@ -814,6 +1004,7 @@ function foldRecordIntoDailyArchive(
       hourly: {},
       byModel: {},
       byChat: {},
+      byNode: {},
     };
     archive.set(date, bucket);
   }
@@ -823,59 +1014,111 @@ function foldRecordIntoDailyArchive(
   const cachedWrite = nonNegativeInt(record.cachedWriteTokens);
   const output = nonNegativeInt(record.outputTokens);
   const thought = nonNegativeInt(record.thoughtTokens);
-
-  bucket.calls += 1;
-  bucket.totalTokens += total;
-  bucket.inputTokens += input;
-  bucket.cachedReadTokens += cachedRead;
-  bucket.cachedWriteTokens += cachedWrite;
-  bucket.outputTokens += output;
-  bucket.thoughtTokens += thought;
-
   const hour = hourKey(ts);
-  if (!bucket.hourly) bucket.hourly = {};
-  const hourEntry = bucket.hourly[hour] ?? { totalTokens: 0, calls: 0 };
-  hourEntry.totalTokens += total;
-  hourEntry.calls += 1;
-  bucket.hourly[hour] = hourEntry;
-
   const rate = Number(record.tokensPerSec);
   const validRate = Number.isFinite(rate) && rate > 0 ? rate : 0;
-
-  const addRank = (
-    map: Record<string, AcpUsageArchivedRankEntry>,
-    rawKey: string,
-  ): void => {
-    const existing = map[rawKey] ?? {
-      totalTokens: 0,
-      calls: 0,
-      inputTokens: 0,
-      cachedReadTokens: 0,
-      rateSum: 0,
-      rateCount: 0,
-    };
-    existing.totalTokens += total;
-    existing.calls += 1;
-    existing.inputTokens += input;
-    existing.cachedReadTokens += cachedRead;
-    if (validRate > 0) {
-      existing.rateSum = round1(existing.rateSum + validRate);
-      existing.rateCount += 1;
-    }
-    map[rawKey] = existing;
-  };
-
   const modelKey =
-    typeof record.modelId === 'string' && record.modelId.trim()
+    (typeof record.modelId === 'string' && record.modelId.trim()
       ? normalizeModelId(record.modelId)
-      : 'unknown';
-  addRank(bucket.byModel, modelKey || 'unknown');
-
+      : 'unknown') || 'unknown';
   const chatKey =
     typeof record.chatLabel === 'string' && record.chatLabel.trim()
       ? sanitizeChatLabel(record.chatLabel)
       : UNNAMED_CHAT_LABEL;
-  addRank(bucket.byChat, chatKey);
+
+  const foldIntoTarget = (target: AcpUsageDailyArchiveNodeStats): void => {
+    target.calls += 1;
+    target.totalTokens += total;
+    target.inputTokens += input;
+    target.cachedReadTokens += cachedRead;
+    target.cachedWriteTokens += cachedWrite;
+    target.outputTokens += output;
+    target.thoughtTokens += thought;
+    if (!target.hourly) target.hourly = {};
+    const hourEntry = target.hourly[hour] ?? { totalTokens: 0, calls: 0 };
+    hourEntry.totalTokens += total;
+    hourEntry.calls += 1;
+    target.hourly[hour] = hourEntry;
+
+    const addRank = (
+      map: Record<string, AcpUsageArchivedRankEntry>,
+      rawKey: string,
+    ): void => {
+      const existing = map[rawKey] ?? {
+        totalTokens: 0,
+        calls: 0,
+        inputTokens: 0,
+        cachedReadTokens: 0,
+        rateSum: 0,
+        rateCount: 0,
+      };
+      existing.totalTokens += total;
+      existing.calls += 1;
+      existing.inputTokens += input;
+      existing.cachedReadTokens += cachedRead;
+      if (validRate > 0) {
+        existing.rateSum = round1(existing.rateSum + validRate);
+        existing.rateCount += 1;
+      }
+      map[rawKey] = existing;
+    };
+    addRank(target.byModel, modelKey);
+    addRank(target.byChat, chatKey);
+  };
+
+  // 若旧桶刚从磁盘恢复且原本没有 `byNode`，先把旧桶已有总计无损迁入 `byNode['local']`
+  // 再累加新淘汰记录，确保同一天新旧混合淘汰时总计与各节点之和严格守恒。
+  if (!bucket.byNode || Object.keys(bucket.byNode).length === 0) {
+    bucket.byNode = {};
+    if (bucket.calls > 0 || bucket.totalTokens > 0) {
+      const clonedHourly: Record<string, AcpUsageArchivedHourEntry> = {};
+      if (bucket.hourly) {
+        for (const [h, e] of Object.entries(bucket.hourly)) {
+          if (e) clonedHourly[h] = { ...e };
+        }
+      }
+      const clonedModel: Record<string, AcpUsageArchivedRankEntry> = {};
+      for (const [k, e] of Object.entries(bucket.byModel)) {
+        if (e) clonedModel[k] = { ...e };
+      }
+      const clonedChat: Record<string, AcpUsageArchivedRankEntry> = {};
+      for (const [k, e] of Object.entries(bucket.byChat)) {
+        if (e) clonedChat[k] = { ...e };
+      }
+      bucket.byNode[LOCAL_NODE_ID] = {
+        calls: bucket.calls,
+        totalTokens: bucket.totalTokens,
+        inputTokens: bucket.inputTokens,
+        cachedReadTokens: bucket.cachedReadTokens,
+        cachedWriteTokens: bucket.cachedWriteTokens,
+        outputTokens: bucket.outputTokens,
+        thoughtTokens: bucket.thoughtTokens,
+        hourly: clonedHourly,
+        byModel: clonedModel,
+        byChat: clonedChat,
+      };
+    }
+  }
+
+  foldIntoTarget(bucket);
+  const nodeId = resolveRecordNodeId(record);
+  let nodeStats = bucket.byNode[nodeId];
+  if (!nodeStats) {
+    nodeStats = {
+      calls: 0,
+      totalTokens: 0,
+      inputTokens: 0,
+      cachedReadTokens: 0,
+      cachedWriteTokens: 0,
+      outputTokens: 0,
+      thoughtTokens: 0,
+      hourly: {},
+      byModel: {},
+      byChat: {},
+    };
+    bucket.byNode[nodeId] = nodeStats;
+  }
+  foldIntoTarget(nodeStats);
 }
 
 /** 裁剪按日归档桶至最大保留天数（保留最新自然日）。 */
@@ -1101,6 +1344,7 @@ export function aggregateLedger(
   period: AcpUsagePeriod,
   nowMs: number = Date.now(),
   archivedDays: readonly AcpUsageDailyArchiveBucket[] = [],
+  nodeFilter?: AcpUsageNodeFilterOptions,
 ): AcpUsageSummary {
   const normalizedPeriod = normalizeUsagePeriod(period);
   const now =
@@ -1108,13 +1352,20 @@ export function aggregateLedger(
       ? Math.trunc(Number(nowMs))
       : Date.now();
   const todayStart = startOfLocalDay(now);
+  const { targetNodeId } = resolveUsageNodeFilter(nodeFilter);
+  const rawRecords = Array.isArray(records) ? records : [];
+  const nodeFilteredRecords =
+    targetNodeId === null
+      ? rawRecords
+      : rawRecords.filter((rec) => rec && resolveRecordNodeId(rec) === targetNodeId);
+  const nodeFilteredArchived = projectArchivedDaysForNode(archivedDays, targetNodeId);
   const scoped = filterRecords(
-    Array.isArray(records) ? records : [],
+    nodeFilteredRecords,
     normalizedPeriod,
     todayStart,
     now,
   );
-  const scopedArchived = filterArchivedDays(archivedDays, normalizedPeriod, todayStart);
+  const scopedArchived = filterArchivedDays(nodeFilteredArchived, normalizedPeriod, todayStart);
 
   let calls = scoped.length;
   let totalTokens = 0;
@@ -1216,6 +1467,8 @@ export function aggregateLedger(
   };
 }
 
+export const aggregateUsage = aggregateLedger;
+
 /** 本地时区当月 1 日 00:00:00.000 的时间戳。 */
 function startOfLocalMonth(ms: number): number {
   const date = new Date(ms);
@@ -1229,7 +1482,8 @@ function startOfLocalMonth(ms: number): number {
  *
  * - 顶部主数值优先按当前 ACP 会话（`sessionId`）累计，其次按当前角色/聊天标签累计，
  *   均未命中时回落到今日累计；
- * - 底部同步给出「今日用量」与「本月用量」。
+ * - 底部同步给出「今日用量」与「本月用量」；
+ * - 传入 `nodeScope` / `activeNodeId` 时按节点范围过滤明细与按日归档桶。
  */
 export function buildUsageOverview(
   records: readonly AcpUsageLedgerRecord[],
@@ -1238,10 +1492,21 @@ export function buildUsageOverview(
     chatLabel?: string;
     nowMs?: number;
     archivedDays?: readonly AcpUsageDailyArchiveBucket[];
+    nodeScope?: string;
+    activeNodeId?: string;
   } = {},
 ): AcpUsageOverview {
-  const list = Array.isArray(records) ? records : [];
-  const archived = Array.isArray(options.archivedDays) ? options.archivedDays : [];
+  const rawList = Array.isArray(records) ? records : [];
+  const rawArchived = Array.isArray(options.archivedDays) ? options.archivedDays : [];
+  const { targetNodeId } = resolveUsageNodeFilter({
+    nodeScope: options.nodeScope,
+    activeNodeId: options.activeNodeId,
+  });
+  const list =
+    targetNodeId === null
+      ? rawList
+      : rawList.filter((rec) => rec && resolveRecordNodeId(rec) === targetNodeId);
+  const archived = projectArchivedDaysForNode(rawArchived, targetNodeId);
   const rawNow = Number(options.nowMs);
   const now = Number.isFinite(rawNow) && rawNow > 0 ? Math.trunc(rawNow) : Date.now();
   const todayStart = startOfLocalDay(now);
@@ -1694,6 +1959,8 @@ export interface AppendAcpUsageInput {
   turnMode?: 'incremental' | 'full';
   sessionRecreated?: boolean;
   prefixChanged?: boolean;
+  nodeId?: string;
+  nodeName?: string;
 }
 
 /** {@link createAcpUsageLedger} 的选项。 */
@@ -1751,10 +2018,16 @@ export interface AcpUsageLedger {
     bypassCooldown?: boolean;
     minIntervalMs?: number;
   }): Promise<AcpQuotaRefreshResponse>;
-  getUsageOverview(options?: { sessionId?: string; chatLabel?: string }): AcpUsageOverview;
+  getUsageOverview(options?: {
+    sessionId?: string;
+    chatLabel?: string;
+    nodeScope?: string;
+    activeNodeId?: string;
+  }): AcpUsageOverview;
   getDashboard(
     periodRaw: unknown,
     contextUsage: AcpContextUsage | null,
+    options?: AcpUsageNodeFilterOptions,
   ): AcpUsageDashboardResponse;
 }
 
@@ -1817,6 +2090,39 @@ function normalizeStoredArchivedRankMap(
   return result;
 }
 
+/** 归一化单节点归档统计（白名单纯数值 + 脱敏键名）。 */
+function normalizeStoredArchiveNodeStats(raw: unknown): AcpUsageDailyArchiveNodeStats | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const item = raw as Record<string, unknown>;
+  const calls = nonNegativeInt(item.calls);
+  const totalTokens = nonNegativeInt(item.totalTokens);
+  if (calls <= 0 && totalTokens <= 0) return null;
+  const hourly: Record<string, AcpUsageArchivedHourEntry> = {};
+  if (item.hourly && typeof item.hourly === 'object' && !Array.isArray(item.hourly)) {
+    for (const [hour, rawHour] of Object.entries(item.hourly as Record<string, unknown>)) {
+      if (!ARCHIVE_HOUR_KEY_PATTERN.test(hour)) continue;
+      if (!rawHour || typeof rawHour !== 'object' || Array.isArray(rawHour)) continue;
+      const hRec = rawHour as Record<string, unknown>;
+      const hTokens = nonNegativeInt(hRec.totalTokens);
+      const hCalls = nonNegativeInt(hRec.calls);
+      if (hTokens <= 0 && hCalls <= 0) continue;
+      hourly[hour] = { totalTokens: hTokens, calls: hCalls };
+    }
+  }
+  return {
+    calls,
+    totalTokens,
+    inputTokens: nonNegativeInt(item.inputTokens),
+    cachedReadTokens: nonNegativeInt(item.cachedReadTokens),
+    cachedWriteTokens: nonNegativeInt(item.cachedWriteTokens),
+    outputTokens: nonNegativeInt(item.outputTokens),
+    thoughtTokens: nonNegativeInt(item.thoughtTokens),
+    ...(Object.keys(hourly).length > 0 ? { hourly } : {}),
+    byModel: normalizeStoredArchivedRankMap(item.byModel, (k) => normalizeModelId(k) || 'unknown'),
+    byChat: normalizeStoredArchivedRankMap(item.byChat, (k) => sanitizeChatLabel(k)),
+  };
+}
+
 /** 归一化持久化恢复的按日归档桶列表（脏项自动丢弃、绝不落入正文或密钥）。 */
 function normalizeStoredDailyArchive(
   raw: unknown,
@@ -1828,38 +2134,67 @@ function normalizeStoredDailyArchive(
     const item = entry as Record<string, unknown>;
     const date = typeof item.date === 'string' ? item.date.trim() : '';
     if (!ARCHIVE_DATE_KEY_PATTERN.test(date)) continue;
-    const calls = nonNegativeInt(item.calls);
-    const totalTokens = nonNegativeInt(item.totalTokens);
-    if (calls <= 0 && totalTokens <= 0) continue;
-    const hourly: Record<string, AcpUsageArchivedHourEntry> = {};
-    if (item.hourly && typeof item.hourly === 'object' && !Array.isArray(item.hourly)) {
-      for (const [hour, rawHour] of Object.entries(item.hourly as Record<string, unknown>)) {
-        if (!ARCHIVE_HOUR_KEY_PATTERN.test(hour)) continue;
-        if (!rawHour || typeof rawHour !== 'object' || Array.isArray(rawHour)) continue;
-        const hRec = rawHour as Record<string, unknown>;
-        const hTokens = nonNegativeInt(hRec.totalTokens);
-        const hCalls = nonNegativeInt(hRec.calls);
-        if (hTokens <= 0 && hCalls <= 0) continue;
-        hourly[hour] = { totalTokens: hTokens, calls: hCalls };
+    const base = normalizeStoredArchiveNodeStats(item);
+    if (!base) continue;
+    let byNode: Record<string, AcpUsageDailyArchiveNodeStats> | undefined;
+    if (item.byNode && typeof item.byNode === 'object' && !Array.isArray(item.byNode)) {
+      const normalizedByNode: Record<string, AcpUsageDailyArchiveNodeStats> = {};
+      for (const [rawNodeId, rawNodeStats] of Object.entries(
+        item.byNode as Record<string, unknown>,
+      )) {
+        const nodeId = sanitizeLedgerNodeId(rawNodeId);
+        const stats = normalizeStoredArchiveNodeStats(rawNodeStats);
+        if (!stats) continue;
+        normalizedByNode[nodeId] = stats;
+      }
+      if (Object.keys(normalizedByNode).length > 0) {
+        byNode = normalizedByNode;
       }
     }
     const bucket: AcpUsageDailyArchiveBucket = {
       date,
-      calls,
-      totalTokens,
-      inputTokens: nonNegativeInt(item.inputTokens),
-      cachedReadTokens: nonNegativeInt(item.cachedReadTokens),
-      cachedWriteTokens: nonNegativeInt(item.cachedWriteTokens),
-      outputTokens: nonNegativeInt(item.outputTokens),
-      thoughtTokens: nonNegativeInt(item.thoughtTokens),
-      ...(Object.keys(hourly).length > 0 ? { hourly } : {}),
-      byModel: normalizeStoredArchivedRankMap(item.byModel, (k) => normalizeModelId(k) || 'unknown'),
-      byChat: normalizeStoredArchivedRankMap(item.byChat, (k) => sanitizeChatLabel(k)),
+      ...base,
+      ...(byNode ? { byNode } : {}),
     };
     archive.set(date, bucket);
   }
   pruneDailyArchive(archive);
   return archive;
+}
+
+/** 序列化单个归档统计节点（有序键名）。 */
+function serializeArchiveNodeStats(
+  b: AcpUsageDailyArchiveNodeStats,
+): AcpUsageDailyArchiveNodeStats {
+  const byModel: Record<string, AcpUsageArchivedRankEntry> = {};
+  for (const key of Object.keys(b.byModel).sort()) {
+    const entry = b.byModel[key];
+    if (entry) byModel[key] = { ...entry };
+  }
+  const byChat: Record<string, AcpUsageArchivedRankEntry> = {};
+  for (const key of Object.keys(b.byChat).sort()) {
+    const entry = b.byChat[key];
+    if (entry) byChat[key] = { ...entry };
+  }
+  const hourly: Record<string, AcpUsageArchivedHourEntry> = {};
+  if (b.hourly) {
+    for (const hour of Object.keys(b.hourly).sort()) {
+      const entry = b.hourly[hour];
+      if (entry) hourly[hour] = { ...entry };
+    }
+  }
+  return {
+    calls: b.calls,
+    totalTokens: b.totalTokens,
+    inputTokens: b.inputTokens,
+    cachedReadTokens: b.cachedReadTokens,
+    cachedWriteTokens: b.cachedWriteTokens,
+    outputTokens: b.outputTokens,
+    thoughtTokens: b.thoughtTokens,
+    ...(Object.keys(hourly).length > 0 ? { hourly } : {}),
+    byModel,
+    byChat,
+  };
 }
 
 /** 序列化按日归档桶为有序脱敏数组（按日期升序）。 */
@@ -1869,35 +2204,22 @@ function serializeDailyArchive(
   const dates = Array.from(archive.keys()).sort();
   return dates.map((date) => {
     const b = archive.get(date) as AcpUsageDailyArchiveBucket;
-    const byModel: Record<string, AcpUsageArchivedRankEntry> = {};
-    for (const key of Object.keys(b.byModel).sort()) {
-      const entry = b.byModel[key];
-      if (entry) byModel[key] = { ...entry };
-    }
-    const byChat: Record<string, AcpUsageArchivedRankEntry> = {};
-    for (const key of Object.keys(b.byChat).sort()) {
-      const entry = b.byChat[key];
-      if (entry) byChat[key] = { ...entry };
-    }
-    const hourly: Record<string, AcpUsageArchivedHourEntry> = {};
-    if (b.hourly) {
-      for (const hour of Object.keys(b.hourly).sort()) {
-        const entry = b.hourly[hour];
-        if (entry) hourly[hour] = { ...entry };
+    const base = serializeArchiveNodeStats(b);
+    let byNode: Record<string, AcpUsageDailyArchiveNodeStats> | undefined;
+    if (b.byNode && Object.keys(b.byNode).length > 0) {
+      const sortedByNode: Record<string, AcpUsageDailyArchiveNodeStats> = {};
+      for (const nodeId of Object.keys(b.byNode).sort()) {
+        const stats = b.byNode[nodeId];
+        if (stats) sortedByNode[nodeId] = serializeArchiveNodeStats(stats);
+      }
+      if (Object.keys(sortedByNode).length > 0) {
+        byNode = sortedByNode;
       }
     }
     return {
       date: b.date,
-      calls: b.calls,
-      totalTokens: b.totalTokens,
-      inputTokens: b.inputTokens,
-      cachedReadTokens: b.cachedReadTokens,
-      cachedWriteTokens: b.cachedWriteTokens,
-      outputTokens: b.outputTokens,
-      thoughtTokens: b.thoughtTokens,
-      ...(Object.keys(hourly).length > 0 ? { hourly } : {}),
-      byModel,
-      byChat,
+      ...base,
+      ...(byNode ? { byNode } : {}),
     };
   });
 }
@@ -2002,6 +2324,11 @@ function normalizeStoredRecord(raw: unknown): AcpUsageLedgerRecord | null {
       : undefined;
   const sessionRecreated = record.sessionRecreated === true ? true : undefined;
   const prefixChanged = record.prefixChanged === true ? true : undefined;
+  const nodeId =
+    typeof record.nodeId === 'string' && record.nodeId.trim()
+      ? sanitizeLedgerNodeId(record.nodeId)
+      : undefined;
+  const nodeName = sanitizeLedgerNodeName(record.nodeName);
   return {
     id,
     ts: Math.trunc(ts),
@@ -2024,6 +2351,8 @@ function normalizeStoredRecord(raw: unknown): AcpUsageLedgerRecord | null {
     ...(turnMode ? { turnMode } : {}),
     ...(sessionRecreated ? { sessionRecreated: true } : {}),
     ...(prefixChanged ? { prefixChanged: true } : {}),
+    ...(nodeId ? { nodeId } : {}),
+    ...(nodeName ? { nodeName } : {}),
   };
 }
 
@@ -2201,6 +2530,10 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
         : undefined;
     const sessionRecreated = source.sessionRecreated === true ? true : undefined;
     const prefixChanged = source.prefixChanged === true ? true : undefined;
+    const hasExplicitNodeId =
+      typeof source.nodeId === 'string' && source.nodeId.trim().length > 0;
+    const nodeId = hasExplicitNodeId ? sanitizeLedgerNodeId(source.nodeId) : undefined;
+    const nodeName = sanitizeLedgerNodeName(source.nodeName);
     const record: AcpUsageLedgerRecord = {
       id: nextId,
       ts,
@@ -2228,6 +2561,8 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       ...(turnMode ? { turnMode } : {}),
       ...(sessionRecreated ? { sessionRecreated: true } : {}),
       ...(prefixChanged ? { prefixChanged: true } : {}),
+      ...(nodeId ? { nodeId } : {}),
+      ...(nodeName ? { nodeName } : {}),
     };
     nextId += 1;
     records.push(record);
@@ -2368,25 +2703,43 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
   const getDashboard = (
     periodRaw: unknown,
     contextUsage: AcpContextUsage | null,
+    filterOptions?: AcpUsageNodeFilterOptions,
   ): AcpUsageDashboardResponse => {
     const period = normalizeUsagePeriod(periodRaw);
     const current = nowMs();
     const todayStart = startOfLocalDay(current);
-    const scoped = filterRecords(records, period, todayStart, current);
+    const hasFilterOpts =
+      filterOptions !== undefined &&
+      (filterOptions.nodeScope !== undefined || filterOptions.activeNodeId !== undefined);
+    const resolvedFilter = resolveUsageNodeFilter(filterOptions);
+    const nodeMatchedRecords =
+      resolvedFilter.targetNodeId === null
+        ? records
+        : records.filter((rec) => rec && resolveRecordNodeId(rec) === resolvedFilter.targetNodeId);
+    const scoped = filterRecords(nodeMatchedRecords, period, todayStart, current);
     const archivedList = Array.from(dailyArchive.values());
-    const summary = aggregateLedger(records, period, current, archivedList);
+    const summary = aggregateLedger(records, period, current, archivedList, filterOptions);
     return {
       ok: true,
       period,
       contextUsage: normalizeContextUsage(contextUsage),
       summary,
-      // 看板按「最新在前」返回，前端无需二次排序。
+      // 看板按「最新在前」返回，前端无需二次排序；老记录缺省 nodeId 在视图层归一化为 'local'。
       records: scoped
         .slice()
         .sort((left, right) => right.ts - left.ts || right.id - left.id)
-        .map((record) => ({ ...record })),
-      totalRecordCount: records.length,
+        .map((record) => ({
+          ...record,
+          nodeId: resolveRecordNodeId(record),
+        })),
+      totalRecordCount: nodeMatchedRecords.length,
       quota: getQuotaSnapshot(),
+      ...(hasFilterOpts
+        ? {
+            nodeScope: resolvedFilter.scope,
+            activeNodeId: resolvedFilter.activeNodeId,
+          }
+        : {}),
     };
   };
 
@@ -2441,13 +2794,20 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
   };
 
   const getUsageOverview = (
-    opts: { sessionId?: string; chatLabel?: string } = {},
+    opts: {
+      sessionId?: string;
+      chatLabel?: string;
+      nodeScope?: string;
+      activeNodeId?: string;
+    } = {},
   ): AcpUsageOverview =>
     buildUsageOverview(records, {
       sessionId: opts.sessionId,
       chatLabel: opts.chatLabel,
       nowMs: nowMs(),
       archivedDays: Array.from(dailyArchive.values()),
+      ...(opts.nodeScope !== undefined ? { nodeScope: opts.nodeScope } : {}),
+      ...(opts.activeNodeId !== undefined ? { activeNodeId: opts.activeNodeId } : {}),
     });
 
   load();

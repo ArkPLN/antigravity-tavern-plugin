@@ -14,7 +14,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
-import { AGY_PLUGIN_VERSION } from '../shared/version.js';
+import {
+  AGY_PLUGIN_VERSION, PLUGIN_COMMIT, MIN_RECOMMENDED_AGY_VERSION, isAgyVersionOutdated,
+} from '../shared/version.js';
+import {
+  checkRemoteRepoLatest, detectUpdateMode, getUpdateState, normalizeRuntimePlatform,
+  probeAgyVersion, readBuildMeta, runAgyCliUpgrade, runLocalPluginUpdate, scheduleSelfRestart, UpdateError,
+} from '../shared/update-core.js';
+import type { SystemUpdateStatusResponse } from '../shared/remote-node-protocol.js';
 import {
   BRIDGE_MODEL,
   BRIDGE_V1_PATH,
@@ -45,6 +52,8 @@ import {
   persistAcpPreferences,
   persistEngineMode,
   readAcpRuntimeConfig,
+  resolveAcpAutoCleanOnDirty,
+  resolveAcpAutoRefreshConfig,
   resolveAcpKeepAliveConfig,
   resolveAcpSessionPolicy,
   resolveCompatAssistantPrefill,
@@ -58,6 +67,15 @@ import {
   type AcpPromptsResponse,
 } from './acp-prompt-inspector.js';
 import { AcpDiagnosticLog } from './acp-diagnostic-log.js';
+import {
+  displayEmail,
+  AcpNodeRegistry,
+  AcpNodeRegistryError,
+  AcpNodeRouter,
+} from './acp-node-registry.js';
+import { allowsRemoteWebLogin, LOCAL_NODE_ID } from '../shared/remote-node-protocol.js';
+
+const REMOTE_NODE_AUTH_LOCAL_ONLY = 'REMOTE_NODE_AUTH_LOCAL_ONLY';
 import {
   AcpPromptLayersStore,
   createAcpPromptLayersStore,
@@ -95,6 +113,8 @@ import {
   type AcpUsageLedger,
 } from './acp-usage-ledger.js';
 import {
+  ACP_AUTH_MESSAGES,
+  extractAuthUrl,
   createAcpAuthManager,
   type AcpAuthChangedOutcome,
   type AcpAuthManager,
@@ -258,6 +278,12 @@ const acpDiagnosticLog = new AcpDiagnosticLog();
  * 绝不读取 / 解析任何凭据文件，也绝不把授权码写盘 / 写日志 / 回显。
  */
 let authManagerRef: AcpAuthManager | null = null;
+/** 运行节点注册表单例（跨 Safe / ACP 模式共享，exit() 时复位）。 */
+let nodeRegistryRef: AcpNodeRegistry | null = null;
+/** 独立运行节点路由器（仅在 ACP 控制器未启用时兜底，用于节点测试/切换/远端额度刷新）。 */
+let nodeRouterRef: AcpNodeRouter | null = null;
+/** 单测专用：覆盖本机 agy 可用性探测函数（生产恒为 null）。 */
+let localAgyProbeOverride: (() => boolean) | null = null;
 
 /** 最近一次成功重启的触发时间（3 秒防重复触发节流）。 */
 let lastRestartTriggeredAt = 0;
@@ -520,6 +546,77 @@ function isAcpBranchActive(): boolean {
 }
 
 /**
+ * 获取（或懒创建）运行节点注册表单例。
+ *
+ * 自动把所有远端节点密钥注册进 `acpDiagnosticLog` 动态脱敏器，
+ * 保证任何错误日志/状态响应绝不泄露明文密钥。
+ */
+function ensureNodeRegistry(): AcpNodeRegistry | null {
+  if (nodeRegistryRef) return nodeRegistryRef;
+  const dir = String(pluginDataDirRef ?? '').trim();
+  if (!dir) return null;
+  try {
+    nodeRegistryRef = new AcpNodeRegistry({
+      dataDir: dir,
+      ...(localAgyProbeOverride
+        ? { probeLocalAgy: localAgyProbeOverride }
+        : isAcpDisabledByEnv()
+          ? { probeLocalAgy: () => false }
+          : {}),
+      onSecretsChanged: (secrets) => {
+        for (const s of secrets) {
+          acpDiagnosticLog.registerRedactedLiteral(s);
+        }
+      },
+    });
+    for (const secret of nodeRegistryRef.getAllSecrets()) {
+      acpDiagnosticLog.registerRedactedLiteral(secret);
+    }
+    return nodeRegistryRef;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    bridgeLog('acp node registry init failed: ' + previewText(message));
+    nodeRegistryRef = null;
+    return null;
+  }
+}
+
+/**
+ * 获取当前活跃的运行节点路由器：
+ * - ACP 控制器已就绪时直接复用其持有的路由器（共享连接缓存与忙碌状态）；
+ * - 否则懒建独立路由器，保证 Safe Mode 或测试环境下 `/ui/acp/nodes/*` 完整可用。
+ */
+function ensureNodeRouter(): AcpNodeRouter | null {
+  const controllerRouter = acpController?.getNodeRouter() ?? null;
+  if (controllerRouter) return controllerRouter;
+  if (nodeRouterRef) return nodeRouterRef;
+  const registry = ensureNodeRegistry();
+  if (!registry) return null;
+  nodeRouterRef = new AcpNodeRouter({
+    registry,
+    localManager: null,
+    logger: (level, message) => bridgeLog('acp-node[' + level + '] ' + message),
+  });
+  return nodeRouterRef;
+}
+
+/** 若当前活跃运行节点为远端节点，返回其公开元信息；否则返回 null。 */
+function getActiveRemoteNodeInfo(): { id: string; name: string; type: 'remote' } | null {
+  const registry = ensureNodeRegistry();
+  if (!registry) return null;
+  const active = registry.getActiveNodeInfo();
+  if (active.type === 'remote') {
+    return { id: active.id, name: active.name, type: 'remote' };
+  }
+  return null;
+}
+
+/** 单测专用：注入本机 agy 可用性探测桩，避免测试进程探测真实宿主机命令。 */
+export function setLocalAgyProbeOverrideForTesting(probe: (() => boolean) | null): void {
+  localAgyProbeOverride = typeof probe === 'function' ? probe : null;
+}
+
+/**
  * 懒创建 ACP 控制器（`safe → acp` 热切换的唯一装配入口）。
  *
  * 模型继承由 `createAcpModeController` 统一完成：`acp-sessions.json` 尚不存在时
@@ -554,15 +651,26 @@ function ensureAcpController(): boolean {
       // `acp-prompt-layers.json` 的 `tail.mode` / `tail.includeFullPreset`
       //（旧 `full_preset` 已在存储首次加载时无损迁移）。
       acpSessionPolicy: resolveAcpSessionPolicy(pluginDataDirRef),
+      acpAutoCleanOnDirty: resolveAcpAutoCleanOnDirty(pluginDataDirRef),
+      acpAutoRefresh: resolveAcpAutoRefreshConfig(pluginDataDirRef),
       acpKeepAlive: resolveAcpKeepAliveConfig(pluginDataDirRef),
       // 三层提示词编排：与安全模式 /ui 路由共享同一存储实例（唯一真相源）。
       promptLayersStore: getPromptLayersStore(),
       diagnosticLog: acpDiagnosticLog,
+      // 运行节点注册表：跨模式与 /ui/acp/nodes* 共享同一实例。
+      ...(ensureNodeRegistry() ? { nodeRegistry: ensureNodeRegistry() } : {}),
+      ...(localAgyProbeOverride ? { probeLocalAgy: localAgyProbeOverride } : {}),
       // #10：环回 `/v1` 监听器就绪后，ACP 的 `/ui/config` 同样指向它。
       resolveV1Port: (fallbackPort: number) => resolveEffectiveV1Port(fallbackPort),
       // 登录掉线联动：对话遇到 401 / -32000 登录失效时，立刻清空磁盘与内存账号缓存并广播最新状态。
       onAuthInvalidated: () => {
         try {
+          const remote = getActiveRemoteNodeInfo();
+          if (remote) {
+            ensureNodeRegistry()?.rememberAccount(remote.id, '', 'unauthenticated');
+            acpController?.broadcastStatus();
+            return;
+          }
           const cleared = authManagerRef?.invalidateAuthCache() === true;
           if (cleared) acpController?.broadcastStatus();
         } catch {
@@ -1504,6 +1612,11 @@ async function triggerLauncherReload(
 /** 当前真实账号邮箱（控制器缺失 / 异常时恒为空串，绝不抛错）。 */
 function currentAccountLabel(): string {
   try {
+    const remote = getActiveRemoteNodeInfo();
+    if (remote) {
+      const registry = ensureNodeRegistry();
+      return registry?.isRemoteAuthenticated(remote.id) ? registry.getRemoteNode(remote.id)?.lastKnownEmail ?? '' : '';
+    }
     return authManagerRef?.getAccountLabel() ?? '';
   } catch {
     return '';
@@ -1519,6 +1632,8 @@ function currentAccountLabel(): string {
 function currentAuthenticated(): boolean {
   if (authenticatedOverride !== null) return authenticatedOverride;
   try {
+    const remote = getActiveRemoteNodeInfo();
+    if (remote) return ensureNodeRegistry()?.isRemoteAuthenticated(remote.id) === true;
     return authManagerRef?.isAuthenticated() === true;
   } catch {
     return false;
@@ -1558,6 +1673,7 @@ function buildAccountSnapshotFields(): {
 /** 账号手动刷新的剩余冷却秒数（控制器缺失 / 异常时按 0 = 可刷新处理）。 */
 function currentAccountCooldownRemainingSec(): number {
   try {
+    if (getActiveRemoteNodeInfo()) return 0;
     return authManagerRef?.getAccountCooldownRemainingSec() ?? 0;
   } catch {
     return 0;
@@ -1571,6 +1687,7 @@ function currentAccountCooldownRemainingSec(): number {
  * 单测与显式禁用环境下 `probeAcpAccountEmail` 恒回空串（不拉起真实子进程）。
  */
 async function ensureAccountEmailCachedSafe(): Promise<void> {
+  if (getActiveRemoteNodeInfo()) return;
   const manager = ensureAuthManager();
   if (!manager) return;
   try {
@@ -1595,6 +1712,7 @@ async function ensureAccountEmailCachedSafe(): Promise<void> {
  * @returns 当前纯内存缓存里的账号标签（未探测到恒为空串）。
  */
 function warmAccountEmailWithoutBlocking(): string {
+  if (getActiveRemoteNodeInfo()) return currentAccountLabel();
   const manager = ensureAuthManager();
   if (!manager) return '';
   const cached = manager.getAccountLabel();
@@ -1682,7 +1800,11 @@ export function formatAcpModelsError(rawError: unknown): string {
 }
 
 /** 账本不可用时的空看板（形状与账本完全一致，绝不 500）。 */
-function emptyUsageDashboard(periodRaw: unknown): AcpUsageDashboardResponse {
+function emptyUsageDashboard(
+  periodRaw: unknown,
+  nodeScope?: string,
+  activeNodeId?: string,
+): AcpUsageDashboardResponse {
   const period = normalizeUsagePeriodSafe(periodRaw);
   return {
     ok: true,
@@ -1712,6 +1834,8 @@ function emptyUsageDashboard(periodRaw: unknown): AcpUsageDashboardResponse {
     records: [],
     totalRecordCount: 0,
     quota: { available: false, pools: [], fetchedAt: null, cooldownRemainingSec: 0 },
+    ...(nodeScope ? { nodeScope } : {}),
+    ...(activeNodeId ? { activeNodeId } : {}),
   };
 }
 
@@ -3913,7 +4037,54 @@ export function createBridgeRouter(options: BridgeRouterOptions = {}) {
  * 官方插件生命周期
  * ------------------------------------------------------------------ */
 
-export async function init(router: RouterLike): Promise<void> {
+export interface SystemUpdateHooks {
+  probeAgyVersion?: typeof probeAgyVersion;
+  checkRemoteRepoLatest?: typeof checkRemoteRepoLatest;
+  runLocalPluginUpdate?: typeof runLocalPluginUpdate;
+  runAgyCliUpgrade?: typeof runAgyCliUpgrade;
+  scheduleSelfRestart?: typeof scheduleSelfRestart;
+  isBusy?: () => boolean;
+}
+
+// A copied plugin can live inside SillyTavern's own checkout. Never update that repo.
+function resolvePluginRepoRoot(): string | undefined {
+  const pluginDir = resolvePluginFileDir();
+  return [
+    process.env.AGY_TAVERN_INSTALL_DIR,
+    pluginDir && path.resolve(pluginDir, '../..'),
+    process.cwd(),
+    // Launcher starts ST with cwd set to the ST directory, but inherits the launch shell's PWD.
+    process.env.PWD,
+    process.env.INIT_CWD,
+    path.join(os.homedir(), 'antigravity-tavern-plugin'),
+  ].find(root => root && ['.git', 'scripts/build.mjs', 'src/st-server-plugin/index.ts']
+    .every(file => fs.existsSync(path.join(root, file))));
+}
+
+const forbiddenUpdateKeys = new Set([
+  'repoUrl', 'repo', 'branch', 'ref', 'command', 'cmd', 'script', 'scriptUrl', 'url',
+  'installerUrl', 'version',
+]);
+
+function sendUpdateError(res: BridgeResponseLike, err: unknown): void {
+  if (!(err instanceof UpdateError || err instanceof AcpNodeRegistryError)) {
+    sendJson(res, 500, { ok: false, error: { code: 'UPDATE_FAILED', message: '更新操作失败。' } });
+    return;
+  }
+  const details = err instanceof UpdateError ? {
+    ...(err.manualCommand ? { manualCommand: err.manualCommand } : {}),
+    ...(err.rolledBack !== undefined ? { rolledBack: err.rolledBack } : {}),
+  } : err.details;
+  sendJson(res, err.statusCode, {
+    ok: false,
+    error: {
+      code: err.code, message: err.message,
+      ...(details && Object.keys(details).length ? { details } : {}),
+    },
+  });
+}
+
+export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): Promise<void> {
   const pluginDataDir = resolvePluginDataDir();
   const tavernDataDir = resolveTavernDataDir(pluginDataDir);
   // 独立 ST / Docker 首次启动：三处都无密钥时自动生成 64 位强随机密钥并原子落盘
@@ -4351,6 +4522,7 @@ export async function init(router: RouterLike): Promise<void> {
   router.get(
     '/health',
     guard(async (_req, res) => {
+      const { currentVersion, currentCommit } = localUpdateOptions();
       sendJson(res, 200, {
         ok: true,
         plugin: info.id,
@@ -4359,7 +4531,8 @@ export async function init(router: RouterLike): Promise<void> {
         ...coordinator!.getSnapshot(),
         // 以下三项为**增量**字段（既有字段与顺序保持逐字不变）：前端「扩展程序」
         // 菜单据此展示版本号、运行环境与暂停 / 恢复开关的真实状态。
-        pluginVersion: BRIDGE_PLUGIN_VERSION,
+        pluginVersion: currentVersion || BRIDGE_PLUGIN_VERSION,
+        pluginCommit: currentCommit || PLUGIN_COMMIT,
         runtimeEnv: detectRuntimeEnv(),
         paused: bridgePaused === true,
       });
@@ -4369,6 +4542,136 @@ export async function init(router: RouterLike): Promise<void> {
   /* ------------------------------------------------------------------ *
    * 扩展程序菜单：运行环境 / 版本号只读快照 + 暂停 / 恢复
    * ------------------------------------------------------------------ */
+
+  const repoRoot = resolvePluginRepoRoot();
+  const agyBinPath = readAcpRuntimeConfig(pluginDataDir).acpCommand;
+  const isBusy = hooks.isBusy ?? (() => acpController?.engine.isLocalBusy() ?? false);
+
+  function localUpdateOptions() {
+    const env = process.env;
+    const target = 'plugin' as const;
+    const { mode, manualCommand } = detectUpdateMode({ target, repoRoot, env });
+    const meta = mode === 'docker-hot'
+      ? readBuildMeta(env.AGY_TAVERN_PLUGIN_DIR || resolvePluginFileDir()) : null;
+    const canRestart = mode === 'docker-hot' || (mode === 'git' &&
+      (canRestartLocalService(pluginDataDir) || (process.platform === 'linux' && !!env.INVOCATION_ID)));
+    return {
+      target, repoRoot, env, agyBinPath, isBusy, canRestart, manualCommand, updateMode: mode,
+      currentVersion: meta?.version ?? PLUGIN_VERSION,
+      currentCommit: meta?.commit ?? PLUGIN_COMMIT,
+    };
+  }
+
+  async function localStatus(nodeId?: string): Promise<SystemUpdateStatusResponse> {
+    const { currentVersion, currentCommit, canRestart, updateMode, manualCommand } = localUpdateOptions();
+    const agyVersion = await (hooks.probeAgyVersion ?? probeAgyVersion)({ agyBinPath });
+    const versions = {
+      agyVersion, agyOutdated: isAgyVersionOutdated(agyVersion),
+      minRecommendedAgyVersion: MIN_RECOMMENDED_AGY_VERSION, updateMode,
+    };
+    acpController?.engine.setVersionStatus({ ...versions, pluginCommit: currentCommit });
+    return {
+      ok: true, currentVersion, currentCommit, ...versions, canRestart, ...getUpdateState(),
+      platform: normalizeRuntimePlatform(),
+      agyCliUpdateRequired: acpController?.engine.isAgyCliUpdateRequired(nodeId) ?? false,
+      ...(manualCommand ? { manualCommand } : {}),
+    };
+  }
+
+  router.get('/ui/acp/system/update-status', guard(async (req, res) => {
+    if (rejectCrossSite(req, res)) return;
+    setNoStore(res);
+    try {
+      sendJson(res, 200, await localStatus(LOCAL_NODE_ID));
+    } catch (err) {
+      sendUpdateError(res, err);
+    }
+  }));
+
+  function schedulePluginRestart(docker: boolean, req: BridgeRequestLike): void {
+    if (!hooks.scheduleSelfRestart && !docker && canRestartLocalService(pluginDataDir)) {
+      const port = launcherPortOverride ?? resolveLauncherPort(pluginDataDir);
+      const localPort = Number(req.socket?.localPort);
+      setTimeout(() => {
+        void triggerLauncherReload(port, localPort > 0 ? { port: localPort } : {}).catch(() => undefined);
+      }, 400).unref();
+      return;
+    }
+    (hooks.scheduleSelfRestart ?? scheduleSelfRestart)({ docker, delayMs: 400, closeServer: exit });
+  }
+
+  router.post('/ui/acp/nodes/:id/restart', guard(async (req, res) => {
+    if (rejectCrossSite(req, res)) return;
+    setNoStore(res);
+    try {
+      if (Object.keys(req.body ?? {}).some(key => forbiddenUpdateKeys.has(key))) {
+        throw new UpdateError(400, 'REMOTE_NODE_RESTART_PARAMS_FORBIDDEN', '重启请求不接受自定义参数。');
+      }
+      const id = String(req.params?.id ?? '').trim();
+      if (!id || id === LOCAL_NODE_ID) {
+        throw new UpdateError(400, 'REMOTE_NODE_RESTART_INVALID_TARGET', '仅支持对远端节点发起远程重启。');
+      }
+      const nodeRouter = ensureNodeRouter();
+      if (!nodeRouter) throw new UpdateError(503, 'REMOTE_NODE_ROUTER_UNAVAILABLE', '运行节点路由器尚未就绪。');
+      const result = await nodeRouter.restartRemoteNode(id);
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (!res.headersSent) sendUpdateError(res, err);
+    }
+  }));
+
+  for (const action of ['check-update', 'update', 'agy/upgrade'] as const) {
+    for (const scope of ['system', 'nodes/:id'] as const) {
+      router.post(`/ui/acp/${scope}/${action}`, guard(async (req, res) => {
+        if (rejectCrossSite(req, res)) return;
+        setNoStore(res);
+        try {
+          if (Object.keys(req.body ?? {}).some(key => forbiddenUpdateKeys.has(key))) {
+            throw new UpdateError(400, 'UPDATE_INVALID_ARGUMENT', '不允许指定更新来源、版本或命令。');
+          }
+          const id = scope === 'system' ? LOCAL_NODE_ID : String(req.params?.id ?? '').trim();
+          if (id !== LOCAL_NODE_ID) {
+            const router = ensureNodeRouter();
+            if (!router) throw new UpdateError(503, 'REMOTE_NODE_ROUTER_UNAVAILABLE', '运行节点路由器尚未就绪。');
+            const result = action === 'check-update' ? await router.checkRemoteNodeUpdate(id)
+              : action === 'update' ? await router.triggerRemoteNodeUpdate(id)
+              : await router.upgradeRemoteNodeAgy(id);
+            if (action === 'agy/upgrade' && result.ok) {
+              acpController?.engine.clearAgyCliUpdateRequired(id);
+            }
+            sendJson(res, 200, result);
+            return;
+          }
+
+          const options = localUpdateOptions();
+          if (action === 'check-update') {
+            sendJson(res, 200, await (hooks.checkRemoteRepoLatest ?? checkRemoteRepoLatest)(options));
+            return;
+          }
+          if (isBusy() || (action === 'update' && acpController?.getNodeRouter()?.isAnyTargetBusy())) {
+            throw new UpdateError(409, action === 'update' ? 'SYSTEM_UPDATE_BUSY' : 'AGY_UPGRADE_BUSY',
+              '当前节点有对话正在生成，请等待本轮结束后再试。');
+          }
+          if (action === 'agy/upgrade') {
+            const result = await (hooks.runAgyCliUpgrade ?? runAgyCliUpgrade)({
+              ...options,
+              onReloadAcp: async () => {
+                await acpController?.engine.reloadIdleAcpDriver();
+                acpController?.engine.clearAgyCliUpdateRequired(LOCAL_NODE_ID);
+              },
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          const result = await (hooks.runLocalPluginUpdate ?? runLocalPluginUpdate)(options);
+          sendJson(res, 200, result);
+          if (result.ok && result.restarting) schedulePluginRestart(result.updateMode === 'docker-hot', req);
+        } catch (err) {
+          if (!res.headersSent) sendUpdateError(res, err);
+        }
+      }));
+    }
+  }
 
   /**
    * `GET /ui/acp/status`：扩展程序菜单的轻量只读快照。
@@ -4386,9 +4689,18 @@ export async function init(router: RouterLike): Promise<void> {
       const bridgeV1Url = resolveBridgeV1UrlForUi();
       // 可选 chatKey：预约态严格按聊天键隔离，缺省时按当前活跃聊天解析。
       const statusChatKey = readOptionalQuery(req as BridgeRequestLike, 'chatKey');
+      const activeNodeId = ensureNodeRegistry()?.getActiveNodeId() || LOCAL_NODE_ID;
+      const status = await localStatus(activeNodeId);
       sendJson(res, 200, {
         ok: true,
-        pluginVersion: BRIDGE_PLUGIN_VERSION,
+        activeNodeId,
+        pluginVersion: status.currentVersion,
+        pluginCommit: status.currentCommit,
+        agyVersion: status.agyVersion,
+        agyOutdated: status.agyOutdated,
+        agyCliUpdateRequired: status.agyCliUpdateRequired,
+        minRecommendedAgyVersion: status.minRecommendedAgyVersion,
+        updateMode: status.updateMode,
         runtimeEnv: detectRuntimeEnv(),
         paused: bridgePaused === true,
         engineMode: activeMode,
@@ -4502,6 +4814,7 @@ export async function init(router: RouterLike): Promise<void> {
       // 用量看板是随回合实时变化的敏感只读快照：绝不允许任何中间层缓存。
       setNoStore(res);
       const period = readOptionalQuery(req as BridgeRequestLike, 'period');
+      const nodeScopeParam = readOptionalQuery(req as BridgeRequestLike, 'nodeScope');
       // P1 修复：本端点**绝不**同步等待 4.5s 的账号 PTY 探测超时（真机未登录
       // 容器首拍曾阻塞 4.52s）。这里只读纯内存快照：未探测过时仅后台
       // fire-and-forget 预热一次，本地用量账本统计立刻毫秒级返回。
@@ -4511,16 +4824,27 @@ export async function init(router: RouterLike): Promise<void> {
       const authenticated = currentAuthenticated();
       if (isAcpBranchActive()) {
         sendJson(res, 200, {
-          ...acpController!.getUsageDashboard(period),
+          ...acpController!.getUsageDashboard(period, nodeScopeParam || undefined),
           accountLabel,
           authenticated,
           accountCooldownRemainingSec,
         });
         return;
       }
+      const registry = ensureNodeRegistry();
+      const activeNodeId = registry?.getActiveNodeId() || LOCAL_NODE_ID;
+      const effectiveNodeScope =
+        (nodeScopeParam && nodeScopeParam.trim()) ||
+        registry?.getUsageNodeScope() ||
+        '__active__';
       const ledger = ensureUsageLedger();
       sendJson(res, 200, {
-        ...(ledger ? ledger.getDashboard(period, null) : emptyUsageDashboard(period)),
+        ...(ledger
+          ? ledger.getDashboard(period, null, {
+              nodeScope: effectiveNodeScope,
+              activeNodeId,
+            })
+          : emptyUsageDashboard(period, effectiveNodeScope, activeNodeId)),
         accountLabel,
         authenticated,
         accountCooldownRemainingSec,
@@ -4538,6 +4862,82 @@ export async function init(router: RouterLike): Promise<void> {
     '/ui/acp/quota/refresh',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
+      // 活跃节点为远端节点：严格仅查询当前活跃远端节点的 /node/v1/quota/refresh，
+      // 绝不触达本机 CLI 或轮询任何非活跃节点。
+      const activeRemote = getActiveRemoteNodeInfo();
+      if (activeRemote) {
+        setNoStore(res);
+        let refreshed: AcpQuotaRefreshResponse;
+        if (isAcpBranchActive() && acpController) {
+          refreshed = await acpController.refreshOfficialQuota();
+        } else {
+          const nodeRouter = ensureNodeRouter();
+          if (!nodeRouter) {
+            refreshed = emptyQuotaRefresh();
+          } else {
+            try {
+              const remoteRes = await nodeRouter.refreshActiveRemoteQuota();
+              const quota: OfficialQuotaSnapshot = remoteRes?.quota ?? {
+                available: false,
+                pools: [],
+                fetchedAt: Date.now(),
+                cooldownRemainingSec: 0,
+              };
+              refreshed = {
+                ok: remoteRes?.ok !== false,
+                refreshed: remoteRes?.refreshed === true || quota.available === true,
+                cooldown: remoteRes?.cooldown === true,
+                quota,
+              };
+            } catch (error) {
+              const code =
+                error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+                  ? String((error as { code: string }).code)
+                  : 'REMOTE_NODE_UNREACHABLE';
+              refreshed = {
+                ok: false,
+                refreshed: false,
+                cooldown: false,
+                quota: {
+                  available: false,
+                  pools: [],
+                  fetchedAt: Date.now(),
+                  cooldownRemainingSec: 0,
+                  error: code,
+                },
+              };
+            }
+          }
+        }
+        const quotaAvailable = refreshed.quota?.available === true;
+        const quotaPools = Array.isArray(refreshed.quota?.pools) ? refreshed.quota.pools.length : 0;
+        if (quotaAvailable) {
+          acpDiagnosticLog.record({
+            level: 'info',
+            category: 'quota',
+            summary: `已刷新远端节点「${activeRemote.name}」官方剩余额度`,
+            meta: { available: true, pools: quotaPools, nodeId: activeRemote.id },
+          });
+        } else {
+          acpDiagnosticLog.record({
+            level: 'warn',
+            category: 'quota',
+            summary: `远端节点「${activeRemote.name}」官方剩余额度查询失败或暂无可用数据`,
+            errorCode: String(refreshed.quota?.error ?? '').trim() || 'ACP_QUOTA_UNAVAILABLE',
+            meta: { available: false, pools: quotaPools, nodeId: activeRemote.id },
+          });
+        }
+        sendJson(res, 200, {
+          ...refreshed,
+          accountLabel: ensureNodeRegistry()?.getRemoteNode(activeRemote.id)?.lastKnownEmail ?? '',
+          authenticated: quotaAvailable || currentAuthenticated(),
+          activeNodeId: activeRemote.id,
+          activeNodeName: activeRemote.name,
+          activeNodeType: 'remote',
+        });
+        return;
+      }
+
       // 首次按需探测 1 次（之后纯内存）：正常额度刷新**绝不**重新探测邮箱。
       await ensureAccountEmailCachedSafe();
       // 手动点击刷新额度（非 30s 冷却期）：并发顺手刷新一次模型列表（不阻塞额度返回；变动时 SSE 推送并提示）。
@@ -4731,20 +5131,85 @@ export async function init(router: RouterLike): Promise<void> {
     lastLoginAt: null,
   });
 
-  /**
-   * `GET /ui/acp/auth/status`：只读当前登录状态 + 真实账号邮箱 +（可选）额度快照。
-   *
-   * **按需且只探测一次**：进程内第一次需要展示账号时调用
-   * `ensureAccountEmailCached()`（命中官方启动横幅后立刻终止子进程），
-   * 之后全部走内存缓存，**零子进程、零开销**。
-   *
-   * 红线：绝不读取任何凭据文件，也绝不发起任何网络调用。
-   */
+  const proxyRemoteAuth = async (
+    action: 'status' | 'start' | 'submit' | 'cancel' | 'refresh-account',
+    res: BridgeResponseLike,
+    code?: unknown,
+  ): Promise<boolean> => {
+    const active = getActiveRemoteNodeInfo();
+    if (!active) return false;
+    setNoStore(res);
+    const registry = ensureNodeRegistry();
+    const record = registry?.getRemoteNode(active.id);
+    const allowed = allowsRemoteWebLogin(record?.endpoint ?? '');
+    const node = {
+      activeNodeId: active.id,
+      activeNodeName: active.name,
+      activeNodeType: 'remote',
+      authMode: allowed ? 'remote_web' : 'remote_terminal',
+    };
+    if (!allowed && (action === 'start' || action === 'submit')) {
+      sendJson(res, 400, {
+        ...authUnavailable(), ...node,
+        error: REMOTE_NODE_AUTH_LOCAL_ONLY,
+        code: REMOTE_NODE_AUTH_LOCAL_ONLY,
+        message: '公网明文 HTTP 不允许网页登录，请改用内置 HTTPS 自签证书、VPN 或 SSH 隧道。',
+      });
+      return true;
+    }
+    const client = ensureNodeRouter()?.getRemoteClientForNode(active.id);
+    if (!client || !registry || !record) {
+      sendJson(res, 503, { ...authUnavailable(), ...node });
+      return true;
+    }
+    try {
+      const status = await {
+        status: () => client.getAuthStatus(),
+        start: () => client.startAuth(),
+        submit: () => client.submitAuthCode(typeof code === 'string' ? code : ''),
+        cancel: () => client.cancelAuth(),
+        'refresh-account': () => client.refreshAccount(),
+      }[action]();
+      if (!['idle', 'starting', 'waiting_code', 'exchanging', 'success', 'error'].includes(status.state)) {
+        throw new Error('Invalid auth state');
+      }
+      const remoteAuthState = status.remoteAuthState === 'authenticated' || status.remoteAuthState === 'unauthenticated'
+        ? status.remoteAuthState : 'unknown';
+      const email = displayEmail(status.accountEmail ?? status.accountLabel);
+      const success = action === 'submit' && status.ok && status.state === 'success';
+      if (registry.getRemoteNode(active.id)?.updatedAt === record.updatedAt) {
+        registry.rememberAccount(active.id, email, remoteAuthState, success);
+        if (success && registry.getActiveNodeId() === active.id) acpController?.clearActiveRemoteQuotaCache();
+      }
+      // Only forward known fields. Never relay child output or arbitrary remote errors.
+      const authUrl = allowed && status.state === 'waiting_code' ? extractAuthUrl(status.authUrl) : null;
+      sendJson(res, 200, {
+        ...node,
+        ok: status.ok === true,
+        state: status.state,
+        authUrl,
+        accountLabel: remoteAuthState === 'unauthenticated' ? '' : email,
+        accountLabelSource: status.accountLabelSource === 'live' || status.accountLabelSource === 'cached'
+          ? status.accountLabelSource : 'none',
+        authenticated: status.authenticated === true,
+        remoteAuthState,
+        accountCooldownRemainingSec: Number(status.accountCooldownRemainingSec) || 0,
+        expiresAt: Number(status.expiresAt) || null,
+        lastLoginAt: Number(status.lastLoginAt) || null,
+        busy: status.busy === true,
+        message: Object.values<string>(ACP_AUTH_MESSAGES).includes(status.message) ? status.message : '',
+      });
+    } catch {
+      sendJson(res, 502, { ...authUnavailable(), ...node, message: '远端节点登录服务不可用，请检查连接和节点版本。' });
+    }
+    return true;
+  };
+
   router.get(
     '/ui/acp/auth/status',
     guard(async (_req, res) => {
-      // 登录态含真实账号邮箱：绝不允许任何中间层缓存。
       setNoStore(res);
+      if (await proxyRemoteAuth('status', res)) return;
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
@@ -4757,19 +5222,21 @@ export async function init(router: RouterLike): Promise<void> {
         const message = error instanceof Error ? error.message : String(error);
         bridgeLog('acp account probe failed: ' + previewText(message));
       }
-      sendJson(res, 200, withAuthenticatedOverride(manager.getStatus()));
+      sendJson(res, 200, {
+        ...withAuthenticatedOverride(manager.getStatus()),
+        activeNodeId: LOCAL_NODE_ID,
+        activeNodeName: '本机 (Local)',
+        activeNodeType: 'local',
+        authMode: 'local_web',
+      });
     }),
   );
 
-  /**
-   * `POST /ui/acp/auth/start`：启动官方网页登录（`agy acp --login`）。
-   *
-   * 单并发：重复调用会先安全终止上一个挂起的登录子进程。
-   */
   router.post(
     '/ui/acp/auth/start',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
+      if (await proxyRemoteAuth('start', res)) return;
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
@@ -4779,17 +5246,12 @@ export async function init(router: RouterLike): Promise<void> {
     }),
   );
 
-  /**
-   * `POST /ui/acp/auth/submit`：提交用户在官方页面拿到的授权码。
-   *
-   * 红线：`code` 只在内存中透传给官方子进程 stdin，**绝不**写盘 / 写日志 / 回显。
-   */
   router.post(
     '/ui/acp/auth/submit',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
-      const body = bodyOf(req as BridgeRequestLike);
-      const code = body[ACP_AUTH_CODE_KEY];
+      const code = bodyOf(req as BridgeRequestLike)[ACP_AUTH_CODE_KEY];
+      if (await proxyRemoteAuth('submit', res, code)) return;
       if (typeof code !== 'string' || !code.trim()) {
         const manager = ensureAuthManager();
         sendJson(res, 400, {
@@ -4828,6 +5290,7 @@ export async function init(router: RouterLike): Promise<void> {
     '/ui/acp/auth/cancel',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
+      if (await proxyRemoteAuth('cancel', res)) return;
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
@@ -4851,6 +5314,7 @@ export async function init(router: RouterLike): Promise<void> {
     '/ui/acp/auth/refresh-account',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
+      if (await proxyRemoteAuth('refresh-account', res)) return;
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
@@ -4879,6 +5343,30 @@ export async function init(router: RouterLike): Promise<void> {
     '/ui/acp/auth/reconnect',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
+      const activeRemote = getActiveRemoteNodeInfo();
+      if (activeRemote) {
+        setNoStore(res);
+        const reconnected = isAcpBranchActive() && acpController
+          ? await acpController.reconnectAcp()
+          : Boolean(await ensureNodeRouter()?.reconnect().catch(() => false));
+        sendJson(res, 200, {
+          ok: reconnected,
+          state: 'idle',
+          accountLabel: acpController?.getActiveRemoteAccountLabel() ?? '',
+          authenticated: reconnected,
+          authUrl: null,
+          message: reconnected
+            ? `已通知远端节点「${activeRemote.name}」重连 ACP 子进程。`
+            : `远端节点「${activeRemote.name}」重连失败，请检查远端服务状态。`,
+          lastLoginAt: null,
+          activeNodeId: activeRemote.id,
+          activeNodeName: activeRemote.name,
+          activeNodeType: 'remote',
+          authMode: allowsRemoteWebLogin(ensureNodeRegistry()?.getRemoteNode(activeRemote.id)?.endpoint ?? '')
+            ? 'remote_web' : 'remote_terminal',
+        });
+        return;
+      }
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
@@ -4887,6 +5375,392 @@ export async function init(router: RouterLike): Promise<void> {
       sendJson(res, 200, await manager.reconnect());
     }),
   );
+
+  /* ---------------- 运行节点管理与手动切换（M2：本地 / 远端） ---------------- */
+
+  const sendNodeRegistryError = (res: BridgeResponseLike, error: unknown): void => {
+    if (error instanceof AcpNodeRegistryError) {
+      sendJson(res, error.statusCode, {
+        ok: false,
+        error: error.code,
+        code: error.code,
+        message: error.message,
+      });
+      return;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    bridgeLog('acp node route error: ' + previewText(message));
+    sendJson(res, 500, {
+      ok: false,
+      error: 'REMOTE_NODE_ERROR',
+      code: 'REMOTE_NODE_ERROR',
+      message: '运行节点操作失败。',
+    });
+  };
+
+  /** `GET /ui/acp/nodes`：读取运行节点列表与活跃节点状态（严格脱敏，绝不含明文 secret）。 */
+  router.get(
+    '/ui/acp/nodes',
+    guard(async (_req, res) => {
+      setNoStore(res);
+      const registry = ensureNodeRegistry();
+      if (!registry) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+          code: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+          message: '运行节点注册表尚未就绪。',
+        });
+        return;
+      }
+      const state = registry.toPublicState();
+      const email = authManagerRef?.getAccountLabel();
+      if (email) state.localNode.accountEmail = email;
+      sendJson(res, 200, {
+        ok: true,
+        ...state,
+      });
+    }),
+  );
+
+  /** `POST /ui/acp/nodes`：新增远端节点（SSRF 与公网明文 HTTP 门禁生效）。 */
+  router.post(
+    '/ui/acp/nodes',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      const registry = ensureNodeRegistry();
+      if (!registry) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+          code: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+          message: '运行节点注册表尚未就绪。',
+        });
+        return;
+      }
+      try {
+        const body = bodyOf(req as BridgeRequestLike);
+        const nodeRouter = ensureNodeRouter();
+        const addInput = {
+          ...(typeof body.note === 'string' ? { note: body.note } : {}),
+          name: String(body.name ?? ''),
+          endpoint: String(body.endpoint ?? ''),
+          secret: String(body.secret ?? ''),
+          ...(body.tlsCaPath !== undefined ? { tlsCaPath: String(body.tlsCaPath ?? '') } : {}),
+          ...(body.tlsCaPem !== undefined
+            ? { tlsCaPem: body.tlsCaPem === null ? null : String(body.tlsCaPem ?? '') }
+            : {}),
+          ...(body.allowInsecurePublicHttp !== undefined
+            ? { allowInsecurePublicHttp: body.allowInsecurePublicHttp === true }
+            : {}),
+          ...(body.activate === true ? { activate: true } : {}),
+        };
+        const node = nodeRouter
+          ? nodeRouter.addRemoteNode(addInput)
+          : registry.addRemoteNode(addInput);
+        if (isAcpBranchActive()) acpController?.broadcastStatus();
+        sendJson(res, 201, {
+          ok: true,
+          node,
+          state: registry.toPublicState(),
+        });
+      } catch (error) {
+        sendNodeRegistryError(res, error);
+      }
+    }),
+  );
+
+  /**
+   * `POST /ui/acp/nodes/test`：保存前连通性测试草稿参数。
+   * 若传入 `id` 且留空 `secret`，复用该已保存节点的既有密钥，绝不回显明文密钥。
+   */
+  router.post(
+    '/ui/acp/nodes/test',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      const nodeRouter = ensureNodeRouter();
+      if (!nodeRouter) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'REMOTE_NODE_ROUTER_UNAVAILABLE',
+          code: 'REMOTE_NODE_ROUTER_UNAVAILABLE',
+          message: '运行节点路由器尚未就绪。',
+        });
+        return;
+      }
+      try {
+        const body = bodyOf(req as BridgeRequestLike);
+        const result = await nodeRouter.testDraftConnection({
+          ...(typeof body.id === 'string' && body.id.trim() ? { id: body.id.trim() } : {}),
+          endpoint: String(body.endpoint ?? ''),
+          ...(typeof body.secret === 'string' ? { secret: body.secret } : {}),
+          ...(typeof body.tlsCaPath === 'string' ? { tlsCaPath: body.tlsCaPath } : {}),
+          ...(typeof body.tlsCaPem === 'string' ? { tlsCaPem: body.tlsCaPem } : {}),
+          ...(body.allowInsecurePublicHttp !== undefined
+            ? { allowInsecurePublicHttp: body.allowInsecurePublicHttp === true }
+            : {}),
+        });
+        sendJson(res, 200, result);
+      } catch (error) {
+        sendNodeRegistryError(res, error);
+      }
+    }),
+  );
+
+  /**
+   * `POST /ui/acp/nodes/active`：严格纯手动切换当前活跃运行节点。
+   * 正在生成时返回 HTTP 409 `REMOTE_NODE_SWITCH_BUSY`；切完广播 STATUS_UPDATE 与 MODELS_UPDATED。
+   */
+  router.post(
+    '/ui/acp/nodes/active',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      const registry = ensureNodeRegistry();
+      const nodeRouter = ensureNodeRouter();
+      if (!registry || !nodeRouter) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'REMOTE_NODE_ROUTER_UNAVAILABLE',
+          code: 'REMOTE_NODE_ROUTER_UNAVAILABLE',
+          message: '运行节点路由器尚未就绪。',
+        });
+        return;
+      }
+      try {
+        const body = bodyOf(req as BridgeRequestLike);
+        const nodeId = String(body.nodeId ?? body.id ?? '').trim();
+        const switched =
+          isAcpBranchActive() && acpController?.getNodeRouter()
+            ? acpController.switchActiveNode(nodeId)
+            : (() => {
+                const resSwitch = nodeRouter.switchActiveNode(nodeId);
+                if (resSwitch.changed) {
+                  acpDiagnosticLog.record({
+                    level: 'info',
+                    category: 'session',
+                    summary: `已手动切换运行节点: ${resSwitch.previousNodeId} -> ${resSwitch.activeNode.id} (${resSwitch.activeNode.type})`,
+                    meta: {
+                      previousNodeId: resSwitch.previousNodeId,
+                      activeNodeId: resSwitch.activeNode.id,
+                      activeNodeType: resSwitch.activeNode.type,
+                    },
+                  });
+                }
+                return resSwitch;
+              })();
+        if (switched.changed && switched.activeNode.type === 'remote') {
+          await nodeRouter.probeActiveRemoteHealth().catch(() => null);
+        }
+        sendJson(res, 200, {
+          ok: true,
+          ...switched,
+          state: registry.toPublicState(),
+        });
+      } catch (error) {
+        sendNodeRegistryError(res, error);
+      }
+    }),
+  );
+
+  /** `POST /ui/acp/usage/scope`：持久化用量统计节点筛选范围（`active` / `all` / `<nodeId>`）。 */
+  router.post(
+    '/ui/acp/usage/scope',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      const registry = ensureNodeRegistry();
+      if (!registry) {
+        sendJson(res, 503, {
+          ok: false,
+          error: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+          code: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+          message: '运行节点注册表尚未就绪。',
+        });
+        return;
+      }
+      try {
+        const body = bodyOf(req as BridgeRequestLike);
+        const scope = String(body.scope ?? body.usageNodeScope ?? body.nodeScope ?? '').trim();
+        const usageNodeScope = registry.setUsageNodeScope(scope);
+        sendJson(res, 200, {
+          ok: true,
+          usageNodeScope,
+          state: registry.toPublicState(),
+        });
+      } catch (error) {
+        sendNodeRegistryError(res, error);
+      }
+    }),
+  );
+
+  const handleTestSavedNode = guard(async (req, res) => {
+    if (rejectCrossSite(req, res)) return;
+    setNoStore(res);
+    const nodeRouter = ensureNodeRouter();
+    if (!nodeRouter) {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'REMOTE_NODE_ROUTER_UNAVAILABLE',
+        code: 'REMOTE_NODE_ROUTER_UNAVAILABLE',
+        message: '运行节点路由器尚未就绪。',
+      });
+      return;
+    }
+    const rawParams = (req as { params?: Record<string, unknown> }).params;
+    let id = typeof rawParams?.id === 'string' ? rawParams.id.trim() : '';
+    if (!id) {
+      const pathname = (String((req as { path?: string; url?: string }).path ?? req.url ?? '')
+        .split('?')[0] ?? '')
+        .replace(/^\/api\/plugins\/[^/]+/, '');
+      const m = /^\/ui\/acp\/nodes\/([^/]+)\/test$/.exec(pathname);
+      if (m) id = decodeURIComponent(m[1]!);
+    }
+    try {
+      const result = await nodeRouter.testNodeConnection(id);
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendNodeRegistryError(res, error);
+    }
+  });
+
+  const handleUpdateRemoteNode = guard(async (req, res) => {
+    if (rejectCrossSite(req, res)) return;
+    setNoStore(res);
+    const registry = ensureNodeRegistry();
+    if (!registry) {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+        code: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+        message: '运行节点注册表尚未就绪。',
+      });
+      return;
+    }
+    const rawParams = (req as { params?: Record<string, unknown> }).params;
+    let id = typeof rawParams?.id === 'string' ? rawParams.id.trim() : '';
+    if (!id) {
+      const pathname = (String((req as { path?: string; url?: string }).path ?? req.url ?? '')
+        .split('?')[0] ?? '')
+        .replace(/^\/api\/plugins\/[^/]+/, '');
+      const m = /^\/ui\/acp\/nodes\/([^/]+)$/.exec(pathname);
+      if (m) id = decodeURIComponent(m[1]!);
+    }
+    try {
+      const body = bodyOf(req as BridgeRequestLike);
+      const nodeRouter = ensureNodeRouter();
+      const patch = {
+        ...(body.note !== undefined ? { note: typeof body.note === 'string' ? body.note : '' } : {}),
+        ...(body.name !== undefined ? { name: String(body.name ?? '') } : {}),
+        ...(body.endpoint !== undefined ? { endpoint: String(body.endpoint ?? '') } : {}),
+        ...(body.secret !== undefined ? { secret: String(body.secret ?? '') } : {}),
+        ...(body.tlsCaPath !== undefined ? { tlsCaPath: String(body.tlsCaPath ?? '') } : {}),
+        ...(body.tlsCaPem !== undefined
+          ? { tlsCaPem: body.tlsCaPem === null ? null : String(body.tlsCaPem ?? '') }
+          : {}),
+        ...(body.allowInsecurePublicHttp !== undefined
+          ? { allowInsecurePublicHttp: body.allowInsecurePublicHttp === true }
+          : {}),
+      };
+      const node = nodeRouter
+        ? nodeRouter.updateRemoteNode(id, patch)
+        : registry.updateRemoteNode(id, patch);
+      if (registry.getActiveNodeId() === id) {
+        acpController?.clearActiveRemoteQuotaCache();
+        if (isAcpBranchActive()) acpController?.broadcastStatus();
+      }
+      sendJson(res, 200, {
+        ok: true,
+        node,
+        state: registry.toPublicState(),
+      });
+    } catch (error) {
+      sendNodeRegistryError(res, error);
+    }
+  });
+
+  const handleDeleteRemoteNode = guard(async (req, res) => {
+    if (rejectCrossSite(req, res)) return;
+    setNoStore(res);
+    const registry = ensureNodeRegistry();
+    if (!registry) {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+        code: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+        message: '运行节点注册表尚未就绪。',
+      });
+      return;
+    }
+    const rawParams = (req as { params?: Record<string, unknown> }).params;
+    let id = typeof rawParams?.id === 'string' ? rawParams.id.trim() : '';
+    if (!id) {
+      const pathname = (String((req as { path?: string; url?: string }).path ?? req.url ?? '')
+        .split('?')[0] ?? '')
+        .replace(/^\/api\/plugins\/[^/]+/, '');
+      const m = /^\/ui\/acp\/nodes\/([^/]+)$/.exec(pathname);
+      if (m) id = decodeURIComponent(m[1]!);
+    }
+    try {
+      const nodeRouter = ensureNodeRouter();
+      const result = nodeRouter
+        ? nodeRouter.deleteRemoteNode(id)
+        : registry.deleteRemoteNode(id);
+      await nodeRouter?.pruneRemovedClients();
+      acpController?.clearActiveRemoteQuotaCache();
+      if (isAcpBranchActive()) acpController?.broadcastStatus();
+      sendJson(res, 200, {
+        ok: true,
+        ...result,
+        state: registry.toPublicState(),
+      });
+    } catch (error) {
+      sendNodeRegistryError(res, error);
+    }
+  });
+
+  router.post('/ui/acp/nodes/:id/test', handleTestSavedNode);
+  if (typeof router.put === 'function') {
+    router.put('/ui/acp/nodes/:id', handleUpdateRemoteNode);
+  }
+  const routerWithPatch = router as unknown as {
+    patch?: (p: string, h: typeof handleUpdateRemoteNode) => void;
+  };
+  if (typeof routerWithPatch.patch === 'function') {
+    routerWithPatch.patch('/ui/acp/nodes/:id', handleUpdateRemoteNode);
+  }
+  if (typeof router.delete === 'function') {
+    router.delete('/ui/acp/nodes/:id', handleDeleteRemoteNode);
+  }
+  // 兼容精简测试 Router（缺少 put/patch/delete 或不支持路径参数时 via router.use 兜底）。
+  if (typeof router.use === 'function') {
+    router.use((req: any, res: any, next?: () => void) => {
+      const method = String(req?.method ?? 'GET').toUpperCase();
+      const rawUrl = String(req?.path ?? req?.url ?? '');
+      const rawPath = (rawUrl.split('?')[0] ?? '').trim();
+      const pathname = rawPath.replace(/^\/api\/plugins\/[^/]+/, '') || '/';
+      if (
+        (method === 'PUT' && typeof router.put !== 'function') ||
+        (method === 'PATCH' && typeof routerWithPatch.patch !== 'function')
+      ) {
+        if (/^\/ui\/acp\/nodes\/[^/]+$/.test(pathname)) {
+          void handleUpdateRemoteNode(req, res);
+          return;
+        }
+      }
+      if (
+        method === 'DELETE' &&
+        typeof router.delete !== 'function' &&
+        /^\/ui\/acp\/nodes\/[^/]+$/.test(pathname)
+      ) {
+        void handleDeleteRemoteNode(req, res);
+        return;
+      }
+      if (typeof next === 'function') next();
+    });
+  }
 
   /**
    * GET /ui/acp/prompts：逐回合提示词检视（↑ 发送 / ↓ 回复）。
@@ -5005,6 +5879,11 @@ export async function init(router: RouterLike): Promise<void> {
             ? patch.compatAssistantPrefill
             : resolveCompatAssistantPrefill(pluginDataDir),
         acpSessionPolicy: patch.acpSessionPolicy ?? resolveAcpSessionPolicy(pluginDataDir),
+        acpAutoCleanOnDirty:
+          typeof patch.acpAutoCleanOnDirty === 'boolean'
+            ? patch.acpAutoCleanOnDirty
+            : resolveAcpAutoCleanOnDirty(pluginDataDir),
+        acpAutoRefresh: patch.acpAutoRefresh ?? resolveAcpAutoRefreshConfig(pluginDataDir),
         acpKeepAlive: patch.acpKeepAlive ?? resolveAcpKeepAliveConfig(pluginDataDir),
         engineMode: activeMode,
       });
@@ -5638,8 +6517,11 @@ export async function init(router: RouterLike): Promise<void> {
     guard(async (req, res) => {
       const bridgeReq = req as BridgeRequestLike;
       if (isAcpBranchActive()) {
-        acpController!.handleStatus(bridgeReq, res as BridgeResponseLike);
-        return;
+        await localStatus();
+        if (isAcpBranchActive()) {
+          acpController!.handleStatus(bridgeReq, res as BridgeResponseLike);
+          return;
+        }
       }
       const conversationId = readConversationIdQuery(bridgeReq);
       sendJson(res, 200, {
@@ -5659,8 +6541,11 @@ export async function init(router: RouterLike): Promise<void> {
     guard(async (req, res) => {
       const bridgeReq = req as BridgeRequestLike;
       if (isAcpBranchActive()) {
-        acpController!.handleStatus(bridgeReq, res as BridgeResponseLike);
-        return;
+        await localStatus();
+        if (isAcpBranchActive()) {
+          acpController!.handleStatus(bridgeReq, res as BridgeResponseLike);
+          return;
+        }
       }
       const conversationId = readConversationIdQuery(bridgeReq);
       sendJson(res, 200, {
@@ -5698,7 +6583,7 @@ export async function init(router: RouterLike): Promise<void> {
         const quotaAvailable = refreshed.quota?.available === true;
         const quotaPools = Array.isArray(refreshed.quota?.pools) ? refreshed.quota.pools.length : 0;
         if (refreshed.refreshed === true && quotaAvailable) {
-          if (!currentAccountLabel()) {
+          if (!getActiveRemoteNodeInfo() && !currentAccountLabel()) {
             try {
               const manager = ensureAuthManager();
               if (manager) await manager.refreshAccountEmail({ bypassCooldown: true });
@@ -6605,6 +7490,15 @@ export async function exit(): Promise<void> {
     // 释放失败绝不阻断退出。
   }
   authManagerRef = null;
+  // 运行节点路由器与注册表复位（清理远端客户端缓存，绝不污染下一次 init()）。
+  try {
+    await nodeRouterRef?.dispose();
+  } catch {
+    // 释放失败绝不阻断退出。
+  }
+  nodeRouterRef = null;
+  nodeRegistryRef = null;
+  localAgyProbeOverride = null;
   launcherPortOverride = null;
   launcherReloadOverride = null;
   accountProbeOverride = null;

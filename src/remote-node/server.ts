@@ -1,0 +1,1685 @@
+import { AcpAuthManager, type AcpAuthManagerOptions } from '../st-server-plugin/acp-auth-manager.js';
+import type { AcpAuthStatusResponse } from '../shared/protocol.js';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+import {
+  AGY_OAUTH_TOKEN_FILE_NAME,
+  AcpClient,
+  AcpProtocolError,
+  DEFAULT_ACP_MODEL_ID,
+  composeNarrativeSystemPromptAppend,
+  createDefaultAcpLogger,
+  normalizeAcpChatKey,
+  normalizeAcpModelId,
+  normalizeAcpSessionId,
+  resolveDefaultAcpAppDataDirName,
+} from '../acp-driver/index.js';
+import type {
+  AcpLogger,
+  AcpModelInfo,
+  AcpTransport,
+  NarrativeToolGuardrailMode,
+} from '../acp-driver/index.js';
+import type { OfficialQuotaSnapshot } from '../shared/protocol.js';
+import {
+  REMOTE_NODE_CLIENT_ID_HEADER,
+  REMOTE_NODE_DEFAULT_HOST,
+  REMOTE_NODE_DEFAULT_PORT,
+  REMOTE_NODE_DISCONNECT_GRACE_MS,
+  REMOTE_NODE_MIN_CLIENT_PROTOCOL,
+  REMOTE_NODE_PROTOCOL_HEADER,
+  REMOTE_NODE_PROTOCOL_VERSION,
+  REMOTE_NODE_SESSION_LOCK_WAIT_MS,
+  REMOTE_NODE_SSE_KEEPALIVE_MS,
+  checkProtocolCompatibility,
+  normalizeClientInstanceId,
+} from '../shared/remote-node-protocol.js';
+import type {
+  RemoteEnsureSessionRequest,
+  RemoteEnsureSessionResponse,
+  RemoteNodeAuthState,
+  RemoteNodeCapabilities,
+  RemoteNodeHealthResponse,
+  RemoteNodeModelsResponse,
+  RemoteNodeQuotaRefreshResponse,
+  RemoteNodeRestartResponse,
+  RemoteReconnectResponse,
+  RemoteTranscriptResponse,
+  RemoteTurnCancelResponse,
+  RemoteTurnPromptRequest,
+  RemoteTurnSseEvent,
+  RemoteWorkspaceSyncRequest,
+  RemoteWorkspaceSyncResponse,
+} from '../shared/remote-node-protocol.js';
+import {
+  MIN_RECOMMENDED_AGY_VERSION, PLUGIN_COMMIT, PLUGIN_VERSION, isAgyVersionOutdated,
+} from '../shared/version.js';
+import {
+  UpdateError, checkRemoteRepoLatest, detectUpdateMode, getUpdateState,
+  normalizeRuntimePlatform, probeAgyVersion, readBuildMeta, runAgyCliUpgrade,
+  runRemoteNodeUpdate, scheduleSelfRestart, type RestartOptions, type UpdateDeps,
+} from '../shared/update-core.js';
+import {
+  isValidAcpSessionId,
+  readAcpTranscriptTurns,
+  resolveAcpAppDataDir,
+  resolveAcpTranscriptPath,
+} from '../st-server-plugin/acp-prompt-inspector.js';
+import {
+  OFFICIAL_QUOTA_COOLDOWN_MS,
+  describeQuotaError,
+  execOfficialQuotaCli,
+  parseAgyUsageTsv,
+} from '../st-server-plugin/acp-usage-ledger.js';
+import {
+  AuthRateLimiter,
+  extractBearerToken,
+  verifyBearerSecret,
+} from './auth-rate-limit.js';
+import type { AuthRateLimiterOptions } from './auth-rate-limit.js';
+import {
+  WorkspaceSyncError,
+  computeClientWorkspaceManifestHash,
+  ensureClientWorkspace,
+  syncClientWorkspace,
+  withClientTailDispatch,
+} from './workspace-sync.js';
+
+const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
+const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_TURN_ID_LENGTH = 128;
+
+const TURN_CANCEL_PATH_RE = /^\/node\/v1\/turns\/([^/]+)\/cancel$/;
+const TRANSCRIPT_PATH_RE = /^\/node\/v1\/transcript\/([^/]+)$/;
+
+export interface RemoteNodeServerOptions {
+  host?: string;
+  port?: number;
+  secret: string;
+  dataDir: string;
+  appDataDir?: string;
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
+  tlsCert?: string;
+  tlsKey?: string;
+  nodeVersion?: string;
+  repoRoot?: string;
+  runtimeDistDir?: string;
+  updateDeps?: UpdateDeps;
+  checkUpdateFn?: typeof checkRemoteRepoLatest;
+  runUpdateFn?: typeof runRemoteNodeUpdate;
+  runAgyUpgradeFn?: typeof runAgyCliUpgrade;
+  scheduleRestartFn?: (options: RestartOptions) => void;
+  probeAgyVersionFn?: typeof probeAgyVersion;
+  logger?: AcpLogger;
+  transport?: AcpTransport;
+  transportFactory?: () => AcpTransport;
+  rateLimiter?: AuthRateLimiter;
+  rateLimiterOptions?: AuthRateLimiterOptions;
+  quotaCooldownMs?: number;
+  modelsCacheTtlMs?: number;
+  sseKeepAliveMs?: number;
+  disconnectGraceMs?: number;
+  sessionLockWaitMs?: number;
+  maxBodyBytes?: number;
+  probeAgyAvailable?: () => boolean | Promise<boolean>;
+  authOptions?: Pick<AcpAuthManagerOptions, 'spawnLogin' | 'probeAccountEmailDetailed'>;
+  probeAuthState?: () => RemoteNodeAuthState | Promise<RemoteNodeAuthState>;
+  fetchModels?: () => Promise<{ models: AcpModelInfo[]; defaultModelId: string }>;
+  execUsageCli?: () => Promise<string>;
+  now?: () => number;
+}
+
+export interface RemoteNodeServerAddress {
+  host: string;
+  port: number;
+  url: string;
+}
+
+export interface RemoteNodeServerHandle {
+  server: http.Server | https.Server;
+  start(): Promise<RemoteNodeServerAddress>;
+  close(): Promise<void>;
+  getAddress(): RemoteNodeServerAddress | null;
+  getActiveTurnCount(): number;
+}
+
+interface ActiveTurnEntry {
+  sessionId: string;
+  abortController: AbortController;
+  cancel: () => void;
+}
+
+interface ModelsCacheEntry {
+  models: AcpModelInfo[];
+  defaultModelId: string;
+  fetchedAtMs: number;
+}
+
+interface SessionLockWaiter {
+  cancelled: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (release: (() => void) | null) => void;
+}
+
+interface SessionLockState {
+  locked: boolean;
+  waiters: SessionLockWaiter[];
+}
+
+class SessionMutex {
+  private readonly locks = new Map<string, SessionLockState>();
+
+  public acquire(sessionId: string, timeoutMs: number): Promise<(() => void) | null> {
+    let state = this.locks.get(sessionId);
+    if (!state) {
+      state = { locked: false, waiters: [] };
+      this.locks.set(sessionId, state);
+    }
+
+    if (!state.locked) {
+      state.locked = true;
+      return Promise.resolve(this.createRelease(sessionId, state));
+    }
+
+    if (timeoutMs <= 0) {
+      return Promise.resolve(null);
+    }
+
+    return new Promise<(() => void) | null>((resolve) => {
+      const waiter: SessionLockWaiter = {
+        cancelled: false,
+        timer: setTimeout(() => {
+          waiter.cancelled = true;
+          const idx = state.waiters.indexOf(waiter);
+          if (idx >= 0) {
+            state.waiters.splice(idx, 1);
+          }
+          resolve(null);
+        }, timeoutMs),
+        resolve,
+      };
+      waiter.timer.unref?.();
+      state.waiters.push(waiter);
+    });
+  }
+
+  public clearAll(): void {
+    for (const state of this.locks.values()) {
+      for (const waiter of state.waiters) {
+        waiter.cancelled = true;
+        clearTimeout(waiter.timer);
+        waiter.resolve(null);
+      }
+      state.waiters.length = 0;
+      state.locked = false;
+    }
+    this.locks.clear();
+  }
+
+  private createRelease(sessionId: string, state: SessionLockState): () => void {
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+
+      while (state.waiters.length > 0) {
+        const next = state.waiters.shift();
+        if (!next || next.cancelled) {
+          continue;
+        }
+        clearTimeout(next.timer);
+        next.resolve(this.createRelease(sessionId, state));
+        return;
+      }
+
+      state.locked = false;
+      if (this.locks.get(sessionId) === state) {
+        this.locks.delete(sessionId);
+      }
+    };
+  }
+}
+
+class HttpBodyError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+
+  public constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.name = 'HttpBodyError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+function extractClientIp(req: http.IncomingMessage): string {
+  const raw = req.socket.remoteAddress ?? 'unknown';
+  if (raw.startsWith('::ffff:')) {
+    return raw.slice(7);
+  }
+  return raw;
+}
+
+function getHeaderString(req: http.IncomingMessage, headerName: string): string {
+  const raw = req.headers[headerName.toLowerCase()];
+  if (typeof raw === 'string') {
+    return raw;
+  }
+  if (Array.isArray(raw) && raw.length > 0) {
+    return raw[0] ?? '';
+  }
+  return '';
+}
+
+function parseStrictPositiveInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return null;
+  }
+  return parsed;
+}
+
+function sendJson(
+  res: http.ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.writableEnded) {
+    return;
+  }
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function writeSseEvent(res: http.ServerResponse, event: RemoteTurnSseEvent): void {
+  if (res.writableEnded || res.destroyed) {
+    return;
+  }
+  try {
+    res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+  } catch {
+    // Ignore write errors on closed sockets
+  }
+}
+
+function readJsonBody(req: http.IncomingMessage, maxBodyBytes: number): Promise<unknown> {
+  return new Promise<unknown>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err: Error): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      reject(err);
+    };
+
+    req.on('data', (chunk: Buffer | string) => {
+      if (settled) {
+        return;
+      }
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      totalBytes += buf.length;
+      if (totalBytes > maxBodyBytes) {
+        req.destroy();
+        fail(new HttpBodyError(413, 'REMOTE_NODE_PAYLOAD_TOO_LARGE', 'Request body too large'));
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (totalBytes === 0) {
+        resolve({});
+        return;
+      }
+      const raw = Buffer.concat(chunks, totalBytes).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw) as unknown);
+      } catch {
+        reject(new HttpBodyError(400, 'REMOTE_NODE_INVALID_JSON', 'Invalid JSON request body'));
+      }
+    });
+
+    req.on('error', () => {
+      fail(new HttpBodyError(400, 'REMOTE_NODE_READ_ERROR', 'Failed to read request body'));
+    });
+  });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isBinaryResolvableInPath(binaryName: string): boolean {
+  const pathEnv = process.env['PATH'] ?? '';
+  if (!pathEnv) {
+    return false;
+  }
+  const candidates =
+    process.platform === 'win32'
+      ? [binaryName, `${binaryName}.cmd`, `${binaryName}.exe`, `${binaryName}.bat`]
+      : [binaryName];
+  const dirs = pathEnv.split(path.delimiter);
+  for (const dir of dirs) {
+    const trimmed = dir.trim();
+    if (!trimmed) {
+      continue;
+    }
+    for (const candidate of candidates) {
+      const fullPath = path.join(trimmed, candidate);
+      try {
+        if (fs.existsSync(fullPath)) {
+          return true;
+        }
+      } catch {
+        // Ignore inaccessible PATH entries
+      }
+    }
+  }
+  return false;
+}
+
+function defaultTokenEstimator(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+function normalizeGuardrailMode(raw: unknown): NarrativeToolGuardrailMode {
+  if (raw === 'none' || raw === 'always' || raw === 'on_demand') {
+    return raw;
+  }
+  return 'none';
+}
+
+function sanitizeTurnError(
+  err: unknown,
+  aborted: boolean,
+): { code: string; message: string; rpcCode?: number; upstreamCode?: string } {
+  if (aborted) {
+    return {
+      code: 'REMOTE_NODE_TURN_CANCELLED',
+      message: 'Turn cancelled',
+    };
+  }
+  if (err instanceof AcpProtocolError) {
+    return {
+      code: err.code || 'REMOTE_NODE_ACP_ERROR',
+      message: 'ACP protocol error during turn execution',
+      ...(err.rpcCode !== undefined ? { rpcCode: err.rpcCode } : {}),
+      ...(err.upstreamCode !== undefined ? { upstreamCode: err.upstreamCode } : {}),
+    };
+  }
+  return {
+    code: 'REMOTE_NODE_TURN_FAILED',
+    message: 'Turn execution failed',
+  };
+}
+
+function safeDecodePathSegment(segment: string): string | null {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return null;
+  }
+}
+
+function resolveTlsCredentials(
+  options: RemoteNodeServerOptions,
+): { cert: string; key: string } | null {
+  const certInline = typeof options.tlsCert === 'string' ? options.tlsCert.trim() : '';
+  const keyInline = typeof options.tlsKey === 'string' ? options.tlsKey.trim() : '';
+  const certPath = typeof options.tlsCertPath === 'string' ? options.tlsCertPath.trim() : '';
+  const keyPath = typeof options.tlsKeyPath === 'string' ? options.tlsKeyPath.trim() : '';
+
+  const hasCert = Boolean(certInline || certPath);
+  const hasKey = Boolean(keyInline || keyPath);
+
+  if (hasCert !== hasKey) {
+    throw new Error(
+      'Incomplete TLS configuration: both --tls-cert and --tls-key must be provided together.',
+    );
+  }
+  if (!hasCert) {
+    return null;
+  }
+
+  const cert = certInline || fs.readFileSync(certPath, 'utf8');
+  const key = keyInline || fs.readFileSync(keyPath, 'utf8');
+  if (!cert.trim() || !key.trim()) {
+    throw new Error('TLS certificate and private key must both be non-empty PEM contents.');
+  }
+  return { cert, key };
+}
+
+export function createRemoteNodeServer(options: RemoteNodeServerOptions): RemoteNodeServerHandle {
+  const secret = options.secret.trim();
+  if (!secret) {
+    throw new Error('RemoteNodeServer requires a non-empty secret');
+  }
+
+  const host = options.host ?? REMOTE_NODE_DEFAULT_HOST;
+  const port = options.port ?? REMOTE_NODE_DEFAULT_PORT;
+  const dataDir = path.resolve(options.dataDir);
+  const nodeVersion = options.nodeVersion ?? PLUGIN_VERSION;
+  const deps = options.updateDeps ?? {};
+  const env = deps.env ?? process.env;
+  const runtimeDistDir = options.runtimeDistDir || env.AGY_REMOTE_NODE_RUNTIME_DIST_DIR ||
+    (env.AGY_REMOTE_NODE_DOCKER === '1' ? '/data/runtime-dist' : undefined);
+  const updateConfig = {
+    ...deps, target: 'remote-node' as const, repoRoot: options.repoRoot, runtimeDistDir,
+  };
+  // Keep reporting the running build until restart, even after publishing new files.
+  const meta = runtimeDistDir && detectUpdateMode(updateConfig).mode === 'docker-hot'
+    ? readBuildMeta(runtimeDistDir, deps) : null;
+  const currentVersion = meta?.version ?? PLUGIN_VERSION;
+  const currentCommit = meta?.commit ?? PLUGIN_COMMIT;
+  const bootId = randomUUID();
+  const logger = options.logger ?? createDefaultAcpLogger();
+  const now = options.now ?? (() => Date.now());
+  const rateLimiter =
+    options.rateLimiter ??
+    new AuthRateLimiter({
+      now,
+      ...options.rateLimiterOptions,
+    });
+  const quotaCooldownMs = options.quotaCooldownMs ?? OFFICIAL_QUOTA_COOLDOWN_MS;
+  const modelsCacheTtlMs = options.modelsCacheTtlMs ?? DEFAULT_MODELS_CACHE_TTL_MS;
+  const sseKeepAliveMs = options.sseKeepAliveMs ?? REMOTE_NODE_SSE_KEEPALIVE_MS;
+  const disconnectGraceMs = options.disconnectGraceMs ?? REMOTE_NODE_DISCONNECT_GRACE_MS;
+  const sessionLockWaitMs = options.sessionLockWaitMs ?? REMOTE_NODE_SESSION_LOCK_WAIT_MS;
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+  const configuredAppDataDir =
+    typeof options.appDataDir === 'string' && options.appDataDir.trim().length > 0
+      ? options.appDataDir.trim()
+      : undefined;
+  const execUsageCli =
+    options.execUsageCli ??
+    (() =>
+      execOfficialQuotaCli(
+        configuredAppDataDir ? { appDataDir: configuredAppDataDir } : undefined,
+      ));
+
+  const transportFactory =
+    options.transportFactory ??
+    (() =>
+      new AcpClient({
+        logger,
+        ...(options.appDataDir ? { appDataDir: options.appDataDir } : {}),
+      }));
+
+  let transport: AcpTransport | null = options.transport ?? null;
+  let lastConnectionEpoch = -1;
+  const loadedSessions = new Set<string>();
+  const sessionModels = new Map<string, string>();
+  const activeTurns = new Map<string, ActiveTurnEntry>();
+  const isBusy = () => activeTurns.size > 0;
+  let maintenance = false;
+  const sessionMutex = new SessionMutex();
+
+  let modelsCache: ModelsCacheEntry | null = null;
+  let modelsInFlight: Promise<{ models: AcpModelInfo[]; defaultModelId: string }> | null = null;
+
+  let lastQuotaSnapshot: OfficialQuotaSnapshot | null = null;
+  let lastQuotaFetchedAtMs = 0;
+  let quotaInFlight: Promise<OfficialQuotaSnapshot> | null = null;
+
+  let listeningAddress: RemoteNodeServerAddress | null = null;
+  let closed = false;
+
+  const capabilities: RemoteNodeCapabilities = {
+    streaming: true,
+    cancel: true,
+    workspaceSync: true,
+    quotaRefresh: true,
+    transcript: true,
+    tailDispatch: true,
+  };
+
+  const getOrCreateTransport = (): AcpTransport => {
+    if (!transport) {
+      transport = transportFactory();
+    }
+    return transport;
+  };
+
+  const syncConnectionEpoch = (activeTransport: AcpTransport): number => {
+    const epoch = activeTransport.getConnectionEpoch();
+    if (epoch !== lastConnectionEpoch) {
+      loadedSessions.clear();
+      sessionModels.clear();
+      lastConnectionEpoch = epoch;
+    }
+    return epoch;
+  };
+
+  const ensureTransportConnected = async (): Promise<AcpTransport> => {
+    const activeTransport = getOrCreateTransport();
+    await activeTransport.ensureConnected();
+    syncConnectionEpoch(activeTransport);
+    return activeTransport;
+  };
+
+  const disposeTransport = async (): Promise<void> => {
+    const current = transport;
+    transport = null;
+    loadedSessions.clear();
+    sessionModels.clear();
+    lastConnectionEpoch = -1;
+    if (current) {
+      try {
+        await Promise.resolve(current.dispose());
+      } catch {
+        // Best-effort transport disposal
+      }
+    }
+  };
+
+  const updateModelsCache = (models: AcpModelInfo[] | undefined, defaultModelId?: string): void => {
+    if (!models || models.length === 0) {
+      return;
+    }
+    const resolvedDefault =
+      (defaultModelId ? normalizeAcpModelId(defaultModelId) : '') ||
+      modelsCache?.defaultModelId ||
+      DEFAULT_ACP_MODEL_ID;
+    modelsCache = {
+      models,
+      defaultModelId: resolvedDefault,
+      fetchedAtMs: now(),
+    };
+  };
+
+  const defaultProbeAgyAvailable = (): boolean => {
+    if (transport && transport.isConnected()) {
+      return true;
+    }
+    return isBinaryResolvableInPath('agy');
+  };
+
+  let accountEpoch = 0;
+  const auth = new AcpAuthManager({
+    ...options.authOptions,
+    pluginDataDir: dataDir,
+    workspaceDir: path.join(dataDir, 'auth-probe-workspace'),
+    onboardingMeansSignedOut: true,
+    now,
+    onAuthChanged: async () => {
+      accountEpoch++;
+      modelsCache = null;
+      modelsInFlight = null;
+      lastQuotaSnapshot = null;
+      quotaInFlight = null;
+      lastQuotaFetchedAtMs = 0;
+      await disposeTransport();
+    },
+  });
+
+  const defaultProbeAuthState = (): RemoteNodeAuthState => {
+    try {
+      const resolvedAppDataDir = resolveAcpAppDataDir({
+        acpAppDataDir: options.appDataDir ?? resolveDefaultAcpAppDataDirName(),
+      });
+      const tokenPath = path.join(resolvedAppDataDir, AGY_OAUTH_TOKEN_FILE_NAME);
+      if (fs.existsSync(tokenPath)) {
+        return 'authenticated';
+      }
+      return process.platform === 'linux' ? 'unauthenticated' : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  };
+
+  const readAuthState = async (): Promise<RemoteNodeAuthState> => {
+    if (auth.isAuthenticated()) return 'authenticated';
+    const { probe } = auth.getAccountEvidence();
+    if (probe === 'onboarding' || probe === 'empty') return 'unauthenticated';
+    try {
+      return await (options.probeAuthState ?? defaultProbeAuthState)();
+    } catch {
+      return 'unknown';
+    }
+  };
+
+  const ensureAccount = async (): Promise<void> => {
+    if (!auth.isBusy() && (!options.probeAuthState || options.authOptions?.probeAccountEmailDetailed)) {
+      await auth.ensureAccountEmailCached();
+    }
+  };
+
+  const sendAuth = async (res: http.ServerResponse, status: AcpAuthStatusResponse) => {
+    const remoteAuthState = await readAuthState();
+    sendJson(res, 200, {
+      ...status,
+      accountLabelSource: auth.getAccountEvidence().source,
+      ...(status.accountLabel ? { accountEmail: status.accountLabel } : {}),
+      authenticated: remoteAuthState === 'authenticated',
+      remoteAuthState,
+    });
+  };
+
+  const handleHealth = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
+    let agyAvailable = false;
+    try {
+      agyAvailable = Boolean(
+        await (options.probeAgyAvailable ? options.probeAgyAvailable() : defaultProbeAgyAvailable()),
+      );
+    } catch {
+      agyAvailable = false;
+    }
+
+    await ensureAccount();
+    const authState = await readAuthState();
+    const accountEmail = auth.getAccountLabel();
+    const clientId = normalizeClientInstanceId(
+      getHeaderString(req, REMOTE_NODE_CLIENT_ID_HEADER),
+    );
+    let workspaceManifestHash: string | undefined;
+    if (clientId) {
+      try {
+        workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
+      } catch {
+        workspaceManifestHash = undefined;
+      }
+    }
+
+    const agyVersion = await (options.probeAgyVersionFn ?? probeAgyVersion)(deps).catch(() => '');
+    const payload: RemoteNodeHealthResponse = {
+      ok: true,
+      protocolVersion: REMOTE_NODE_PROTOCOL_VERSION,
+      minClientProtocol: REMOTE_NODE_MIN_CLIENT_PROTOCOL,
+      nodeVersion,
+      pluginVersion: currentVersion,
+      commit: currentCommit,
+      agyVersion,
+      agyOutdated: isAgyVersionOutdated(agyVersion),
+      minRecommendedAgyVersion: MIN_RECOMMENDED_AGY_VERSION,
+      updateMode: detectUpdateMode(updateConfig).mode,
+      platform: normalizeRuntimePlatform(deps.platform),
+      bootId,
+      authState,
+      ...(accountEmail ? { accountEmail } : {}),
+      capabilities,
+      agyAvailable,
+      ...(workspaceManifestHash !== undefined ? { workspaceManifestHash } : {}),
+    };
+    sendJson(res, 200, payload);
+  };
+
+  const handleUpdate = async (
+    req: http.IncomingMessage, res: http.ServerResponse, action: 'check' | 'update' | 'upgrade',
+  ): Promise<void> => {
+    const config = { ...updateConfig, currentVersion, currentCommit };
+    if (action === 'check') {
+      req.resume();
+      const result = await (options.checkUpdateFn ?? checkRemoteRepoLatest)(config);
+      return sendJson(res, 200, result);
+    }
+
+    const body = await readJsonBody(req, maxBodyBytes);
+    const operation = action === 'update' ? 'REMOTE_NODE_UPDATE' : 'AGY_UPGRADE';
+    if (!isRecord(body) || Object.keys(body).length) {
+      throw new UpdateError(400, operation + '_PARAMS_FORBIDDEN', '更新或升级请求不接受自定义参数。');
+    }
+    const state = getUpdateState();
+    if (maintenance || state.updateInProgress || state.agyUpgradeInProgress) {
+      throw new UpdateError(409, operation + '_IN_PROGRESS', '已有更新或升级正在进行。');
+    }
+    if (isBusy()) {
+      throw new UpdateError(409, operation + '_BUSY', '正在生成回复，请稍后再试。');
+    }
+    maintenance = true;
+    let restarting = false;
+    try {
+      if (action === 'upgrade') {
+        const result = await (options.runAgyUpgradeFn ?? runAgyCliUpgrade)({
+          ...config, isBusy, onReloadAcp: disposeTransport,
+        });
+        return sendJson(res, 200, result);
+      }
+      const result = await (options.runUpdateFn ?? runRemoteNodeUpdate)({ ...config, isBusy });
+      if (result.ok && result.updated && result.restarting && !res.destroyed) {
+        restarting = true;
+        res.once('close', () => {
+          if (!res.writableFinished) maintenance = false;
+        });
+        res.once('finish', () => {
+          (options.scheduleRestartFn ?? scheduleSelfRestart)({
+            ...deps, closeServer: close, delayMs: 300,
+            onError: () => {
+              maintenance = false;
+              logger('error', '自动重启失败，请手动重启服务。');
+            },
+          });
+        });
+      }
+      sendJson(res, 200, result);
+    } finally {
+      if (!restarting) maintenance = false;
+    }
+  };
+
+  const handleRestart = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> => {
+    const body = await readJsonBody(req, maxBodyBytes);
+    if (!isRecord(body) || Object.keys(body).length) {
+      throw new UpdateError(400, 'REMOTE_NODE_RESTART_PARAMS_FORBIDDEN', '重启请求不接受自定义参数。');
+    }
+    const state = getUpdateState();
+    if (maintenance || state.updateInProgress || state.agyUpgradeInProgress) {
+      throw new UpdateError(409, 'REMOTE_NODE_RESTART_IN_PROGRESS', '已有更新、升级或重启正在进行。');
+    }
+    if (isBusy()) {
+      throw new UpdateError(409, 'REMOTE_NODE_RESTART_BUSY', '正在生成回复，请稍后再试。');
+    }
+    maintenance = true;
+    let restarting = false;
+    try {
+      const payload: RemoteNodeRestartResponse = {
+        ok: true,
+        restarting: true,
+        previousBootId: bootId,
+        message: '节点正在重启，请稍候…',
+      };
+      if (!res.destroyed) {
+        restarting = true;
+        res.once('close', () => {
+          if (!res.writableFinished) maintenance = false;
+        });
+        res.once('finish', () => {
+          (options.scheduleRestartFn ?? scheduleSelfRestart)({
+            ...deps, closeServer: close, delayMs: 300,
+            onError: () => {
+              maintenance = false;
+              logger('error', '自动重启失败，请手动重启服务。');
+            },
+          });
+        });
+      }
+      sendJson(res, 200, payload);
+    } finally {
+      if (!restarting) maintenance = false;
+    }
+  };
+
+  const fetchModelsFromTransport = async (
+    clientId: string,
+  ): Promise<{ models: AcpModelInfo[]; defaultModelId: string }> => {
+    if (options.fetchModels) {
+      return options.fetchModels();
+    }
+    const activeTransport = await ensureTransportConnected();
+    const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
+    const created = await activeTransport.createSession({
+      cwd: workspaceDir,
+      systemPromptAppend: composeNarrativeSystemPromptAppend('', 'none'),
+    });
+    try {
+      await activeTransport.closeSession(created.sessionId);
+    } catch {
+      // Best-effort cleanup of probe session
+    }
+    const models = created.models?.availableModels ?? [];
+    const defaultModelId =
+      normalizeAcpModelId(created.models?.currentModelId) ||
+      models[0]?.modelId ||
+      DEFAULT_ACP_MODEL_ID;
+    return { models, defaultModelId };
+  };
+
+  const handleModels = async (clientId: string, res: http.ServerResponse): Promise<void> => {
+    const nowMs = now();
+    if (modelsCache && nowMs - modelsCache.fetchedAtMs < modelsCacheTtlMs) {
+      const payload: RemoteNodeModelsResponse = {
+        ok: true,
+        models: modelsCache.models,
+        defaultModelId: modelsCache.defaultModelId,
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    // SWR: if stale cache exists, return stale immediately and refresh in background if desired;
+    // when cache is empty, await single in-flight fetch.
+    if (!modelsInFlight) {
+      const epoch = accountEpoch;
+      modelsInFlight = fetchModelsFromTransport(clientId)
+        .then((result) => {
+          if (accountEpoch !== epoch) return result;
+          modelsCache = {
+            models: result.models,
+            defaultModelId: result.defaultModelId || DEFAULT_ACP_MODEL_ID,
+            fetchedAtMs: now(),
+          };
+          return result;
+        })
+        .finally(() => {
+          if (accountEpoch === epoch) modelsInFlight = null;
+        });
+    }
+
+    try {
+      const result = await modelsInFlight;
+      const payload: RemoteNodeModelsResponse = {
+        ok: true,
+        models: result.models,
+        defaultModelId: result.defaultModelId || DEFAULT_ACP_MODEL_ID,
+      };
+      sendJson(res, 200, payload);
+    } catch (err) {
+      logger('warn', `models fetch failed: ${err instanceof AcpProtocolError ? err.code : 'ERROR'}`);
+      sendJson(res, 502, {
+        ok: false,
+        error: {
+          code: 'REMOTE_NODE_MODELS_FAILED',
+          message: 'Failed to fetch available models',
+        },
+      });
+    }
+  };
+
+  const handleQuotaRefresh = async (res: http.ServerResponse): Promise<void> => {
+    const nowMs = now();
+    if (
+      lastQuotaSnapshot &&
+      !quotaInFlight &&
+      quotaCooldownMs > 0 &&
+      nowMs - lastQuotaFetchedAtMs < quotaCooldownMs
+    ) {
+      const remainingSec = Math.max(
+        1,
+        Math.ceil((quotaCooldownMs - (nowMs - lastQuotaFetchedAtMs)) / 1000),
+      );
+      const payload: RemoteNodeQuotaRefreshResponse = {
+        ok: true,
+        refreshed: false,
+        cooldown: true,
+        quota: {
+          ...lastQuotaSnapshot,
+          cooldownRemainingSec: remainingSec,
+        },
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    if (!quotaInFlight) {
+      const epoch = accountEpoch;
+      quotaInFlight = (async (): Promise<OfficialQuotaSnapshot> => {
+        const fetchedAt = now();
+        try {
+          const stdout = await execUsageCli();
+          const pools = parseAgyUsageTsv(stdout);
+          const snapshot: OfficialQuotaSnapshot = {
+            available: pools.length > 0,
+            pools,
+            fetchedAt,
+            cooldownRemainingSec: Math.ceil(quotaCooldownMs / 1000),
+          };
+          if (accountEpoch !== epoch) return snapshot;
+          lastQuotaSnapshot = snapshot;
+          lastQuotaFetchedAtMs = fetchedAt;
+          return snapshot;
+        } catch (err) {
+          const errorCode = describeQuotaError(err);
+          const snapshot: OfficialQuotaSnapshot = {
+            available: false,
+            pools: [],
+            fetchedAt,
+            cooldownRemainingSec: Math.ceil(quotaCooldownMs / 1000),
+            error: errorCode,
+          };
+          if (accountEpoch !== epoch) return snapshot;
+          lastQuotaSnapshot = snapshot;
+          lastQuotaFetchedAtMs = fetchedAt;
+          return snapshot;
+        }
+      })().finally(() => {
+        if (accountEpoch === epoch) quotaInFlight = null;
+      });
+    }
+
+    const quota = await quotaInFlight;
+    const payload: RemoteNodeQuotaRefreshResponse = {
+      ok: true,
+      refreshed: true,
+      cooldown: false,
+      quota,
+    };
+    sendJson(res, 200, payload);
+  };
+
+  const handleWorkspaceSync = async (
+    clientId: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> => {
+    const body = await readJsonBody(req, maxBodyBytes);
+    if (!isRecord(body)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'WORKSPACE_SYNC_INVALID_PAYLOAD', message: 'Request body must be an object' },
+      });
+      return;
+    }
+
+    const syncReq = body as unknown as RemoteWorkspaceSyncRequest;
+    try {
+      const result: RemoteWorkspaceSyncResponse = syncClientWorkspace({
+        nodeDataDir: dataDir,
+        clientInstanceId: clientId,
+        manifest: syncReq.manifest,
+        files: syncReq.files,
+      });
+      logger(
+        'info',
+        `workspace sync client=${clientId} written=${result.writtenCount} deleted=${result.deletedCount}`,
+      );
+      sendJson(res, 200, result);
+    } catch (err) {
+      if (err instanceof WorkspaceSyncError) {
+        sendJson(res, err.statusCode, {
+          ok: false,
+          error: { code: err.code, message: err.message },
+        });
+        return;
+      }
+      sendJson(res, 500, {
+        ok: false,
+        error: { code: 'WORKSPACE_SYNC_FAILED', message: 'Workspace sync failed' },
+      });
+    }
+  };
+
+  const handleSessionsEnsure = async (
+    clientId: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> => {
+    const body = await readJsonBody(req, maxBodyBytes);
+    if (!isRecord(body)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_REQUEST', message: 'Request body must be an object' },
+      });
+      return;
+    }
+
+    const ensureReq = body as unknown as RemoteEnsureSessionRequest;
+    const chatKey = normalizeAcpChatKey(ensureReq.chatKey);
+    if (!chatKey) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_CHAT_KEY', message: 'Invalid or missing chatKey' },
+      });
+      return;
+    }
+
+    const requestedSessionId = normalizeAcpSessionId(ensureReq.sessionId);
+    const requestedModelId = normalizeAcpModelId(ensureReq.modelId);
+    const forceNew = ensureReq.forceNew === true;
+    const guardrailMode = normalizeGuardrailMode(ensureReq.toolGuardrailMode);
+    const customSystemPrompt =
+      typeof ensureReq.systemPromptAppend === 'string' ? ensureReq.systemPromptAppend : '';
+
+    const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
+    const activeTransport = await ensureTransportConnected();
+
+    let sessionId = '';
+    let resumed = false;
+    let recreated = false;
+    let currentModelId = '';
+
+    if (!forceNew && requestedSessionId) {
+      if (loadedSessions.has(requestedSessionId)) {
+        sessionId = requestedSessionId;
+        currentModelId = sessionModels.get(sessionId) ?? '';
+      } else {
+        try {
+          const resumedSession = await activeTransport.resumeSession({
+            sessionId: requestedSessionId,
+            cwd: workspaceDir,
+          });
+          sessionId = resumedSession.sessionId;
+          resumed = true;
+          loadedSessions.add(sessionId);
+          currentModelId = normalizeAcpModelId(resumedSession.models?.currentModelId);
+          updateModelsCache(
+            resumedSession.models?.availableModels,
+            resumedSession.models?.currentModelId,
+          );
+        } catch {
+          // Fall back to creating a fresh session below.
+        }
+      }
+    }
+
+    if (!sessionId) {
+      const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode);
+      const created = await activeTransport.createSession({
+        cwd: workspaceDir,
+        systemPromptAppend: composedAppend,
+      });
+      sessionId = created.sessionId;
+      recreated = true;
+      resumed = false;
+      loadedSessions.add(sessionId);
+      currentModelId = normalizeAcpModelId(created.models?.currentModelId);
+      updateModelsCache(created.models?.availableModels, created.models?.currentModelId);
+    }
+
+    let effectiveModelId = currentModelId || DEFAULT_ACP_MODEL_ID;
+    if (requestedModelId && requestedModelId !== currentModelId) {
+      await activeTransport.setModel({ sessionId, modelId: requestedModelId });
+      effectiveModelId = requestedModelId;
+    }
+    sessionModels.set(sessionId, effectiveModelId);
+
+    let workspaceManifestHash: string | undefined;
+    try {
+      workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
+    } catch {
+      workspaceManifestHash = undefined;
+    }
+
+    const payload: RemoteEnsureSessionResponse = {
+      ok: true,
+      sessionId,
+      modelId: effectiveModelId,
+      recreated,
+      resumed,
+      ...(workspaceManifestHash !== undefined ? { workspaceManifestHash } : {}),
+    };
+    sendJson(res, 200, payload);
+  };
+
+  const handleTurnPrompt = async (
+    clientId: string,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> => {
+    const body = await readJsonBody(req, maxBodyBytes);
+    if (!isRecord(body)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_REQUEST', message: 'Request body must be an object' },
+      });
+      return;
+    }
+
+    const promptReq = body as unknown as RemoteTurnPromptRequest;
+    const turnId = typeof promptReq.turnId === 'string' ? promptReq.turnId.trim() : '';
+    if (!turnId || turnId.length > MAX_TURN_ID_LENGTH) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_TURN_ID', message: 'Invalid or missing turnId' },
+      });
+      return;
+    }
+
+    const sessionId = normalizeAcpSessionId(promptReq.sessionId);
+    if (!sessionId) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_SESSION_ID', message: 'Invalid or missing sessionId' },
+      });
+      return;
+    }
+
+    if (typeof promptReq.text !== 'string' || promptReq.text.length === 0) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_PROMPT', message: 'Prompt text must be non-empty' },
+      });
+      return;
+    }
+
+    const requestedModelId = normalizeAcpModelId(promptReq.modelId);
+    const tailDispatchText =
+      typeof promptReq.tailDispatchText === 'string' ? promptReq.tailDispatchText : undefined;
+
+    const releaseLock = await sessionMutex.acquire(sessionId, sessionLockWaitMs);
+    if (!releaseLock) {
+      sendJson(res, 409, {
+        ok: false,
+        error: {
+          code: 'REMOTE_NODE_SESSION_BUSY',
+          message: 'Session is busy with another active turn',
+        },
+      });
+      return;
+    }
+
+    // A duplicate ID must not replace a live turn and hide it from the busy check.
+    if (activeTurns.has(turnId)) {
+      releaseLock();
+      throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_BUSY', 'Turn ID already active');
+    }
+    if (maintenance) {
+      releaseLock();
+      throw new UpdateError(409, 'REMOTE_NODE_UPDATE_IN_PROGRESS', '节点正在更新或升级，请稍后再试。');
+    }
+    const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
+    const abortController = new AbortController();
+    let turnFinished = false;
+    let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+
+    const triggerCancel = (): void => {
+      if (abortController.signal.aborted) {
+        return;
+      }
+      abortController.abort();
+      try {
+        transport?.cancel(sessionId);
+      } catch {
+        // Best-effort cancel
+      }
+    };
+
+    activeTurns.set(turnId, {
+      sessionId,
+      abortController,
+      cancel: triggerCancel,
+    });
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+      Connection: 'keep-alive',
+    });
+    res.flushHeaders?.();
+
+    if (sseKeepAliveMs > 0) {
+      keepAliveTimer = setInterval(() => {
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.write(': keepalive\n\n');
+          } catch {
+            // Ignore write errors
+          }
+        }
+      }, sseKeepAliveMs);
+      keepAliveTimer.unref?.();
+    }
+
+    const onClose = (): void => {
+      if (turnFinished || res.writableEnded) {
+        return;
+      }
+      if (disconnectTimer) {
+        return;
+      }
+      disconnectTimer = setTimeout(() => {
+        disconnectTimer = null;
+        if (!turnFinished) {
+          logger('info', `orphan disconnect cancel turn=${turnId.slice(0, 12)}`);
+          triggerCancel();
+        }
+      }, disconnectGraceMs);
+      disconnectTimer.unref?.();
+    };
+    res.on('close', onClose);
+
+    try {
+      await withClientTailDispatch(workspaceDir, sessionId, tailDispatchText, async () => {
+        const activeTransport = await ensureTransportConnected();
+        if (requestedModelId && requestedModelId !== sessionModels.get(sessionId)) {
+          await activeTransport.setModel({ sessionId, modelId: requestedModelId });
+          sessionModels.set(sessionId, requestedModelId);
+        }
+
+        const result = await activeTransport.prompt(
+          sessionId,
+          promptReq.text,
+          {
+            onThoughtDelta: (delta) => {
+              writeSseEvent(res, { type: 'thought', text: delta });
+            },
+            onContentDelta: (delta) => {
+              writeSseEvent(res, { type: 'content', text: delta });
+            },
+            onUsageUpdate: (contextUsage) => {
+              writeSseEvent(res, { type: 'usage', contextUsage });
+            },
+          },
+          abortController.signal,
+        );
+
+        writeSseEvent(res, {
+          type: 'done',
+          stopReason: result.stopReason,
+          sessionId: result.sessionId,
+          ...(result.modelId !== undefined ? { modelId: result.modelId } : {}),
+          ...(result.usage !== undefined ? { usage: result.usage } : {}),
+          ...(result.contextUsage !== undefined ? { contextUsage: result.contextUsage } : {}),
+          ...(result.cancelled !== undefined ? { cancelled: result.cancelled } : {}),
+          ...(result.ttftMs !== undefined ? { ttftMs: result.ttftMs } : {}),
+          ...(result.generationMs !== undefined ? { generationMs: result.generationMs } : {}),
+          ...(result.elapsedMs !== undefined ? { elapsedMs: result.elapsedMs } : {}),
+        });
+      });
+    } catch (err) {
+      const sanitized = sanitizeTurnError(err, abortController.signal.aborted);
+      writeSseEvent(res, {
+        type: 'error',
+        code: sanitized.code,
+        message: sanitized.message,
+        ...(sanitized.rpcCode !== undefined ? { rpcCode: sanitized.rpcCode } : {}),
+        ...(sanitized.upstreamCode !== undefined ? { upstreamCode: sanitized.upstreamCode } : {}),
+      });
+    } finally {
+      turnFinished = true;
+      res.off('close', onClose);
+      if (keepAliveTimer) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
+      if (disconnectTimer) {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+      activeTurns.delete(turnId);
+      releaseLock();
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  };
+
+  const handleTurnCancel = (turnIdRaw: string, res: http.ServerResponse): void => {
+    const turnId = safeDecodePathSegment(turnIdRaw);
+    if (!turnId || turnId.length > MAX_TURN_ID_LENGTH) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_TURN_ID', message: 'Invalid turnId' },
+      });
+      return;
+    }
+
+    const active = activeTurns.get(turnId);
+    if (active) {
+      active.cancel();
+      const payload: RemoteTurnCancelResponse = { ok: true, cancelled: true };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    const payload: RemoteTurnCancelResponse = { ok: true, cancelled: false };
+    sendJson(res, 200, payload);
+  };
+
+  const handleReconnect = async (res: http.ServerResponse): Promise<void> => {
+    for (const active of activeTurns.values()) {
+      active.cancel();
+    }
+    await disposeTransport();
+    const activeTransport = await ensureTransportConnected();
+    const connectionEpoch = activeTransport.getConnectionEpoch();
+    const payload: RemoteReconnectResponse = {
+      ok: true,
+      reconnected: true,
+      connectionEpoch,
+    };
+    sendJson(res, 200, payload);
+  };
+
+  const handleTranscript = (sessionIdRaw: string, res: http.ServerResponse): void => {
+    const sessionId = safeDecodePathSegment(sessionIdRaw);
+    if (!sessionId || !isValidAcpSessionId(sessionId)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INVALID_SESSION_ID', message: 'Invalid sessionId' },
+      });
+      return;
+    }
+
+    const resolvedAppDataDir = resolveAcpAppDataDir({
+      acpAppDataDir: options.appDataDir ?? resolveDefaultAcpAppDataDirName(),
+    });
+    const transcriptPath = resolveAcpTranscriptPath(resolvedAppDataDir, sessionId);
+    if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+      const payload: RemoteTranscriptResponse = {
+        ok: true,
+        sessionId,
+        found: false,
+        turns: [],
+      };
+      sendJson(res, 200, payload);
+      return;
+    }
+
+    const turns = readAcpTranscriptTurns(transcriptPath, defaultTokenEstimator);
+    const payload: RemoteTranscriptResponse = {
+      ok: true,
+      sessionId,
+      found: true,
+      turns,
+    };
+    sendJson(res, 200, payload);
+  };
+
+  const handleRequest = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> => {
+    const ip = extractClientIp(req);
+
+    // 1. Fail-closed rate limit + constant-time Bearer auth on EVERY route (including health & unknown).
+    const preCheck = rateLimiter.check(ip);
+    if (!preCheck.allowed) {
+      sendJson(
+        res,
+        429,
+        {
+          ok: false,
+          error: {
+            code: 'REMOTE_NODE_RATE_LIMITED',
+            message: 'Too many failed authentication attempts',
+          },
+        },
+        { 'Retry-After': String(preCheck.retryAfterSec) },
+      );
+      return;
+    }
+
+    const token = extractBearerToken(req.headers.authorization);
+    if (!verifyBearerSecret(token, secret)) {
+      const failureStatus = rateLimiter.recordFailure(ip);
+      if (!failureStatus.allowed) {
+        sendJson(
+          res,
+          429,
+          {
+            ok: false,
+            error: {
+              code: 'REMOTE_NODE_RATE_LIMITED',
+              message: 'Too many failed authentication attempts',
+            },
+          },
+          { 'Retry-After': String(failureStatus.retryAfterSec) },
+        );
+        return;
+      }
+      sendJson(res, 401, {
+        ok: false,
+        error: {
+          code: 'REMOTE_NODE_AUTH_FAILED',
+          message: 'Unauthorized',
+        },
+      });
+      return;
+    }
+
+    rateLimiter.recordSuccess(ip);
+
+    const method = (req.method ?? 'GET').toUpperCase();
+    const rawUrl = req.url ?? '/';
+    const pathname = rawUrl.split('?')[0] ?? '/';
+
+    // 2. GET /node/v1/health — always returns version/capability metadata cleanly after auth.
+    if (method === 'GET' && pathname === '/node/v1/health') {
+      await handleHealth(req, res);
+      return;
+    }
+
+    // 3. Reject anything outside /node/v1/* (NEVER expose OpenAI /v1/*).
+    if (!pathname.startsWith('/node/v1/')) {
+      sendJson(res, 404, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_NOT_FOUND', message: 'Not found' },
+      });
+      return;
+    }
+
+    // 4. Protocol version check on all non-health /node/v1/* routes.
+    const protoHeader = getHeaderString(req, REMOTE_NODE_PROTOCOL_HEADER);
+    const clientProtocol = parseStrictPositiveInt(protoHeader);
+    if (clientProtocol === null) {
+      sendJson(res, 426, {
+        ok: false,
+        error: {
+          code: 'REMOTE_NODE_VERSION_MISMATCH',
+          message: 'Missing or invalid X-Agy-Node-Protocol header',
+          details: {
+            localProtocol: 0,
+            remoteProtocol: REMOTE_NODE_PROTOCOL_VERSION,
+            minClientProtocol: REMOTE_NODE_MIN_CLIENT_PROTOCOL,
+            remoteNodeVersion: nodeVersion,
+          },
+        },
+      });
+      return;
+    }
+
+    const compat = checkProtocolCompatibility(clientProtocol, {
+      protocolVersion: REMOTE_NODE_PROTOCOL_VERSION,
+      minClientProtocol: REMOTE_NODE_MIN_CLIENT_PROTOCOL,
+      nodeVersion,
+    });
+    if (!compat.compatible) {
+      sendJson(res, 426, {
+        ok: false,
+        error: {
+          code: compat.code,
+          message: 'Protocol version mismatch',
+          details: {
+            localProtocol: compat.localProtocol,
+            remoteProtocol: compat.remoteProtocol,
+            minClientProtocol: compat.minClientProtocol,
+            remoteNodeVersion: nodeVersion,
+          },
+        },
+      });
+      return;
+    }
+
+    // 5. Client instance ID check on all non-health /node/v1/* routes.
+    const clientId = normalizeClientInstanceId(
+      getHeaderString(req, REMOTE_NODE_CLIENT_ID_HEADER),
+    );
+    if (!clientId) {
+      sendJson(res, 400, {
+        ok: false,
+        error: {
+          code: 'REMOTE_NODE_INVALID_CLIENT_ID',
+          message: 'Invalid or missing X-Agy-Client-Id header',
+        },
+      });
+      return;
+    }
+
+    // All auth operations share the protocol, client, rate and Bearer checks.
+    if (method === 'GET' && pathname === '/node/v1/auth/status') {
+      await ensureAccount();
+      return sendAuth(res, auth.getStatus());
+    }
+    if (method === 'POST') {
+      switch (pathname) {
+        case '/node/v1/update/check':
+          return handleUpdate(req, res, 'check');
+        case '/node/v1/update':
+          return handleUpdate(req, res, 'update');
+        case '/node/v1/agy/upgrade':
+          return handleUpdate(req, res, 'upgrade');
+        case '/node/v1/restart':
+          return handleRestart(req, res);
+        case '/node/v1/auth/start':
+          return sendAuth(res, await auth.start());
+        case '/node/v1/auth/submit': {
+          const body = await readJsonBody(req, Math.min(maxBodyBytes, 16_384));
+          return sendAuth(res, await auth.submit((body as { code?: unknown } | null)?.code));
+        }
+        case '/node/v1/auth/cancel':
+          return sendAuth(res, auth.cancel());
+        case '/node/v1/auth/refresh-account':
+          return sendAuth(res, await auth.refreshAccountEmail());
+      }
+    }
+
+    // 6. Dispatch /node/v1/* routes.
+    if (method === 'GET' && pathname === '/node/v1/models') {
+      await handleModels(clientId, res);
+      return;
+    }
+    if (method === 'POST' && pathname === '/node/v1/quota/refresh') {
+      await handleQuotaRefresh(res);
+      return;
+    }
+    if (method === 'POST' && pathname === '/node/v1/workspace/sync') {
+      await handleWorkspaceSync(clientId, req, res);
+      return;
+    }
+    if (method === 'POST' && pathname === '/node/v1/sessions/ensure') {
+      await handleSessionsEnsure(clientId, req, res);
+      return;
+    }
+    if (method === 'POST' && pathname === '/node/v1/turns/prompt') {
+      await handleTurnPrompt(clientId, req, res);
+      return;
+    }
+    if (method === 'POST' && pathname === '/node/v1/reconnect') {
+      await handleReconnect(res);
+      return;
+    }
+
+    const cancelMatch = TURN_CANCEL_PATH_RE.exec(pathname);
+    if (method === 'POST' && cancelMatch && cancelMatch[1]) {
+      handleTurnCancel(cancelMatch[1], res);
+      return;
+    }
+
+    const transcriptMatch = TRANSCRIPT_PATH_RE.exec(pathname);
+    if (method === 'GET' && transcriptMatch && transcriptMatch[1]) {
+      handleTranscript(transcriptMatch[1], res);
+      return;
+    }
+
+    sendJson(res, 404, {
+      ok: false,
+      error: { code: 'REMOTE_NODE_NOT_FOUND', message: 'Not found' },
+    });
+  };
+
+  const tlsCredentials = resolveTlsCredentials(options);
+  const scheme = tlsCredentials ? 'https' : 'http';
+
+  const requestListener = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+    void handleRequest(req, res).catch((err) => {
+      if (err instanceof UpdateError) {
+        const details = {
+          ...(err.manualCommand ? { manualCommand: err.manualCommand } : {}),
+          ...(err.rolledBack !== undefined ? { rolledBack: err.rolledBack } : {}),
+        };
+        return sendJson(res, err.statusCode, {
+          ok: false, error: { code: err.code, message: err.message, details },
+        });
+      }
+      if (err instanceof HttpBodyError) {
+        sendJson(res, err.statusCode, {
+          ok: false,
+          error: { code: err.code, message: err.message },
+        });
+        return;
+      }
+      logger('error', 'unhandled remote-node request error');
+      sendJson(res, 500, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INTERNAL_ERROR', message: 'Internal server error' },
+      });
+    });
+  };
+
+  const server: http.Server | https.Server = tlsCredentials
+    ? https.createServer({ cert: tlsCredentials.cert, key: tlsCredentials.key }, requestListener)
+    : http.createServer(requestListener);
+
+  const start = (): Promise<RemoteNodeServerAddress> =>
+    new Promise<RemoteNodeServerAddress>((resolve, reject) => {
+      if (closed) {
+        reject(new Error('Server already closed'));
+        return;
+      }
+      const onError = (err: Error): void => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = (): void => {
+        server.off('error', onError);
+        const addr = server.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+        const boundHost = typeof addr === 'object' && addr ? addr.address : host;
+        const formattedHost = boundHost.includes(':') ? `[${boundHost}]` : boundHost;
+        listeningAddress = {
+          host: boundHost,
+          port: boundPort,
+          url: `${scheme}://${formattedHost}:${boundPort}`,
+        };
+        resolve(listeningAddress);
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, host);
+    });
+
+  const close = async (): Promise<void> => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    auth.dispose();
+    for (const active of activeTurns.values()) {
+      active.cancel();
+    }
+    activeTurns.clear();
+    sessionMutex.clearAll();
+    await new Promise<void>((resolve) => {
+      if (!server.listening) {
+        resolve();
+        return;
+      }
+      server.close(() => resolve());
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+    });
+    await disposeTransport();
+    listeningAddress = null;
+  };
+
+  return {
+    server,
+    start,
+    close,
+    getAddress: () => listeningAddress,
+    getActiveTurnCount: () => activeTurns.size,
+  };
+}

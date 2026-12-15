@@ -17,8 +17,22 @@ if [ -n "${AGY_TAVERN_INSTALL_DIR:-}" ]; then
   INSTALL_DIR_EXPLICIT=1
 fi
 MODE="${AGY_TAVERN_MODE:-}"
+NODE_SUBACTION=""
+ACTION_UPDATE=0
+ACTION_UNINSTALL=0
+ACTION_PAIR=0
+EXPLICIT_NODE_MODE=0
 HOST="127.0.0.1"
+HOST_EXPLICIT=0
 PORT=""
+NODE_NET_MODE="${AGY_REMOTE_NODE_NET_MODE:-auto}"
+NODE_PUBLIC_IP="${AGY_REMOTE_NODE_PUBLIC_IP:-}"
+NODE_NAME="${AGY_REMOTE_NODE_NAME:-}"
+NODE_PUBLIC_ENDPOINT="${AGY_REMOTE_NODE_PUBLIC_ENDPOINT:-}"
+NODE_USE_TLS=0
+NODE_TLS_CERT=""
+NODE_TLS_KEY=""
+NODE_PAIR_ENDPOINT=""
 ST_ROOT="${AGY_TAVERN_ST_ROOT:-}"
 PROXY_URL=""
 START_NOW=0
@@ -38,12 +52,17 @@ Antigravity Tavern Linux 一键安装脚本
   bash scripts/setup-linux.sh [选项]
 
 模式:
-  --mode <systemd|headless|external|toggle|update|uninstall>
-                              执行模式。交互终端未指定时显示 1/2/3/4/5 菜单；
+  --mode <systemd|headless|external|toggle|update|uninstall|node>
+                              执行模式。交互终端未指定时显示 1/2/3/4/5/6 菜单；
                               非交互环境（curl | bash）默认 headless。
+                              node 模式仅在 VPS 上部署独立远端运行端 agy-tavern-node
+                              （不安装、不启动 SillyTavern）。
   --toggle                    切换服务启停（运行中关闭，已关闭则打开）。
-  --update                    等价于 --mode update（拉取最新代码、重新构建并原地同步已部署目标，不改动端口与存档）。
-  --uninstall                 等价于 --mode uninstall（仅卸载本插件，绝不删 Node.js/Git/酒馆数据）。
+  --update                    等价于 --mode update（拉取最新代码、重新构建并原地同步已部署目标，不改动端口与存档）；
+                              与 --mode node 组合时仅更新并重启 agy-tavern-node（保留密钥与工作区）。
+  --uninstall                 等价于 --mode uninstall（仅卸载本插件，绝不删 Node.js/Git/酒馆数据）；
+                              与 --mode node 组合时仅卸载 agy-tavern-node 服务与仓库。
+  --pair                      配合 --mode node 使用：在当前终端打印一次性配对串 agy-node://v1/...（绝不写入日志）。
   --start                     headless 模式安装完成后立即前台启动。
   --non-interactive, -y       不进行任何交互，模式默认 headless。
   -h, --help                  显示本帮助并退出。
@@ -54,9 +73,14 @@ Antigravity Tavern Linux 一键安装脚本
                               也可用 AGY_TAVERN_INSTALL_DIR）。
   --proxy <url>               为本次安装设置 HTTP(S)_PROXY，并设置本地 NO_PROXY。
 
-监听与外部酒馆:
-  --host <ip>                 监听地址（默认 127.0.0.1；0.0.0.0 有局域网风险）。
-  --port <n>                  端口 1..65535（缺省由 Launcher 从 18765 自动避让）。
+监听、远端节点组网与外部酒馆:
+  --host <ip>                 监听地址（默认 127.0.0.1；0.0.0.0 有局域网/公网风险）。
+  --port <n>                  端口 1..65535（普通模式缺省由 Launcher 从 18765 自动避让；
+                              node 模式缺省 18767）。
+  --node-net-mode <mode>      node 模式组网方式：auto|vpn|lan|public|proxy（默认 auto）。
+  --node-public-ip <ip>       node 模式 public 组网使用的公网 IP（用于自签 HTTPS 证书 SAN）。
+  --node-name <name>          node 模式生成的配对串节点名称（默认主机名）。
+  --public-endpoint <url>     node 模式配对串中的自定义访问地址。
   --st-root <dir>             external / uninstall 模式可选：已有 SillyTavern 根目录
                               （省略时自动探测本机常见酒馆目录）。
 
@@ -65,6 +89,10 @@ Antigravity Tavern Linux 一键安装脚本
   bash scripts/setup-linux.sh --mode systemd --non-interactive
   bash scripts/setup-linux.sh --mode headless --start
   bash scripts/setup-linux.sh --mode external --st-root "$HOME/SillyTavern"
+  bash scripts/setup-linux.sh --mode node
+  bash scripts/setup-linux.sh --mode node --pair
+  bash scripts/setup-linux.sh --mode node --update
+  bash scripts/setup-linux.sh --mode node --uninstall
   bash scripts/setup-linux.sh --uninstall
 EOF
 }
@@ -72,21 +100,45 @@ EOF
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --mode|--repo|--dir|--host|--port|--st-root|--proxy)
+      --mode|--repo|--dir|--host|--port|--st-root|--proxy|--node-net-mode|--node-public-ip|--node-name|--public-endpoint)
         [ "$#" -ge 2 ] || die "参数 $1 缺少取值"
         case "$1" in
-          --mode) MODE="$2" ;;
+          --mode)
+            MODE="$2"
+            if [ "$2" = "node" ]; then
+              EXPLICIT_NODE_MODE=1
+            fi
+            ;;
           --repo) REPO_URL="$2" ;;
           --dir) INSTALL_DIR="$2"; INSTALL_DIR_EXPLICIT=1 ;;
-          --host) HOST="$2" ;;
-          --port) PORT="$2" ;;
+          --host) HOST="$2"; HOST_EXPLICIT=1 ;;
+          --port) validate_port "$2"; PORT="$2" ;;
           --st-root) ST_ROOT="$2" ;;
           --proxy) PROXY_URL="$2" ;;
+          --node-net-mode) NODE_NET_MODE="$2" ;;
+          --node-public-ip) NODE_PUBLIC_IP="$2" ;;
+          --node-name) NODE_NAME="$2" ;;
+          --public-endpoint) NODE_PUBLIC_ENDPOINT="$2" ;;
         esac
         shift 2 ;;
       --toggle) MODE="toggle"; shift ;;
-      --update) MODE="update"; shift ;;
-      --uninstall) MODE="uninstall"; shift ;;
+      --pair)
+        ACTION_PAIR=1
+        MODE="node"
+        EXPLICIT_NODE_MODE=1
+        shift ;;
+      --update)
+        ACTION_UPDATE=1
+        if [ "$MODE" != "node" ]; then
+          MODE="update"
+        fi
+        shift ;;
+      --uninstall)
+        ACTION_UNINSTALL=1
+        if [ "$MODE" != "node" ]; then
+          MODE="uninstall"
+        fi
+        shift ;;
       --start) START_NOW=1; shift ;;
       --non-interactive|-y) NON_INTERACTIVE=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -95,6 +147,22 @@ parse_args() {
       *) die "不支持的位置参数：$1（使用 --help 查看帮助）" ;;
     esac
   done
+
+  if [ "$ACTION_UPDATE" -eq 1 ] && [ "$ACTION_UNINSTALL" -eq 1 ]; then
+    die "不能同时指定 --update 和 --uninstall"
+  fi
+  if [ "$MODE" = "node" ] || [ "$EXPLICIT_NODE_MODE" -eq 1 ]; then
+    if [ "$ACTION_UPDATE" -eq 1 ]; then
+      MODE="node"
+      NODE_SUBACTION="update"
+    elif [ "$ACTION_UNINSTALL" -eq 1 ]; then
+      MODE="node"
+      NODE_SUBACTION="uninstall"
+    elif [ "$ACTION_PAIR" -eq 1 ]; then
+      MODE="node"
+      NODE_SUBACTION="pair"
+    fi
+  fi
 }
 
 validate_port() {
@@ -110,14 +178,17 @@ validate_port() {
 validate_common() {
   if [ -n "$MODE" ]; then
     case "$MODE" in
-      headless|systemd|external|toggle|update|uninstall) ;;
-      *) die "非法 --mode：$MODE（可选 systemd|headless|external|toggle|update|uninstall）" ;;
+      headless|systemd|external|toggle|update|uninstall|node) ;;
+      *) die "非法 --mode：$MODE（可选 systemd|headless|external|toggle|update|uninstall|node）" ;;
     esac
   fi
   [ -n "$REPO_URL" ] || die "--repo 不能为空"
   [ -n "$INSTALL_DIR" ] || die "--dir 不能为空"
   [ -n "$HOST" ] || die "--host 不能为空"
-  if [ -n "$PORT" ]; then validate_port "$PORT"; fi
+  case "$NODE_NET_MODE" in
+    auto|vpn|lan|public|proxy) ;;
+    *) die "非法 --node-net-mode：$NODE_NET_MODE（可选 auto|vpn|lan|public|proxy）" ;;
+  esac
   case "$INSTALL_DIR" in
     /*) ;;
     *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
@@ -133,7 +204,67 @@ is_port_in_use() {
   elif command -v netstat >/dev/null 2>&1; then
     netstat -tln 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\.)${p}$" && return 0
   fi
+  # 精简镜像可能没有 ss、lsof 或 netstat。
+  if [ -r /proc/net/tcp ]; then
+    awk -v port="$(printf ':%04X' "$p")" '$4 == "0A" && substr($2,length($2)-4)==port {found=1} END {exit !found}' /proc/net/tcp* 2>/dev/null && return 0
+  fi
   return 1
+}
+
+is_color_tty() {
+  [ -t 1 ] && [ -z "${NO_COLOR:-}" ]
+}
+
+get_port_listener_pids() {
+  local p="$1"
+  local pids=""
+  if command -v ss >/dev/null 2>&1; then
+    pids="$(ss -tlnp 2>/dev/null | awk -v port=":$p" '$4 ~ (port "$") { print $0 }' | grep -Eo 'pid=[0-9]+' | cut -d= -f2 | sort -u || true)"
+  fi
+  if [ -z "$pids" ] && command -v lsof >/dev/null 2>&1; then
+    pids="$(lsof -iTCP:"$p" -sTCP:LISTEN -Pn -t 2>/dev/null | sort -u || true)"
+  fi
+  printf '%s' "$pids"
+}
+
+is_port_owned_solely_by_own_node() {
+  local p="$1"
+  local pids=""
+  pids="$(get_port_listener_pids "$p")"
+  [ -n "$pids" ] || return 1
+  local pid="" cmdline=""
+  for pid in $pids; do
+    cmdline=""
+    if [ -r "/proc/$pid/cmdline" ]; then
+      cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+    elif command -v ps >/dev/null 2>&1; then
+      cmdline="$(ps -o args= -p "$pid" 2>/dev/null || true)"
+    fi
+    case "$cmdline" in
+      *dist/remote-node/index.mjs*) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+get_port_owner_name() {
+  local p="$1"
+  local name=""
+  if command -v ss >/dev/null 2>&1; then
+    name="$(ss -tlnp 2>/dev/null | awk -v port=":$p" '$4 ~ (port "$") { print $0 }' | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  fi
+  if [ -z "$name" ] && command -v lsof >/dev/null 2>&1; then
+    name="$(lsof -iTCP:"$p" -sTCP:LISTEN -Pn -F c 2>/dev/null | sed -n 's/^c//p' | head -n 1 || true)"
+  fi
+  if [ -z "$name" ]; then
+    local pid=""
+    pid="$(get_port_listener_pids "$p" | head -n 1 || true)"
+    if [ -n "$pid" ] && command -v ps >/dev/null 2>&1; then
+      name="$(ps -o comm= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+  fi
+  printf '%s' "$name"
 }
 
 pick_random_high_port() {
@@ -236,19 +367,41 @@ resolve_mode() {
   printf '\n请选择操作：\n'
   printf '  1) Antigravity CLI+SillyTavern独立安装（推荐）\n'
   printf '  2) 接入现有SillyTavern\n'
-  printf '  3) %s\n' "$toggle_label"
-  printf '  4) 更新本插件\n'
-  printf '  5) 卸载本插件\n'
-  printf '请输入 1/2/3/4/5 [默认 1]: '
+  printf '  3) 关闭服务 / 打开服务（当前可%s）\n' "$toggle_label"
+  printf '  4) 作为远端运行节点部署（仅跑 agy 节点，不装酒馆）\n'
+  printf '  5) 更新本插件\n'
+  printf '  6) 卸载本插件\n'
+  printf '请输入 1/2/3/4/5/6 [默认 1]: '
   local choice=""
   read -r choice || choice=""
   case "$choice" in
     1|"") MODE="systemd" ;;
     2) MODE="external" ;;
     3) MODE="toggle" ;;
-    4) MODE="update" ;;
-    5) MODE="uninstall" ;;
-    *) die "非法选择：$choice（请输入 1、2、3、4 或 5）" ;;
+    4)
+      MODE="node"
+      EXPLICIT_NODE_MODE=1
+      if has_existing_remote_node; then
+        printf '\n检测到本机已部署远端运行节点（agy-tavern-node），请选择操作：\n'
+        printf '  1) 更新现有远端节点（保留密钥、证书与端口，极速编译重启，推荐）\n'
+        printf '  2) 重新配置并覆盖部署（修改端口 / 组网方式 / 开机自启）\n'
+        printf '  3) 重新查看一键配对串\n'
+        printf '  4) 卸载远端节点\n'
+        printf '请输入 1/2/3/4 [默认 1]: '
+        local node_sub=""
+        read -r node_sub || node_sub=""
+        case "$node_sub" in
+          1|"") NODE_SUBACTION="update" ;;
+          2) NODE_SUBACTION="install" ;;
+          3) NODE_SUBACTION="pair" ;;
+          4) NODE_SUBACTION="uninstall" ;;
+          *) die "非法选择：$node_sub（请输入 1、2、3 或 4）" ;;
+        esac
+      fi
+      ;;
+    5) MODE="update" ;;
+    6) MODE="uninstall" ;;
+    *) die "非法选择：$choice（请输入 1、2、3、4、5 或 6）" ;;
   esac
 }
 
@@ -597,6 +750,11 @@ build_repo() {
   if ! ( cd "$INSTALL_DIR" && npm install --no-audit --no-fund ); then
     die "npm install 失败，请检查上方日志。"
   fi
+  if [ "$MODE" = "node" ]; then
+    step "仅编译远端节点"
+    ( cd "$INSTALL_DIR" && node scripts/build.mjs --only-remote-node --skip-typecheck ) || die "远端节点编译失败"
+    return 0
+  fi
   step "编译项目（npm run build）"
   if ! ( cd "$INSTALL_DIR" && npm run build ); then
     die "npm run build 失败，请检查上方日志。"
@@ -746,6 +904,8 @@ write_systemd_unit() {
 Description=Antigravity Tavern (headless ACP launcher)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -800,6 +960,8 @@ start_standalone_st_systemd() {
 Description=SillyTavern Standalone (without Antigravity plugin)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -913,6 +1075,9 @@ mode_uninstall() {
       rm -f "$unit_file"
     fi
     ok "已移除：$unit_file"
+    removed_any=1
+  fi
+  if remove_node_systemd_unit; then
     removed_any=1
   fi
   local bg_pid=""
@@ -1135,7 +1300,37 @@ wait_for_exit_confirm() {
   fi
 }
 
+has_existing_remote_node() {
+  if [ -f "$HOME/.config/systemd/user/agy-tavern-node.service" ]; then
+    return 0
+  fi
+  local cfg_stem="node-config"
+  local node_data_dir="${AGY_REMOTE_NODE_DATA_DIR:-$HOME/.agy-tavern-node}"
+  if [ -f "${node_data_dir}/${cfg_stem}.json" ]; then
+    return 0
+  fi
+  if command -v pgrep >/dev/null 2>&1 && pgrep -f "dist/remote-node/index.mjs" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+has_existing_st_bridge() {
+  if [ -d "$GLOBAL_PLUGIN_DIR" ] || [ -f "$HOME/.config/systemd/user/agy-tavern.service" ] || [ -d "$MANAGED_PLUGIN_DATA/sillytavern" ]; then
+    return 0
+  fi
+  if [ -s "$EXTERNAL_REGISTRY_FILE" ]; then
+    return 0
+  fi
+  return 1
+}
+
 mode_update() {
+  if ! has_existing_st_bridge && has_existing_remote_node; then
+    info "检测到当前主机仅部署了远端运行节点（未安装 SillyTavern 桥接插件），自动切换为远端节点极速更新..."
+    mode_node_update
+    return 0
+  fi
   setup_proxy
   step "更新 Antigravity Tavern Plugin"
   local resolved_repo=""
@@ -1371,11 +1566,884 @@ mode_update() {
   wait_for_exit_confirm
 }
 
+has_node_systemd_service() {
+  command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ -f "$HOME/.config/systemd/user/agy-tavern-node.service" ]
+}
+
+remove_node_systemd_unit() {
+  local node_unit="$HOME/.config/systemd/user/agy-tavern-node.service"
+  if [ -f "$node_unit" ]; then
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      systemctl --user disable --now agy-tavern-node.service >/dev/null 2>&1 || true
+      rm -f "$node_unit"
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    else
+      rm -f "$node_unit"
+    fi
+    ok "已移除：$node_unit"
+    return 0
+  fi
+  return 1
+}
+
+warn_node_public_host() {
+  local node_port="${1:-18767}"
+  if [ "$HOST" = "0.0.0.0" ]; then
+    warn "安全提醒：--host 0.0.0.0 会将 agy-tavern-node 暴露到所有网络接口。"
+    warn "强烈建议保持默认 127.0.0.1，并通过 Tailscale / WireGuard 私网、SSH 隧道（ssh -L ${node_port}:127.0.0.1:${node_port} user@vps）或 HTTPS 反向代理访问，切勿明文裸奔公网。"
+  fi
+}
+
+canonicalize_path() {
+  local raw="${1:-}"
+  if [ -z "$raw" ]; then
+    return 1
+  fi
+  if command -v realpath >/dev/null 2>&1; then
+    local rp=""
+    if rp="$(realpath -m -- "$raw" 2>/dev/null)" && [ -n "$rp" ]; then
+      printf '%s' "$rp"
+      return 0
+    fi
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    local rl=""
+    if rl="$(readlink -f -- "$raw" 2>/dev/null)" && [ -n "$rl" ]; then
+      printf '%s' "$rl"
+      return 0
+    fi
+  fi
+  local target="$raw"
+  local suffix=""
+  while [ ! -d "$target" ]; do
+    local base="" parent=""
+    base="$(basename "$target")"
+    parent="$(dirname "$target")"
+    if [ "$parent" = "$target" ]; then
+      break
+    fi
+    if [ -n "$suffix" ]; then
+      suffix="${base}/${suffix}"
+    else
+      suffix="$base"
+    fi
+    target="$parent"
+  done
+  local resolved=""
+  if [ -d "$target" ]; then
+    resolved="$(cd "$target" 2>/dev/null && pwd -P)" || resolved="$target"
+  else
+    resolved="$target"
+  fi
+  if [ -n "$suffix" ]; then
+    if [ "$resolved" = "/" ]; then
+      printf '/%s' "$suffix"
+    else
+      printf '%s/%s' "$resolved" "$suffix"
+    fi
+  else
+    printf '%s' "$resolved"
+  fi
+}
+
+is_same_or_subpath() {
+  local parent="${1:-}"
+  local child="${2:-}"
+  [ -n "$parent" ] && [ -n "$child" ] || return 1
+  local cp="" cc=""
+  cp="$(canonicalize_path "$parent")" || return 1
+  cc="$(canonicalize_path "$child")" || return 1
+  cp="${cp%/}"
+  cc="${cc%/}"
+  [ -n "$cp" ] || cp="/"
+  [ -n "$cc" ] || cc="/"
+  if [ "$cp" = "/" ]; then
+    return 0
+  fi
+  if [ "$cc" = "$cp" ]; then
+    return 0
+  fi
+  case "$cc" in
+    "$cp"/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+read_node_unit_data_dir() {
+  local unit_file="$HOME/.config/systemd/user/agy-tavern-node.service"
+  [ -f "$unit_file" ] || return 1
+  local env_val=""
+  env_val="$(sed -n 's/^Environment=AGY_REMOTE_NODE_DATA_DIR=//p' "$unit_file" | head -n 1 || true)"
+  env_val="${env_val#\"}"
+  env_val="${env_val%\"}"
+  if [ -n "$env_val" ]; then
+    printf '%s' "$env_val"
+    return 0
+  fi
+  local exec_line=""
+  exec_line="$(sed -n 's/^ExecStart=//p' "$unit_file" | head -n 1 || true)"
+  if [ -n "$exec_line" ]; then
+    local val=""
+    val="$(printf '%s' "$exec_line" | sed -n 's/.*--data-dir[= ]\("[^"]*"\|[^ ]*\).*/\1/p' | head -n 1 || true)"
+    val="${val#\"}"
+    val="${val%\"}"
+    if [ -n "$val" ]; then
+      printf '%s' "$val"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+resolve_node_config_path() {
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+  local cfg_stem="node-config"
+  local fallback="${node_data_dir}/${cfg_stem}.json"
+  local detected=""
+  if [ -f "$INSTALL_DIR/dist/remote-node/index.mjs" ]; then
+    detected="$(node "$INSTALL_DIR/dist/remote-node/index.mjs" --print-config-path --data-dir "$node_data_dir" 2>&1 | sed -n 's/.*configPath=//p' | head -n 1 || true)"
+  fi
+  if [ -n "$detected" ]; then
+    printf '%s' "$detected"
+  else
+    printf '%s' "$fallback"
+  fi
+}
+
+detect_vpn_ip() {
+  local vpn_ip=""
+  if command -v tailscale >/dev/null 2>&1; then
+    vpn_ip="$(tailscale ip -4 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+    if [ -n "$vpn_ip" ]; then
+      printf '%s' "$vpn_ip"
+      return 0
+    fi
+  fi
+  if command -v ip >/dev/null 2>&1; then
+    vpn_ip="$(ip -4 -o addr show 2>/dev/null | awk '
+      $2 ~ /^tailscale/ {
+        split($4, a, "/");
+        split(a[1], o, ".");
+        if (o[1]==100 && o[2]>=64 && o[2]<=127) { print a[1]; exit }
+      }
+    ' || true)"
+    if [ -n "$vpn_ip" ]; then
+      printf '%s' "$vpn_ip"
+      return 0
+    fi
+    vpn_ip="$(ip -4 -o addr show 2>/dev/null | awk '
+      $2 ~ /^(tailscale|wg|zt|easytier|nebula)[a-zA-Z0-9._-]*$/ {
+        split($4, a, "/");
+        if (a[1] !~ /^127\./) { print a[1]; exit }
+      }
+    ' || true)"
+    if [ -n "$vpn_ip" ]; then
+      printf '%s' "$vpn_ip"
+      return 0
+    fi
+  fi
+  return 0
+}
+
+detect_public_ip() {
+  if [ -n "$NODE_PUBLIC_IP" ]; then
+    printf '%s' "$NODE_PUBLIC_IP"
+    return 0
+  fi
+  local pub=""
+  if command -v curl >/dev/null 2>&1; then
+    pub="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+    if ! printf '%s' "$pub" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+      pub="$(curl -fsS --max-time 3 https://ifconfig.me/ip 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+  fi
+  if printf '%s' "$pub" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+    printf '%s' "$pub"
+  fi
+}
+
+resolve_node_data_dir() {
+  local raw=""
+  if [ -n "${AGY_REMOTE_NODE_DATA_DIR:-}" ]; then
+    raw="$AGY_REMOTE_NODE_DATA_DIR"
+  elif raw="$(read_node_unit_data_dir 2>/dev/null)" && [ -n "$raw" ]; then
+    :
+  else
+    raw="$HOME/.agy-tavern-node"
+  fi
+  canonicalize_path "$raw" 2>/dev/null || printf '%s' "$raw"
+}
+
+ensure_node_tls_cert() {
+  local san_ip="$1"
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+  local tls_dir="${node_data_dir}/tls"
+  local cert_path="${tls_dir}/cert.pem"
+  local key_path="${tls_dir}/key.pem"
+
+  mkdir -p "$tls_dir"
+  chmod 700 "$tls_dir" 2>/dev/null || true
+
+  if command -v openssl >/dev/null 2>&1; then
+    step "生成 ECDSA P-256 自签 HTTPS 证书（SAN=IP:${san_ip}）"
+    openssl ecparam -name prime256v1 -genkey -noout -out "$key_path" 2>/dev/null
+    openssl req -new -x509 -sha256 -key "$key_path" -out "$cert_path" -days 3650 \
+      -subj "/CN=agy-tavern-node" \
+      -addext "subjectAltName=IP:${san_ip}" \
+      -addext "basicConstraints=critical,CA:TRUE" \
+      -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign" 2>/dev/null
+    chmod 600 "$key_path"
+    chmod 644 "$cert_path" 2>/dev/null || true
+    NODE_TLS_CERT="$cert_path"
+    NODE_TLS_KEY="$key_path"
+    ok "已生成内置 HTTPS 证书：$cert_path"
+    return 0
+  fi
+
+  die "生成公网自签 HTTPS 证书需要 openssl，请先安装 openssl（如 apt install -y openssl）后重试。"
+}
+
+choose_node_port() {
+  local input=""
+  while true; do
+    printf '请输入远端节点监听端口（1024-65535，回车默认：18767）: '
+    read -r input || die "未读取到端口，已取消部署。"
+    input="${input:-18767}"
+    if [[ ! "$input" =~ ^[0-9]{1,5}$ ]] || (( 10#$input < 1 || 10#$input > 65535 )); then
+      warn "请输入 1..65535 的整数。"
+      continue
+    fi
+    input=$((10#$input))
+    if is_port_in_use "$input"; then
+      if is_port_owned_solely_by_own_node "$input"; then
+        info "检测到本机已有远端节点正在使用端口 $input，继续将自动重启接管该端口"
+        PORT="$input"
+        return 0
+      fi
+      local owner=""
+      owner="$(get_port_owner_name "$input" || true)"
+      if [ -n "$owner" ]; then
+        warn "TCP $input 已被占用（占用进程：$owner），请重新输入。"
+      else
+        warn "TCP $input 已被占用，请重新输入。"
+      fi
+      continue
+    fi
+    PORT="$input"
+    return 0
+  done
+}
+
+node_is_cloud_host() {
+  if grep -Eiq 'Google Compute Engine|Amazon EC2|Alibaba Cloud|Tencent Cloud|Oracle ?Cloud|DigitalOcean|Vultr|Hetzner|Linode' \
+      /sys/class/dmi/id/{sys_vendor,product_name,board_vendor} 2>/dev/null; then
+    return 0
+  fi
+  local addresses="" pub=""
+  addresses="$(hostname -I 2>/dev/null || true)"
+  [ -n "$addresses" ] || addresses="$1"
+  # 仅有 10.x 私网地址时再探测公网出口，避免误判家庭多网卡主机。
+  awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\./ && $i !~ /^127\./) {
+    if ($i !~ /^10\./) exit 1
+    found=1
+  }} END {if (!found) exit 1}' <<< "$addresses" || return 1
+  pub="$(detect_public_ip)"
+  awk -F. 'NF != 4 {exit 1}
+    {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1}
+    $1==0 || $1==10 || $1==127 || $1>=224 || ($1==169 && $2==254) ||
+    ($1==192 && $2==168) || ($1==172 && $2>=16 && $2<=31) ||
+    ($1==100 && $2>=64 && $2<=127) {exit 1}' <<< "$pub" || return 1
+  NODE_PUBLIC_IP="$pub"
+}
+
+confirm_node_autostart() {
+  [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] || return 1
+  local answer=""
+  printf '是否设置远端节点开机自启？（回车默认：是，输入 n 仅本次启动不设开机自启）: '
+  read -r answer || return 1
+  case "$answer" in
+    ""|y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_node_network_topology() {
+  local node_port="${1:-18767}"
+  local vpn_ip="" lan_ip=""
+  vpn_ip="$(detect_vpn_ip)"
+  lan_ip="$(detect_lan_ip)"
+
+  local chosen_mode="$NODE_NET_MODE"
+  if [ "$chosen_mode" = "auto" ]; then
+    local recommended="lan"
+    if [ -n "$vpn_ip" ]; then
+      recommended="vpn"
+    fi
+    if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+      if [ "$HOST_EXPLICIT" -eq 1 ]; then
+        if [ "$HOST" = "127.0.0.1" ]; then
+          chosen_mode="proxy"
+        elif [ -n "$vpn_ip" ] && [ "$HOST" = "$vpn_ip" ]; then
+          chosen_mode="vpn"
+        else
+          chosen_mode="lan"
+        fi
+      elif [ -n "$vpn_ip" ]; then
+        chosen_mode="vpn"
+      else
+        chosen_mode="proxy"
+      fi
+    else
+      if [ -z "$vpn_ip" ] && node_is_cloud_host "$lan_ip"; then recommended="public"; fi
+      printf '\n== 智能网络检测（Remote ACP Node 组网方式） ==\n'
+      if [ -n "$vpn_ip" ]; then info "检测到 Mesh VPN / Tailscale IP：$vpn_ip"; fi
+      if [ -n "$lan_ip" ]; then info "检测到局域网 IP：$lan_ip"; fi
+      printf '  1) Mesh VPN / Tailscale 私网直连%s\n' "$([ "$recommended" = "vpn" ] && printf '（推荐，零公网暴露）' || printf '')"
+      printf '  2) 局域网直连（家用 NAS / 局域网电脑 / PVE 虚拟机选此项）%s\n' "$([ "$recommended" = "lan" ] && printf '（推荐）' || printf '')"
+      printf '  3) 公网 VPS 自签 HTTPS 直连（公网云服务器 / GCP / 阿里云 / 搬瓦工等选此项，零域名自动生成证书）%s\n' "$([ "$recommended" = "public" ] && printf '（推荐）' || printf '')"
+      printf '  4) 已有反向代理 / SSH 隧道（仅监听 127.0.0.1）\n'
+      local def_idx="2"
+      if [ "$recommended" = "vpn" ]; then def_idx="1"; fi
+      if [ "$recommended" = "public" ]; then def_idx="3"; fi
+      printf '请选择组网方式 [1/2/3/4，默认 %s]: ' "$def_idx"
+      local net_pick=""
+      read -r net_pick || net_pick=""
+      if [ -z "$net_pick" ]; then net_pick="$def_idx"; fi
+      case "$net_pick" in
+        1) chosen_mode="vpn" ;;
+        2) chosen_mode="lan" ;;
+        3) chosen_mode="public" ;;
+        4) chosen_mode="proxy" ;;
+        *) die "非法组网选择：$net_pick" ;;
+      esac
+    fi
+  fi
+
+  NODE_NET_MODE="$chosen_mode"
+  NODE_USE_TLS=0
+  NODE_TLS_CERT=""
+  NODE_TLS_KEY=""
+
+  case "$NODE_NET_MODE" in
+    vpn)
+      if [ -z "$vpn_ip" ]; then
+        if [ "$HOST_EXPLICIT" -eq 1 ] && [ "$HOST" != "127.0.0.1" ]; then
+          vpn_ip="$HOST"
+        else
+          die "未检测到 Tailscale / WireGuard / ZeroTier / tun 虚拟网卡 IP，请改用 --node-net-mode lan/public/proxy 或手动指定 --host。"
+        fi
+      fi
+      if [ "$HOST_EXPLICIT" -eq 0 ]; then
+        HOST="$vpn_ip"
+      fi
+      NODE_PAIR_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://${HOST}:${node_port}}"
+      info "已选择 VPN 私网模式：监听 ${HOST}:${node_port}（零公网暴露）"
+      ;;
+    lan)
+      if [ "$HOST_EXPLICIT" -eq 0 ]; then
+        HOST="0.0.0.0"
+      fi
+      local target_lan="${lan_ip:-127.0.0.1}"
+      NODE_PAIR_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://${target_lan}:${node_port}}"
+      info "已选择局域网直连模式：监听 ${HOST}:${node_port}（配对地址：${NODE_PAIR_ENDPOINT}）"
+      ;;
+    public)
+      if [ "$HOST_EXPLICIT" -eq 0 ]; then
+        HOST="0.0.0.0"
+      fi
+      local pub_ip="${NODE_PUBLIC_IP:-}"
+      if [ -z "$pub_ip" ]; then
+        pub_ip="$(detect_public_ip || true)"
+      fi
+      if [ -z "$pub_ip" ] && [ -t 0 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+        printf '请输入当前 VPS 的公网 IP（用于写入自签 HTTPS 证书 SAN）: '
+        read -r pub_ip || pub_ip=""
+      fi
+      if [ -z "$pub_ip" ]; then
+        pub_ip="${lan_ip:-127.0.0.1}"
+        warn "未能自动探测公网 IP，暂使用 ${pub_ip} 作为证书 SAN（可通过 --node-public-ip 指定）。"
+      fi
+      NODE_PUBLIC_IP="$pub_ip"
+      ensure_node_tls_cert "$pub_ip"
+      NODE_USE_TLS=1
+      NODE_PAIR_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-https://${pub_ip}:${node_port}}"
+      info "已选择公网自签 HTTPS 模式：监听 ${HOST}:${node_port}（TLS SAN=IP:${pub_ip}）"
+      ;;
+    proxy)
+      if [ "$HOST_EXPLICIT" -eq 0 ]; then
+        HOST="127.0.0.1"
+      fi
+      NODE_PAIR_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://127.0.0.1:${node_port}}"
+      info "已选择反向代理 / SSH 隧道模式：仅监听 ${HOST}:${node_port}"
+      ;;
+  esac
+}
+
+guide_node_agy_login() {
+  if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+    return 0
+  fi
+  printf '\n在 SSH 终端登录时，请用鼠标拖动选中 / 右键 / Ctrl+Shift+C 复制授权链接，切勿按 Ctrl+C，否则会中断登录。\n'
+  printf '是否现在在本机终端执行 agy acp --login 登录 Google 账号？（回车默认：否，配对后在酒馆控制台点「网页登录」更方便；如有安全顾虑想在终端登录请输入 y）: '
+  local ans=""
+  read -r ans || ans=n
+  case "$ans" in
+    y|Y|yes|YES)
+      agy acp --login || warn "agy acp --login 未完成，您可稍后在本机终端重新执行 agy acp --login。"
+      ;;
+    *)
+      info "已跳过终端登录；配对后可在酒馆控制台直接点击「网页登录」，或稍后在本机终端执行：agy acp --login"
+      ;;
+  esac
+}
+
+save_node_pair_meta() {
+  local node_port="${1:-18767}"
+  if [ ! -f "$INSTALL_DIR/dist/remote-node/index.mjs" ]; then
+    return 0
+  fi
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+  local cmd=(node "$INSTALL_DIR/dist/remote-node/index.mjs" --save-pair-meta --data-dir "$node_data_dir" --host "$HOST" --port "$node_port")
+  if [ -n "$NODE_PAIR_ENDPOINT" ]; then
+    cmd+=(--public-endpoint "$NODE_PAIR_ENDPOINT")
+  elif [ -n "$NODE_PUBLIC_ENDPOINT" ]; then
+    cmd+=(--public-endpoint "$NODE_PUBLIC_ENDPOINT")
+  fi
+  if [ -n "$NODE_NAME" ]; then
+    cmd+=(--node-name "$NODE_NAME")
+  fi
+  if [ "$NODE_USE_TLS" -eq 1 ] && [ -n "$NODE_TLS_CERT" ] && [ -f "$NODE_TLS_CERT" ]; then
+    cmd+=(--tls-cert "$NODE_TLS_CERT")
+  fi
+  "${cmd[@]}" >/dev/null 2>&1 || true
+}
+
+print_node_pairing_uri() {
+  local node_port="${1:-18767}"
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+  local cmd=(node "$INSTALL_DIR/dist/remote-node/index.mjs" --print-pairing --data-dir "$node_data_dir" --host "$HOST" --port "$node_port")
+  if [ -n "$NODE_PAIR_ENDPOINT" ]; then
+    cmd+=(--public-endpoint "$NODE_PAIR_ENDPOINT")
+  elif [ -n "$NODE_PUBLIC_ENDPOINT" ]; then
+    cmd+=(--public-endpoint "$NODE_PUBLIC_ENDPOINT")
+  fi
+  if [ -n "$NODE_NAME" ]; then
+    cmd+=(--node-name "$NODE_NAME")
+  fi
+  if [ "$NODE_USE_TLS" -eq 1 ] && [ -n "$NODE_TLS_CERT" ] && [ -f "$NODE_TLS_CERT" ]; then
+    cmd+=(--tls-cert "$NODE_TLS_CERT")
+  fi
+
+  local pairing_uri=""
+  if pairing_uri="$("${cmd[@]}" 2>/dev/null)"; then
+    if is_color_tty; then
+      printf '\n\033[1;30;46m  重要信息：一键配对串与常用管理命令  \033[0m\n'
+    else
+      printf '\n=== 重要信息：一键配对串与常用管理命令 ===\n'
+    fi
+    ok "一键配对串（仅在当前终端显示，不会写入任何日志文件）："
+    printf '\n%s\n\n' "$pairing_uri"
+    if [ "$NODE_NET_MODE" = "proxy" ]; then
+      info "反代 / SSH 隧道提示：在 SillyTavern「添加节点」粘贴此配对串后，将访问地址改为您的 https://<域名> 或本地转发端口即可。"
+    else
+      info "请复制上方整行 agy-node://v1/...，粘贴到 SillyTavern「高级设置 -> 添加节点 -> 粘贴一键配对串」。"
+    fi
+  else
+    warn "未能生成配对串（请确认节点已构建后执行：bash \"$INSTALL_DIR/scripts/setup-linux.sh\" --mode node --pair）。"
+  fi
+}
+
+mode_node_pair() {
+  local resolved_repo="$INSTALL_DIR"
+  if [ ! -f "$resolved_repo/dist/remote-node/index.mjs" ]; then
+    local alt_repo=""
+    if alt_repo="$(resolve_update_repo_dir 2>/dev/null)" && [ -f "$alt_repo/dist/remote-node/index.mjs" ]; then
+      resolved_repo="$alt_repo"
+    fi
+  fi
+  [ -f "$resolved_repo/dist/remote-node/index.mjs" ] || die "未找到已编译的远端节点入口：$resolved_repo/dist/remote-node/index.mjs，请先运行 --mode node 完成部署。"
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+  local cmd=(node "$resolved_repo/dist/remote-node/index.mjs" --print-pairing --data-dir "$node_data_dir")
+  if [ "$HOST_EXPLICIT" -eq 1 ]; then
+    cmd+=(--host "$HOST")
+  fi
+  if [ -n "$PORT" ]; then
+    cmd+=(--port "$PORT")
+  fi
+  if [ -n "$NODE_PUBLIC_ENDPOINT" ]; then
+    cmd+=(--public-endpoint "$NODE_PUBLIC_ENDPOINT")
+  fi
+  if [ -n "$NODE_NAME" ]; then
+    cmd+=(--node-name "$NODE_NAME")
+  fi
+  [ -t 1 ] || die "请在交互终端查看配对串，禁止重定向到日志。"
+  local uri=""
+  uri="$("${cmd[@]}")" || die "无法生成配对串"
+  printf '\n%s\n\n' "$uri"
+}
+
+write_node_systemd_unit() {
+  local node_port="${1:-18767}"
+  local unit_file="$HOME/.config/systemd/user/agy-tavern-node.service"
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+  local data_dir_arg="$node_data_dir"
+  case "$node_data_dir" in
+    *" "*|*"	"*) data_dir_arg="\"$node_data_dir\"" ;;
+  esac
+  local exec_cmd="/usr/bin/env node $INSTALL_DIR/dist/remote-node/index.mjs --host $HOST --port $node_port --data-dir $data_dir_arg"
+  if [ "$NODE_USE_TLS" -eq 1 ] && [ -n "$NODE_TLS_CERT" ] && [ -n "$NODE_TLS_KEY" ]; then
+    exec_cmd="$exec_cmd --tls-cert $NODE_TLS_CERT --tls-key $NODE_TLS_KEY"
+  fi
+  mkdir -p "$HOME/.config/systemd/user"
+  cat > "$unit_file" <<EOF
+[Unit]
+Description=Antigravity Tavern Remote ACP Node
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=$INSTALL_DIR
+Environment=PATH=$HOME/.local/bin:$HOME/.agy/bin:/usr/local/bin:/usr/bin:/bin
+Environment=AGY_REMOTE_NODE_DATA_DIR=$node_data_dir
+ExecStart=$exec_cmd
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+  chmod 644 "$unit_file"
+  ok "已写入远端节点 systemd 用户服务：$unit_file"
+}
+
+configure_node_firewall() {
+  local port="$1" status="" answer="" manual=""
+  local elevate=() rule=()
+  case "$NODE_NET_MODE" in
+    public) warn "若使用 GCP / 阿里云 / 腾讯云 / AWS，请在云平台安全组/VPC 防火墙放行 TCP $port" ;;
+    lan) ;;
+    *) return 0 ;;
+  esac
+  if [ "$EUID" -ne 0 ]; then elevate=(sudo -n); fi
+  if command -v ufw >/dev/null 2>&1; then
+    if status="$(LC_ALL=C "${elevate[@]}" ufw status 2>/dev/null)"; then
+      if [[ "$status" == "Status: active"* ]]; then rule=(ufw allow "$port/tcp"); fi
+    else
+      warn "无法检查 ufw，如已启用请手动执行：sudo ufw allow $port/tcp"
+    fi
+  fi
+  if [ "${#rule[@]}" -eq 0 ] && command -v firewall-cmd >/dev/null 2>&1; then
+    if firewall-cmd --state 2>/dev/null | grep -qx running || systemctl is-active --quiet firewalld 2>/dev/null; then
+      rule=(firewall-cmd "--add-port=$port/tcp")
+    fi
+  fi
+  [ "${#rule[@]}" -gt 0 ] || return 0
+  manual="sudo ${rule[*]}"
+  if [ "${rule[0]}" = firewall-cmd ]; then manual+=" && sudo ${rule[*]} --permanent"; fi
+  if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+    warn "如需放行，请手动执行：$manual"
+    return 0
+  fi
+  printf '是否通过 %s 自动放行 TCP %s？（回车默认：是，输入 n 跳过）: ' "${rule[0]}" "$port"
+  read -r answer || return 0
+  case "$answer" in
+    ""|y|Y|yes|YES) ;;
+    *) return 0 ;;
+  esac
+  if "${elevate[@]}" "${rule[@]}" &&
+      { [ "${rule[0]}" != firewall-cmd ] || "${elevate[@]}" "${rule[@]}" --permanent; }; then
+    ok "已放行 TCP $port"
+  else
+    warn "自动放行失败，请手动执行：$manual"
+  fi
+}
+
+enable_node_linger() {
+  local target_user="${1:-${USER:-$(id -un)}}"
+  if [ -f "/var/lib/systemd/linger/$target_user" ]; then
+    return 0
+  fi
+  if command -v loginctl >/dev/null 2>&1; then
+    if loginctl show-user "$target_user" -p Linger 2>/dev/null | grep -qi '=yes'; then
+      return 0
+    fi
+    if loginctl --no-ask-password enable-linger "$target_user" >/dev/null 2>&1; then
+      return 0
+    fi
+    if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+      if sudo -n loginctl enable-linger "$target_user" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+  fi
+  if is_color_tty; then
+    printf '\033[33m[提示] 当前账号（%s）缺少 root/sudo 权限，未能自动开启“重启后免登录后台自启”（loginctl enable-linger）。\033[0m\n' "$target_user" >&2
+    printf '\033[33m       如需机器重启后不登录 SSH 也自动拉起节点，请手动执行：sudo loginctl enable-linger %s\033[0m\n' "$target_user" >&2
+  else
+    warn "当前账号（${target_user}）缺少 root/sudo 权限，未能自动开启“重启后免登录后台自启”（loginctl enable-linger）。"
+    printf '       如需机器重启后不登录 SSH 也自动拉起节点，请手动执行：sudo loginctl enable-linger %s\n' "$target_user" >&2
+  fi
+  return 0
+}
+
+stop_existing_manual_node() {
+  local data_dir=""
+  data_dir="$(resolve_node_data_dir)"
+  if [ -f "$data_dir/node.pid" ]; then
+    local old_pid=""
+    old_pid="$(tr -dc '0-9' < "$data_dir/node.pid" 2>/dev/null || true)"
+    if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      kill "$old_pid" 2>/dev/null || true
+      sleep 1
+    fi
+    rm -f "$data_dir/node.pid" 2>/dev/null || true
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    local npid=""
+    for npid in $(pgrep -f "dist/remote-node/index.mjs" 2>/dev/null || true); do
+      kill "$npid" 2>/dev/null || true
+    done
+  fi
+}
+
+start_node_service() {
+  local node_port="$1" data_dir=""
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl --user daemon-reload; then
+    if systemctl --user is-active --quiet agy-tavern-node.service 2>/dev/null; then
+      systemctl --user stop agy-tavern-node.service >/dev/null 2>&1 || true
+    fi
+    stop_existing_manual_node
+    if confirm_node_autostart; then
+      systemctl --user enable --now agy-tavern-node.service
+      USER="${USER:-$(id -un)}"
+      enable_node_linger "$USER"
+    else
+      systemctl --user disable agy-tavern-node.service >/dev/null 2>&1 || true
+      systemctl --user start agy-tavern-node.service
+      info "仅本次启动，未设置开机自启。"
+    fi
+    cat <<EOF
+  停止服务：systemctl --user stop agy-tavern-node.service
+  重启服务：systemctl --user restart agy-tavern-node.service
+  查看日志：journalctl --user -u agy-tavern-node.service -f
+  取消开机自启：systemctl --user disable agy-tavern-node.service
+EOF
+    return 0
+  fi
+
+  warn "systemd 用户服务不可用，改用 nohup 仅本次启动，不设置开机自启。"
+  stop_existing_manual_node
+  data_dir="$(resolve_node_data_dir)"
+  mkdir -p "$data_dir"
+  local cmd=(node "$INSTALL_DIR/dist/remote-node/index.mjs" --host "$HOST" --port "$node_port" --data-dir "$data_dir")
+  if [ "$NODE_USE_TLS" -eq 1 ]; then cmd+=(--tls-cert "$NODE_TLS_CERT" --tls-key "$NODE_TLS_KEY"); fi
+  nohup "${cmd[@]}" >>"$data_dir/node.log" 2>&1 </dev/null &
+  local pid=$!
+  printf '%s\n' "$pid" > "$data_dir/node.pid"
+  printf '  停止服务：kill %s（PID 文件：%s/node.pid）\n' "$pid" "$data_dir"
+  printf '  重启服务：停止后执行 nohup'
+  printf ' %q' "${cmd[@]}"
+  printf ' >>%q 2>&1 </dev/null & echo $! >%q\n' "$data_dir/node.log" "$data_dir/node.pid"
+  printf '  查看日志：tail -f %q\n' "$data_dir/node.log"
+}
+
+print_node_next_steps() {
+  if is_color_tty; then
+    printf '\n  \033[1;36m账号登录：\033[0m配对后在酒馆控制台点击「网页登录」，或在本机终端执行 agy acp --login\n'
+    printf '  \033[1;36m节点配置文件（权限 chmod 600）：\033[0m%s\n' "$1"
+    printf '  \033[1;36m重看配对串：\033[0mbash "%s/scripts/setup-linux.sh" --dir "%s" --mode node --pair\n' "$INSTALL_DIR" "$INSTALL_DIR"
+    printf '  \033[1;36m卸载命令（移除安装目录，保留节点数据）：\033[0mbash "%s/scripts/setup-linux.sh" --dir "%s" --mode node --uninstall\n' "$INSTALL_DIR" "$INSTALL_DIR"
+  else
+    cat <<EOF
+
+  账号登录：配对后在酒馆控制台点击「网页登录」，或在本机终端执行 agy acp --login
+  节点配置文件（权限 chmod 600）：$1
+  重看配对串：bash "$INSTALL_DIR/scripts/setup-linux.sh" --dir "$INSTALL_DIR" --mode node --pair
+  卸载命令（移除安装目录，保留节点数据）：bash "$INSTALL_DIR/scripts/setup-linux.sh" --dir "$INSTALL_DIR" --mode node --uninstall
+EOF
+  fi
+}
+
+mode_node_install() {
+  if [ -z "$PORT" ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then choose_node_port; fi
+  local node_port="${PORT:-18767}"
+  setup_proxy
+  printf '\n== Antigravity Tavern Remote ACP Node (一键部署) ==\n'
+  info "模式：node（仅部署 agy-tavern-node，不安装也不启动 SillyTavern）"
+  info "仓库：$REPO_URL"
+  info "目录：$INSTALL_DIR"
+
+  ensure_basic_tools
+  ensure_node
+  ensure_agy
+  ensure_repo
+  build_repo
+
+  guide_node_agy_login
+  resolve_node_network_topology "$node_port"
+  if [ "$NODE_NET_MODE" = "lan" ]; then
+    warn_node_public_host "$node_port"
+  fi
+
+  local cfg_path=""
+  cfg_path="$(resolve_node_config_path)"
+  save_node_pair_meta "$node_port"
+  write_node_systemd_unit "$node_port"
+
+  configure_node_firewall "$node_port"
+  start_node_service "$node_port"
+
+  if [ -t 0 ] && [ -t 1 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+    print_node_pairing_uri "$node_port"
+  else
+    info "非交互模式不输出配对串到日志；请在交互终端运行：bash scripts/setup-linux.sh --mode node --pair"
+  fi
+
+  print_node_next_steps "$cfg_path"
+  ok "node 模式部署完成"
+}
+
+mode_node_update() {
+  setup_proxy
+  step "更新 Remote ACP Node（agy-tavern-node）"
+  local resolved_repo=""
+  if ! resolved_repo="$(resolve_update_repo_dir)"; then
+    die "未检测到已安装的插件仓库目录：$INSTALL_DIR。请先运行 --mode node 完成部署，或通过 --dir 指定已有仓库路径。"
+  fi
+  INSTALL_DIR="$resolved_repo"
+  info "插件仓库：$INSTALL_DIR"
+
+  ensure_basic_tools
+  ensure_node
+  ensure_agy
+
+  if [ -d "$INSTALL_DIR/.git" ]; then
+    step "拉取最新代码：$INSTALL_DIR"
+    if ! git -C "$INSTALL_DIR" pull --ff-only; then
+      warn "git pull --ff-only 失败（本地修改或网络问题），继续基于当前代码构建更新。"
+    fi
+  fi
+
+  build_repo
+
+  if has_node_systemd_service; then
+    step "重启 systemd 服务：agy-tavern-node.service"
+    if systemctl --user restart agy-tavern-node.service; then
+      ok "已重启 agy-tavern-node.service"
+    else
+      warn "重启 agy-tavern-node.service 失败，请手动检查：systemctl --user status agy-tavern-node.service"
+    fi
+  else
+    info "未检测到已启用的 systemd 服务（agy-tavern-node.service）；如使用手动进程运行，请自行重启以加载新版本。"
+  fi
+
+  local cfg_path=""
+  cfg_path="$(resolve_node_config_path)"
+  info "已完整保留节点配置与客户端工作区（配置文件：$cfg_path，不打印明文密钥）。"
+  ok "Remote ACP Node 更新完成"
+}
+
+is_install_dir_shared_with_tavern() {
+  local target_dir="${1:-}"
+  [ -n "$target_dir" ] || return 1
+  if [ -f "$target_dir/start-tavern.sh" ]; then
+    return 0
+  fi
+  local canonical_target=""
+  canonical_target="$(canonicalize_path "$target_dir" 2>/dev/null || printf '%s' "$target_dir")"
+  local unit_name=""
+  for unit_name in agy-tavern.service sillytavern-standalone.service; do
+    local unit_path="$HOME/.config/systemd/user/$unit_name"
+    if [ -f "$unit_path" ]; then
+      if grep -Fq "$target_dir" "$unit_path" 2>/dev/null || grep -Fq "$canonical_target" "$unit_path" 2>/dev/null; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+mode_node_uninstall() {
+  step "卸载 Remote ACP Node（agy-tavern-node）"
+  local removed_any=0
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+
+  if remove_node_systemd_unit; then
+    removed_any=1
+  fi
+
+  if command -v pgrep >/dev/null 2>&1; then
+    local node_pids=""
+    node_pids="$(pgrep -f "$INSTALL_DIR/dist/remote-node/index.mjs" 2>/dev/null || true)"
+    if [ -n "$node_pids" ]; then
+      local npid=""
+      for npid in $node_pids; do
+        kill "$npid" 2>/dev/null || true
+      done
+      ok "已停止运行中的 agy-tavern-node 进程"
+      removed_any=1
+    fi
+  fi
+
+  if [ -d "$INSTALL_DIR" ]; then
+    if [ -f "$INSTALL_DIR/plugin.json" ] || [ -f "$INSTALL_DIR/scripts/setup-linux.sh" ]; then
+      local preserve_reason=""
+      if is_same_or_subpath "$INSTALL_DIR" "$node_data_dir"; then
+        preserve_reason="节点数据目录（$node_data_dir）位于或等同于安装目录内"
+      elif [ -n "${MANAGED_PLUGIN_DATA:-}" ] && is_same_or_subpath "$INSTALL_DIR" "$MANAGED_PLUGIN_DATA"; then
+        preserve_reason="SillyTavern 托管数据目录（$MANAGED_PLUGIN_DATA）位于安装目录内"
+      elif [ -n "${CLI_PLUGIN_DATA:-}" ] && is_same_or_subpath "$INSTALL_DIR" "$CLI_PLUGIN_DATA"; then
+        preserve_reason="SillyTavern 插件数据目录（$CLI_PLUGIN_DATA）位于安装目录内"
+      elif is_install_dir_shared_with_tavern "$INSTALL_DIR"; then
+        preserve_reason="当前安装目录与 SillyTavern 服务共用（检测到 start-tavern.sh 或酒馆 systemd 服务）"
+      fi
+
+      if [ -n "$preserve_reason" ]; then
+        if remove_path_if_present "$INSTALL_DIR/dist/remote-node"; then removed_any=1; fi
+        warn "已保留安装目录 $INSTALL_DIR（原因：${preserve_reason}），仅移除了远端节点构建产物以保护节点数据与共用酒馆文件。"
+      else
+        case "$PWD" in
+          "$INSTALL_DIR"|"$INSTALL_DIR"/*) cd "$HOME" || true ;;
+        esac
+        if remove_path_if_present "$INSTALL_DIR"; then removed_any=1; fi
+      fi
+    else
+      warn "跳过删除目录（未识别为本插件仓库目录）：$INSTALL_DIR"
+    fi
+  fi
+
+  if [ "$removed_any" -eq 0 ]; then
+    info "未检测到可移除的 Remote ACP Node 残留文件。"
+  fi
+  info "已保留 Node.js、Git、官方 agy 凭据、SillyTavern 数据以及节点配置目录（$node_data_dir）。"
+  ok "Remote ACP Node 卸载完成！"
+}
+
 main() {
   parse_args "$@"
   validate_common
   resolve_mode
   validate_mode
+
+  if [ "$MODE" = "node" ]; then
+    case "$NODE_SUBACTION" in
+      pair) mode_node_pair ;;
+      update) mode_node_update ;;
+      uninstall) mode_node_uninstall ;;
+      *) mode_node_install ;;
+    esac
+    return 0
+  fi
 
   if [ "$MODE" = "toggle" ]; then
     mode_toggle

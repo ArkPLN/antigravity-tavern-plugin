@@ -5,7 +5,16 @@
  * - 所有事件 data 均为 `{ eventId, type, ts, payload }` 单行 JSON。
  */
 
-import type { PresetSnapshot, StaleBindingNotice } from '../shared/protocol.js';
+import type {
+  RemoteNodeUpdateCheckResponse,
+  RuntimePlatform,
+  UpdateMode,
+  RemoteNodeUpdateResponse,
+  RemoteNodeAgyUpgradeResponse,
+  RemoteNodeRestartResponse,
+  SystemUpdateStatusResponse,
+} from '../shared/remote-node-protocol.js';
+import type { AcpVersionStatus, PresetSnapshot, StaleBindingNotice } from '../shared/protocol.js';
 import {
   getCompiledStats,
   normalizePromptLayersConfig,
@@ -290,6 +299,8 @@ export interface AcpUsageLedgerRecord {
   contextUsed: number | null;
   contextSize: number | null;
   cacheHitRate: number | null;
+  nodeId?: string;
+  nodeName?: string;
 }
 
 /** 趋势图单个分桶（按小时 / 按天由 summary.trendGranularity 决定）。 */
@@ -375,6 +386,10 @@ export interface AcpUsageDashboardResponse {
   authenticated?: boolean;
   /** 账号手动刷新冷却剩余秒数（缺失 / 旧服务端为 undefined）。 */
   accountCooldownRemainingSec?: number;
+  /** 本次看板对应的节点筛选范围（__active__ / __all__ / <nodeId>）。 */
+  nodeScope?: string;
+  /** 服务端当前活跃节点 ID（缺省视为 local）。 */
+  activeNodeId?: string;
 }
 
 /** `POST /ui/acp/quota/refresh` 响应体。 */
@@ -408,7 +423,7 @@ export type AcpAuthFlowState =
   | 'error';
 
 /** `/ui/acp/auth/*` 全部端点共用的响应体。 */
-export interface AcpAuthStatusResponse {
+export interface AcpAuthStatusResponse extends AcpVersionStatus {
   ok: boolean;
   state: AcpAuthFlowState;
   authUrl: string | null;
@@ -431,6 +446,103 @@ export interface AcpAuthStatusResponse {
    * 绝不回落成「未登录」；缺省时按 `Boolean(accountLabel)` 向后兼容推断。
    */
   authenticated?: boolean;
+  activeNodeId?: string;
+  activeNodeName?: string;
+  activeNodeType?: 'local' | 'remote';
+  remoteNodeCount?: number;
+  localAgyAvailable?: boolean;
+  noAvailableNodes?: boolean;
+  authMode?: 'local_web' | 'remote_web' | 'remote_terminal';
+}
+
+/* ------------------------------------------------------------------ *
+ * 远端 ACP 运行节点与用量范围契约（与 M2 / M3 服务端对齐）
+ * ------------------------------------------------------------------ */
+
+export interface AcpRemoteNodePublicItem {
+  lastKnownEmail?: string;
+  note?: string;
+  id: string;
+  name: string;
+  endpoint: string;
+  hasSecret: boolean;
+  tlsCaPath?: string;
+  allowInsecurePublicHttp?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AcpNodesStateResponse {
+  ok: boolean;
+  activeNodeId: string;
+  activeNodeName: string;
+  activeNodeType: 'local' | 'remote';
+  activeNodeAvailable?: boolean;
+  localAvailable: boolean;
+  localAccountEmail?: string;
+  localUnavailableReason?: string;
+  noAvailableNodes: boolean;
+  usageNodeScope: string;
+  remoteNodes: AcpRemoteNodePublicItem[];
+  clientInstanceId?: string;
+}
+
+export interface AcpNodeMutatePayload {
+  note?: string;
+  name: string;
+  endpoint: string;
+  secret?: string;
+  tlsCaPath?: string;
+  tlsCaPem?: string | null;
+  allowInsecurePublicHttp?: boolean;
+  activate?: boolean;
+}
+
+export interface AcpNodeTestPayload {
+  id?: string;
+  endpoint?: string;
+  secret?: string;
+  tlsCaPath?: string;
+  tlsCaPem?: string | null;
+  allowInsecurePublicHttp?: boolean;
+}
+
+export interface AcpNodeTestResponse {
+  accountEmail?: string;
+  ok: boolean;
+  reachable: boolean;
+  latencyMs?: number;
+  protocolVersion?: number;
+  minClientProtocol?: number;
+  localProtocolVersion?: number;
+  nodeVersion?: string;
+  pluginVersion?: string;
+  updateMode?: UpdateMode;
+  platform?: RuntimePlatform;
+  bootId?: string;
+  commit?: string;
+  agyOutdated?: boolean;
+  agyVersion?: string;
+  authState?: 'authenticated' | 'unauthenticated' | 'unknown';
+  agyAvailable?: boolean;
+  errorCode?: string;
+  error?: string;
+  explanation?: string;
+}
+
+export interface AcpNodeActivateResponse {
+  ok: boolean;
+  activeNodeId: string;
+  activeNodeName: string;
+  activeNodeType: 'local' | 'remote';
+  busy?: boolean;
+  errorCode?: string;
+  error?: string;
+}
+
+export interface AcpUsageScopeResponse {
+  ok: boolean;
+  usageNodeScope: string;
 }
 
 /* ------------------------------------------------------------------ *
@@ -508,17 +620,30 @@ export interface AcpPromptsResponse {
  * ACP 会话保鲜策略（三档互斥枚举）。
  *
  * - `sticky`（默认）：1:1 有状态增量，仅推送温和提醒，绝不自动换新；
- * - `auto_clean`：平时同样走有状态增量，仅在命中实质脏改时自动全量重建；
+ * - `auto_refresh`：平时同样走有状态增量，达到轮数或上下文阈值时自动全量重建；
  * - `stateless`（实验）：每一轮都先回收旧会话再新建并发全量 `messages`。
  */
-export type AcpSessionPolicy = 'sticky' | 'auto_clean' | 'stateless';
+export type AcpSessionPolicy = 'sticky' | 'auto_refresh' | 'stateless';
+
+/** 定期自动换新配置（持久化于 `bridge-config.json`）。 */
+export interface AcpAutoRefreshConfig {
+  /** 是否按对话轮数自动换新（默认 true）。 */
+  byTurns: boolean;
+  /** 满 N 轮后在下一轮发消息前自动换新（整数，范围 2..200，默认 25）。 */
+  maxTurns: number;
+  /** 是否按上下文占用自动换新（默认 true）。 */
+  byContext: boolean;
+  /** 上下文占用达到该 Token 数后自动换新（整数，范围 10_000..1_000_000，默认 350_000）。 */
+  maxContextTokens: number;
+}
 
 /** 触达会话保鲜提醒的信号类别。 */
 export type AcpSessionRefreshReason =
   | 'deep_divergence'
   | 'swipe_noise'
   | 'preset_switch'
-  | 'context_high';
+  | 'context_high'
+  | 'auto_refresh_context_exceeded';
 
 /** 会话保鲜提醒（纯本地文案，绝不含任何正文）。 */
 export interface AcpSessionRefreshHint {
@@ -561,9 +686,70 @@ export interface AcpCacheFreshnessInfo {
 /** 会话保鲜策略白名单（顺序即 UI 展示顺序）。 */
 export const ACP_SESSION_POLICIES: readonly AcpSessionPolicy[] = Object.freeze([
   'sticky',
-  'auto_clean',
+  'auto_refresh',
   'stateless',
 ]);
+
+/** 定期自动换新：轮数触发的合法范围与默认值。 */
+export const ACP_AUTO_REFRESH_TURNS_MIN = 2;
+export const ACP_AUTO_REFRESH_TURNS_MAX = 200;
+export const ACP_AUTO_REFRESH_DEFAULT_TURNS = 25;
+/** 定期自动换新：上下文 Token 阈值的合法范围与默认值。 */
+export const ACP_AUTO_REFRESH_CONTEXT_MIN_TOKENS = 10_000;
+export const ACP_AUTO_REFRESH_CONTEXT_MAX_TOKENS = 1_000_000;
+export const ACP_AUTO_REFRESH_DEFAULT_CONTEXT_TOKENS = 350_000;
+
+/** 缺省定期自动换新配置（双条件默认启用：25 轮 / 350K Token）。 */
+export function createDefaultAcpAutoRefreshConfig(): AcpAutoRefreshConfig {
+  return {
+    byTurns: true,
+    maxTurns: ACP_AUTO_REFRESH_DEFAULT_TURNS,
+    byContext: true,
+    maxContextTokens: ACP_AUTO_REFRESH_DEFAULT_CONTEXT_TOKENS,
+  };
+}
+
+/** 把自动换新轮数夹取到 `[2, 200]` 的整数（非法值回落默认 25）。 */
+export function clampAcpAutoRefreshTurns(raw: unknown): number {
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return ACP_AUTO_REFRESH_DEFAULT_TURNS;
+  }
+  return Math.min(
+    ACP_AUTO_REFRESH_TURNS_MAX,
+    Math.max(ACP_AUTO_REFRESH_TURNS_MIN, Math.trunc(numeric)),
+  );
+}
+
+/** 把自动换新上下文阈值夹取到 `[10_000, 1_000_000]` 的整数（非法值回落默认 350_000）。 */
+export function clampAcpAutoRefreshContextTokens(raw: unknown): number {
+  const numeric = Number(raw);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return ACP_AUTO_REFRESH_DEFAULT_CONTEXT_TOKENS;
+  }
+  return Math.min(
+    ACP_AUTO_REFRESH_CONTEXT_MAX_TOKENS,
+    Math.max(ACP_AUTO_REFRESH_CONTEXT_MIN_TOKENS, Math.trunc(numeric)),
+  );
+}
+
+/** 防御式归一化定期自动换新配置（两项同时为 false 时 fail-safe 回落 `byTurns: true`）。 */
+export function normalizeAcpAutoRefreshConfig(raw: unknown): AcpAutoRefreshConfig {
+  const defaults = createDefaultAcpAutoRefreshConfig();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return defaults;
+  }
+  const source = raw as Record<string, unknown>;
+  let byTurns = typeof source.byTurns === 'boolean' ? source.byTurns : defaults.byTurns;
+  const byContext = typeof source.byContext === 'boolean' ? source.byContext : defaults.byContext;
+  if (!byTurns && !byContext) byTurns = true;
+  return {
+    byTurns,
+    maxTurns: clampAcpAutoRefreshTurns(source.maxTurns),
+    byContext,
+    maxContextTokens: clampAcpAutoRefreshContextTokens(source.maxContextTokens),
+  };
+}
 
 /** 长对话保活模式白名单（顺序即 UI 展示顺序）。 */
 export const ACP_KEEP_ALIVE_MODES: readonly AcpKeepAliveMode[] = Object.freeze([
@@ -647,7 +833,8 @@ export function normalizeAcpSessionRefreshHint(
     reason !== 'deep_divergence' &&
     reason !== 'swipe_noise' &&
     reason !== 'preset_switch' &&
-    reason !== 'context_high'
+    reason !== 'context_high' &&
+    reason !== 'auto_refresh_context_exceeded'
   ) {
     return null;
   }
@@ -694,10 +881,12 @@ export function normalizeAcpCacheFreshness(
   };
 }
 
-/** `POST /ui/acp/preferences` 的单次 Patch 载荷（三者任意子集）。 */
+/** `POST /ui/acp/preferences` 的单次 Patch 载荷（任意非空子集）。 */
 export interface AcpPreferencesPatch {
   compatAssistantPrefill?: boolean;
   acpSessionPolicy?: AcpSessionPolicy;
+  acpAutoCleanOnDirty?: boolean;
+  acpAutoRefresh?: AcpAutoRefreshConfig;
   acpKeepAlive?: AcpKeepAliveConfig;
 }
 
@@ -707,6 +896,10 @@ export interface AcpPreferencesResponse {
   compatAssistantPrefill: boolean;
   /** 归一化后的当前生效会话保鲜策略（缺省 `'sticky'`）。 */
   acpSessionPolicy: AcpSessionPolicy;
+  /** 归一化后的「大改自动洗白」独立开关（缺省 `false`）。 */
+  acpAutoCleanOnDirty: boolean;
+  /** 归一化后的定期自动换新配置（缺省双条件启用）。 */
+  acpAutoRefresh: AcpAutoRefreshConfig;
   /** 归一化后的当前生效保活配置（缺省整体关闭）。 */
   acpKeepAlive: AcpKeepAliveConfig;
   engineMode: 'acp' | 'safe';
@@ -954,6 +1147,7 @@ export type BridgeRuntimeEnv = 'docker' | 'linux' | 'windows' | 'macos' | 'unkno
 
 /** 后端健康信息（`GET /health`）的前端归一化视图。 */
 export interface BridgeHealthInfo {
+  commit?: string;
   /** 服务端是否明确回报健康（`ok === true`）。 */
   ok: boolean;
   /** 后端插件版本（缺失 / 脏值一律空串，UI 显示「未连接」）。 */
@@ -985,7 +1179,22 @@ export interface BridgePauseResponse {
  * `bridgeV1Url` 是当前真实生效的 Bridge `/v1` 地址（后端环回监听器就绪时
  * 指向它，否则回落到 ST 自身端口）；缺失 / 脏值一律空串，由调用方忽略。
  */
-export interface BridgePluginStatusResponse {
+function normalizeVersionStatus(raw: Record<string, unknown>): AcpVersionStatus {
+  const mode = raw.updateMode;
+  return {
+    ...(typeof raw.agyCliUpdateRequired === 'boolean' ? { agyCliUpdateRequired: raw.agyCliUpdateRequired } : {}),
+    ...(typeof raw.agyOutdated === 'boolean' ? { agyOutdated: raw.agyOutdated } : {}),
+    ...(typeof raw.agyVersion === 'string' ? { agyVersion: raw.agyVersion.trim() } : {}),
+    ...(typeof raw.minRecommendedAgyVersion === 'string'
+      ? { minRecommendedAgyVersion: raw.minRecommendedAgyVersion.trim() } : {}),
+    ...(typeof raw.pluginCommit === 'string' ? { pluginCommit: raw.pluginCommit.trim() } : {}),
+    ...(mode === 'git' || mode === 'readonly' || mode === 'docker-hot' || mode === 'docker-readonly'
+      ? { updateMode: mode } : {}),
+  };
+}
+
+export interface BridgePluginStatusResponse extends AcpVersionStatus {
+  activeNodeId?: string;
   ok: boolean;
   pluginVersion: string;
   runtimeEnv: BridgeRuntimeEnv;
@@ -1004,6 +1213,8 @@ export function normalizeBridgePluginStatus(value: unknown): BridgePluginStatusR
   const engineMode = typeof raw.engineMode === 'string' ? raw.engineMode.trim() : '';
   return {
     ok: raw.ok === true,
+    ...normalizeVersionStatus(raw),
+    ...(typeof raw.activeNodeId === 'string' && raw.activeNodeId.trim() ? { activeNodeId: raw.activeNodeId.trim() } : {}),
     pluginVersion: typeof raw.pluginVersion === 'string' ? raw.pluginVersion.trim() : '',
     runtimeEnv: normalizeBridgeRuntimeEnv(raw.runtimeEnv),
     paused: raw.paused === true,
@@ -1044,10 +1255,12 @@ export function normalizeBridgeHealthInfo(value: unknown): BridgeHealthInfo {
   const pluginVersion =
     typeof raw.pluginVersion === 'string' ? raw.pluginVersion.trim() : '';
   const mode = typeof raw.mode === 'string' ? raw.mode.trim() : '';
+  const commit = raw.commit ?? raw.pluginCommit;
   return {
     // 严格布尔：只有服务端**明确**下发 true 才算健康。
     ok: raw.ok === true,
     pluginVersion,
+    ...(typeof commit === 'string' ? { commit } : {}),
     runtimeEnv: normalizeBridgeRuntimeEnv(raw.runtimeEnv),
     paused: raw.paused === true,
     ...(mode ? { mode } : {}),
@@ -1319,6 +1532,8 @@ export function normalizeAcpPreferencesResponse(
     | {
         compatAssistantPrefill?: boolean;
         acpSessionPolicy?: AcpSessionPolicy;
+        acpAutoCleanOnDirty?: boolean;
+        acpAutoRefresh?: AcpAutoRefreshConfig;
         acpKeepAlive?: AcpKeepAliveConfig;
       } = false,
 ): AcpPreferencesResponse {
@@ -1343,6 +1558,14 @@ export function normalizeAcpPreferencesResponse(
       raw.acpSessionPolicy === undefined
         ? wanted.acpSessionPolicy
         : normalizeAcpSessionPolicy(raw.acpSessionPolicy),
+    acpAutoCleanOnDirty:
+      typeof raw.acpAutoCleanOnDirty === 'boolean'
+        ? raw.acpAutoCleanOnDirty
+        : wanted.acpAutoCleanOnDirty,
+    acpAutoRefresh:
+      raw.acpAutoRefresh === undefined
+        ? wanted.acpAutoRefresh
+        : normalizeAcpAutoRefreshConfig(raw.acpAutoRefresh),
     acpKeepAlive:
       raw.acpKeepAlive === undefined
         ? wanted.acpKeepAlive
@@ -1617,17 +1840,23 @@ function normalizePreferencesBaseline(
     | {
         compatAssistantPrefill?: boolean;
         acpSessionPolicy?: AcpSessionPolicy;
+        acpAutoCleanOnDirty?: boolean;
+        acpAutoRefresh?: AcpAutoRefreshConfig;
         acpKeepAlive?: AcpKeepAliveConfig;
       },
 ): {
   compatAssistantPrefill: boolean;
   acpSessionPolicy: AcpSessionPolicy;
+  acpAutoCleanOnDirty: boolean;
+  acpAutoRefresh: AcpAutoRefreshConfig;
   acpKeepAlive: AcpKeepAliveConfig;
 } {
   if (requested === true || requested === false) {
     return {
       compatAssistantPrefill: requested,
       acpSessionPolicy: 'sticky',
+      acpAutoCleanOnDirty: false,
+      acpAutoRefresh: createDefaultAcpAutoRefreshConfig(),
       acpKeepAlive: createDefaultAcpKeepAliveConfig(),
     };
   }
@@ -1635,6 +1864,8 @@ function normalizePreferencesBaseline(
   return {
     compatAssistantPrefill: source.compatAssistantPrefill === true,
     acpSessionPolicy: normalizeAcpSessionPolicy(source.acpSessionPolicy),
+    acpAutoCleanOnDirty: source.acpAutoCleanOnDirty === true,
+    acpAutoRefresh: normalizeAcpAutoRefreshConfig(source.acpAutoRefresh),
     acpKeepAlive: normalizeAcpKeepAliveConfig(source.acpKeepAlive),
   };
 }
@@ -1816,6 +2047,7 @@ export function normalizeAcpAuthStatusResponse(
   const expiresAt = safeNullableNumber(raw.expiresAt);
   const lastLoginAt = safeNullableNumber(raw.lastLoginAt);
   const result: AcpAuthStatusResponse = {
+    ...normalizeVersionStatus(raw),
     ok: raw.ok === true,
     state,
     authUrl: authUrl || null,
@@ -1834,6 +2066,27 @@ export function normalizeAcpAuthStatusResponse(
     typeof raw.authenticated === 'boolean'
       ? raw.authenticated
       : Boolean(result.accountLabel);
+  if (typeof raw.activeNodeId === 'string' && raw.activeNodeId.trim()) {
+    result.activeNodeId = raw.activeNodeId.trim();
+  }
+  if (typeof raw.activeNodeName === 'string' && raw.activeNodeName.trim()) {
+    result.activeNodeName = raw.activeNodeName.trim();
+  }
+  if (raw.activeNodeType === 'local' || raw.activeNodeType === 'remote') {
+    result.activeNodeType = raw.activeNodeType;
+  }
+  if (typeof raw.remoteNodeCount === 'number' && Number.isFinite(raw.remoteNodeCount)) {
+    result.remoteNodeCount = Math.max(0, Math.trunc(raw.remoteNodeCount));
+  }
+  if (typeof raw.localAgyAvailable === 'boolean') {
+    result.localAgyAvailable = raw.localAgyAvailable;
+  }
+  if (typeof raw.noAvailableNodes === 'boolean') {
+    result.noAvailableNodes = raw.noAvailableNodes;
+  }
+  if (raw.authMode === 'remote_web' || raw.authMode === 'local_web' || raw.authMode === 'remote_terminal') {
+    result.authMode = raw.authMode;
+  }
   return result;
 }
 
@@ -1917,6 +2170,12 @@ function normalizeAcpUsageLedgerRecord(value: unknown): AcpUsageLedgerRecord | n
     contextUsed: safeNullableNumber(raw.contextUsed),
     contextSize: safeNullableNumber(raw.contextSize),
     cacheHitRate: cacheHitRate === null ? null : safePercent(cacheHitRate),
+    ...(typeof raw.nodeId === 'string' && raw.nodeId.trim()
+      ? { nodeId: raw.nodeId.trim() }
+      : {}),
+    ...(typeof raw.nodeName === 'string' && raw.nodeName.trim()
+      ? { nodeName: raw.nodeName.trim() }
+      : {}),
   };
 }
 
@@ -2044,6 +2303,237 @@ export function normalizeAcpUsageDashboardResponse(
     quota,
     ...(accountLabel ? { accountLabel } : {}),
     authenticated,
+    ...(typeof raw.nodeScope === 'string' && raw.nodeScope.trim()
+      ? { nodeScope: raw.nodeScope.trim() }
+      : {}),
+    ...(typeof raw.activeNodeId === 'string' && raw.activeNodeId.trim()
+      ? { activeNodeId: raw.activeNodeId.trim() }
+      : {}),
+  };
+}
+
+function normalizeAcpRemoteNodePublicItem(value: unknown): AcpRemoteNodePublicItem | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  const endpoint = typeof raw.endpoint === 'string' ? raw.endpoint.trim() : '';
+  if (!id || !name || !endpoint) return null;
+  const tlsCaPath = typeof raw.tlsCaPath === 'string' ? raw.tlsCaPath.trim() : '';
+  return {
+    id,
+    name,
+    endpoint,
+    ...(typeof raw.note === 'string' && raw.note.trim() ? { note: raw.note.trim() } : {}),
+    ...(typeof raw.lastKnownEmail === 'string' ? { lastKnownEmail: raw.lastKnownEmail } : {}),
+    hasSecret: raw.hasSecret !== false,
+    ...(tlsCaPath ? { tlsCaPath } : {}),
+    ...(raw.allowInsecurePublicHttp === true ? { allowInsecurePublicHttp: true } : {}),
+    createdAt: safeNonNegativeInt(raw.createdAt),
+    updatedAt: safeNonNegativeInt(raw.updatedAt),
+  };
+}
+
+export function createEmptyAcpNodesState(): AcpNodesStateResponse {
+  return {
+    ok: false,
+    activeNodeId: 'local',
+    activeNodeName: '本地节点',
+    activeNodeType: 'local',
+    localAvailable: true,
+    noAvailableNodes: false,
+    usageNodeScope: '__active__',
+    remoteNodes: [],
+  };
+}
+
+export function normalizeAcpNodesStateResponse(value: unknown): AcpNodesStateResponse {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return createEmptyAcpNodesState();
+  }
+  const top = value as Record<string, unknown>;
+  const stateObj =
+    top.state && typeof top.state === 'object' && !Array.isArray(top.state)
+      ? (top.state as Record<string, unknown>)
+      : top;
+  const localNode =
+    stateObj.localNode && typeof stateObj.localNode === 'object' && !Array.isArray(stateObj.localNode)
+      ? (stateObj.localNode as Record<string, unknown>)
+      : null;
+  const localAvailable =
+    typeof stateObj.localAvailable === 'boolean'
+      ? stateObj.localAvailable
+      : typeof stateObj.localAgyAvailable === 'boolean'
+        ? stateObj.localAgyAvailable
+        : typeof localNode?.available === 'boolean'
+          ? localNode.available
+          : true;
+  const localUnavailableReason =
+    typeof stateObj.localUnavailableReason === 'string' && stateObj.localUnavailableReason.trim()
+      ? stateObj.localUnavailableReason.trim()
+      : typeof localNode?.reason === 'string' && localNode.reason.trim()
+        ? localNode.reason.trim()
+        : undefined;
+  const remoteNodes = Array.isArray(stateObj.remoteNodes)
+    ? stateObj.remoteNodes
+        .map((item) => normalizeAcpRemoteNodePublicItem(item))
+        .filter((item): item is AcpRemoteNodePublicItem => item !== null)
+    : [];
+  const hasActiveNodeId = typeof stateObj.activeNodeId === 'string';
+  const activeNodeId = hasActiveNodeId
+    ? (stateObj.activeNodeId as string).trim()
+    : 'local';
+  const activeNodeType: 'local' | 'remote' =
+    activeNodeId !== '' &&
+    (stateObj.activeNodeType === 'remote' ||
+      (activeNodeId !== 'local' && stateObj.activeNodeType !== 'local'))
+      ? 'remote'
+      : 'local';
+  const activeNodeName =
+    typeof stateObj.activeNodeName === 'string' && stateObj.activeNodeName.trim()
+      ? stateObj.activeNodeName.trim()
+      : activeNodeId === ''
+        ? '未选择节点'
+        : activeNodeType === 'local'
+          ? '本地节点'
+          : remoteNodes.find((item) => item.id === activeNodeId)?.name || activeNodeId;
+  const activeNodeAvailable =
+    typeof stateObj.activeNodeAvailable === 'boolean'
+      ? stateObj.activeNodeAvailable
+      : activeNodeId === ''
+        ? false
+        : activeNodeId === 'local'
+          ? localAvailable
+          : remoteNodes.some((item) => item.id === activeNodeId);
+  const usageNodeScope =
+    typeof stateObj.usageNodeScope === 'string' && stateObj.usageNodeScope.trim()
+      ? stateObj.usageNodeScope.trim()
+      : '__active__';
+  const noAvailableNodes =
+    typeof stateObj.noAvailableNodes === 'boolean'
+      ? stateObj.noAvailableNodes
+      : !localAvailable && remoteNodes.length === 0;
+  const clientInstanceId =
+    typeof stateObj.clientInstanceId === 'string' && stateObj.clientInstanceId.trim()
+      ? stateObj.clientInstanceId.trim()
+      : undefined;
+  return {
+    ok: top.ok === true,
+    activeNodeId,
+    activeNodeName,
+    activeNodeType,
+    activeNodeAvailable,
+    localAvailable,
+    ...(typeof localNode?.accountEmail === 'string' ? { localAccountEmail: localNode.accountEmail } : {}),
+    ...(localUnavailableReason ? { localUnavailableReason } : {}),
+    noAvailableNodes,
+    usageNodeScope,
+    remoteNodes,
+    ...(clientInstanceId ? { clientInstanceId } : {}),
+  };
+}
+
+export function normalizeAcpNodeTestResponse(value: unknown): AcpNodeTestResponse {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return {
+      ok: false,
+      reachable: false,
+      errorCode: 'REMOTE_NODE_UNREACHABLE',
+      error: '无法连接运行节点。',
+    };
+  }
+  const raw = value as Record<string, unknown>;
+  const health =
+    raw.health && typeof raw.health === 'object' && !Array.isArray(raw.health)
+      ? (raw.health as Record<string, unknown>)
+      : null;
+  const details =
+    raw.details && typeof raw.details === 'object' && !Array.isArray(raw.details)
+      ? (raw.details as Record<string, unknown>)
+      : null;
+  const ok = raw.ok === true;
+  const reachable = typeof raw.reachable === 'boolean' ? raw.reachable : ok;
+  const latencyRaw = Number(raw.latencyMs);
+  const latencyMs = Number.isFinite(latencyRaw) && latencyRaw >= 0 ? Math.trunc(latencyRaw) : undefined;
+  const protocolVersionRaw = Number(raw.protocolVersion ?? health?.protocolVersion ?? details?.remoteProtocol);
+  const protocolVersion = Number.isFinite(protocolVersionRaw) && protocolVersionRaw > 0
+    ? Math.trunc(protocolVersionRaw)
+    : undefined;
+  const minClientProtocolRaw = Number(raw.minClientProtocol ?? health?.minClientProtocol ?? details?.minClientProtocol);
+  const minClientProtocol = Number.isFinite(minClientProtocolRaw) && minClientProtocolRaw > 0
+    ? Math.trunc(minClientProtocolRaw)
+    : undefined;
+  const localProtocolRaw = Number(raw.localProtocolVersion ?? details?.localProtocol);
+  const localProtocolVersion = Number.isFinite(localProtocolRaw) && localProtocolRaw > 0
+    ? Math.trunc(localProtocolRaw)
+    : undefined;
+  const updateMode = raw.updateMode ?? health?.updateMode;
+  const platform = raw.platform ?? health?.platform;
+  const bootId = raw.bootId ?? health?.bootId;
+  const commit = raw.commit ?? health?.commit;
+  const agyVersion = raw.agyVersion ?? health?.agyVersion;
+  const agyOutdated = raw.agyOutdated ?? health?.agyOutdated;
+  const pluginVersion = raw.pluginVersion ?? health?.pluginVersion;
+  const nodeVersion =
+    typeof raw.nodeVersion === 'string' && raw.nodeVersion.trim()
+      ? raw.nodeVersion.trim()
+      : typeof health?.nodeVersion === 'string' && health.nodeVersion.trim()
+        ? health.nodeVersion.trim()
+        : typeof details?.remoteNodeVersion === 'string' && details.remoteNodeVersion.trim()
+          ? details.remoteNodeVersion.trim()
+          : undefined;
+  const rawAuthState = raw.authState ?? health?.authState;
+  const authState: 'authenticated' | 'unauthenticated' | 'unknown' | undefined =
+    rawAuthState === 'authenticated' || rawAuthState === 'unauthenticated' || rawAuthState === 'unknown'
+      ? rawAuthState
+      : undefined;
+  const agyAvailable =
+    typeof raw.agyAvailable === 'boolean'
+      ? raw.agyAvailable
+      : typeof health?.agyAvailable === 'boolean'
+        ? health.agyAvailable
+        : undefined;
+  const errorCode =
+    typeof raw.errorCode === 'string' && raw.errorCode.trim()
+      ? raw.errorCode.trim()
+      : typeof raw.code === 'string' && raw.code.trim()
+        ? raw.code.trim()
+        : typeof raw.error === 'string' && /^[A-Z0-9_]+$/.test(raw.error.trim())
+          ? raw.error.trim()
+          : undefined;
+  const errorMessage =
+    typeof raw.message === 'string' && raw.message.trim()
+      ? raw.message.trim()
+      : typeof raw.error === 'string' && raw.error.trim()
+        ? raw.error.trim()
+        : undefined;
+  const explanation =
+    typeof raw.explanation === 'string' && raw.explanation.trim()
+      ? raw.explanation.trim()
+      : undefined;
+  return {
+    ok,
+    reachable,
+    ...(latencyMs !== undefined ? { latencyMs } : {}),
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    ...(minClientProtocol !== undefined ? { minClientProtocol } : {}),
+    ...(localProtocolVersion !== undefined ? { localProtocolVersion } : {}),
+    ...(typeof pluginVersion === 'string' && pluginVersion.trim() ? { pluginVersion: pluginVersion.trim() } : {}),
+    ...(nodeVersion ? { nodeVersion } : {}),
+    ...(updateMode === 'git' || updateMode === 'docker-hot' ||
+      updateMode === 'docker-readonly' || updateMode === 'readonly' ? { updateMode } : {}),
+    ...(platform === 'linux' || platform === 'win32' || platform === 'darwin' ||
+      platform === 'other' ? { platform } : {}),
+    ...(typeof bootId === 'string' && bootId.trim() ? { bootId: bootId.trim() } : {}),
+    ...(typeof commit === 'string' ? { commit } : {}),
+    ...(typeof agyVersion === 'string' ? { agyVersion } : {}),
+    ...(typeof agyOutdated === 'boolean' ? { agyOutdated } : {}),
+    ...(authState ? { authState } : {}),
+    ...(typeof health?.accountEmail === 'string' ? { accountEmail: health.accountEmail } : {}),
+    ...(agyAvailable !== undefined ? { agyAvailable } : {}),
+    ...(errorCode ? { errorCode } : {}),
+    ...(errorMessage ? { error: errorMessage } : {}),
+    ...(explanation ? { explanation } : {}),
   };
 }
 
@@ -2351,6 +2841,12 @@ export interface UiBindingFields extends UiLeaderFields {
    * 只用于渲染状态栏「无状态」警示徽章与控制中心分段按钮，绝不改变发送行为。
    */
   acpSessionPolicy?: AcpSessionPolicy;
+  /** 独立开关：大改自动洗白（可选；缺省 `false`）。 */
+  acpAutoCleanOnDirty?: boolean;
+  /** 定期自动换新配置（可选；缺省双条件启用）。 */
+  acpAutoRefresh?: AcpAutoRefreshConfig;
+  /** 当前活跃对话在当前 ACP 会话内已完成的轮数（含划卡；未开始或刚换新为 `0`）。 */
+  sessionTurnCount?: number;
   /**
    * 当前待处理的会话保鲜提醒（无提醒时为 `null` / 省略）。
    *
@@ -2428,6 +2924,12 @@ export interface UiBindingState extends UiBindingFields, BridgeLayerStatusFields
   compatAssistantPrefill: boolean;
   /** 当前 ACP 会话保鲜策略（缺省 / 旧服务端未下发时恒为 `'sticky'`）。 */
   acpSessionPolicy: AcpSessionPolicy;
+  /** 独立开关：大改自动洗白（缺省恒为 `false`）。 */
+  acpAutoCleanOnDirty: boolean;
+  /** 定期自动换新配置（缺省双条件启用）。 */
+  acpAutoRefresh: AcpAutoRefreshConfig;
+  /** 当前活跃对话在当前 ACP 会话内已完成的轮数（缺省 `0`）。 */
+  sessionTurnCount: number;
   /** 当前待处理的会话保鲜提醒（无提醒时恒为 `null`）。 */
   sessionRefreshHint: AcpSessionRefreshHint | null;
   /** 当前长对话预设保活配置（缺省时整体关闭）。 */
@@ -2467,6 +2969,9 @@ export function createEmptyUiBindingState(): UiBindingState {
     lastUsage: null,
     compatAssistantPrefill: false,
     acpSessionPolicy: 'sticky',
+    acpAutoCleanOnDirty: false,
+    acpAutoRefresh: createDefaultAcpAutoRefreshConfig(),
+    sessionTurnCount: 0,
     sessionRefreshHint: null,
     acpKeepAlive: createDefaultAcpKeepAliveConfig(),
     keepAlivePendingOnce: false,
@@ -2659,7 +3164,7 @@ export interface SaveModelResponse {
 }
 
 /** `STATUS_UPDATE` 载荷（只声明 UI 关心的字段）。 */
-export interface StatusUpdatePayload extends BridgeLayerStatusFields, UiBindingFields {
+export interface StatusUpdatePayload extends AcpVersionStatus, BridgeLayerStatusFields, UiBindingFields {
   /**
    * 服务端当前会话待触发的卡片暂存快照（只读回显）。
    *
@@ -2694,6 +3199,13 @@ export interface StatusUpdatePayload extends BridgeLayerStatusFields, UiBindingF
    * 即时复位按钮，前端只做只读渲染 —— 绝不轮询。
    */
   keepAlivePendingOnce?: boolean;
+  activeNodeId?: string;
+  activeNodeName?: string;
+  activeNodeType?: 'local' | 'remote';
+  remoteNodeCount?: number;
+  localAgyAvailable?: boolean;
+  noAvailableNodes?: boolean;
+  authMode?: 'local_web' | 'remote_web' | 'remote_terminal';
 }
 
 /** 手动一键重同步请求体。 */
@@ -3313,6 +3825,7 @@ async function requestJson<T>(
   init?: RequestInit,
   options: {
     acceptErrorBody?: boolean;
+    structuredUpdateError?: boolean;
     /** 请求超时（毫秒）；缺失 / 非正数时不启用 AbortController。 */
     timeoutMs?: number;
   } = {},
@@ -3381,6 +3894,18 @@ async function requestJson<T>(
         }
         // 业务型 4xx（如 /ui/sync 未绑定 / 未开启）同样携带合法 JSON，
         // 由调用方归一化后展示服务端可读 message，绝不误报为网络故障。
+        if (options.structuredUpdateError) {
+          const { json } = await readOnce();
+          const raw = (json ?? {}) as Record<string, unknown>;
+          const error = typeof raw.error === 'object' && raw.error
+            ? raw.error as Record<string, unknown> : raw;
+          const code = String(error.code ?? raw.code ?? (typeof raw.error === 'string' ? raw.error : ''));
+          const message = String(error.message || raw.message || (response.status === 409
+            ? '当前服务忙碌，请稍后重试。' : '更新请求失败（HTTP ' + response.status + '）'));
+          throw Object.assign(new Error(message), {
+            code, status: response.status, details: error.details ?? raw.details,
+          });
+        }
         if (options.acceptErrorBody === true) {
           const body = await readOnce();
           if (body.isJson) return body.json as T;
@@ -3745,6 +4270,15 @@ function applyBindingPayload(
   if (payload.acpSessionPolicy !== undefined) {
     next.acpSessionPolicy = normalizeAcpSessionPolicy(payload.acpSessionPolicy);
   }
+  if (typeof payload.acpAutoCleanOnDirty === 'boolean') {
+    next.acpAutoCleanOnDirty = payload.acpAutoCleanOnDirty;
+  }
+  if (payload.acpAutoRefresh !== undefined && payload.acpAutoRefresh !== null) {
+    next.acpAutoRefresh = normalizeAcpAutoRefreshConfig(payload.acpAutoRefresh);
+  }
+  if (typeof payload.sessionTurnCount === 'number' && Number.isFinite(payload.sessionTurnCount)) {
+    next.sessionTurnCount = Math.max(0, Math.trunc(payload.sessionTurnCount));
+  }
   if ('sessionRefreshHint' in payload) {
     next.sessionRefreshHint =
       payload.sessionRefreshHint === null
@@ -3801,6 +4335,21 @@ function sessionRefreshHintsEqual(
   );
 }
 
+/** 定期自动换新配置逐字段比较。 */
+function acpAutoRefreshConfigsEqual(
+  left: AcpAutoRefreshConfig | null | undefined,
+  right: AcpAutoRefreshConfig | null | undefined,
+): boolean {
+  const a = normalizeAcpAutoRefreshConfig(left);
+  const b = normalizeAcpAutoRefreshConfig(right);
+  return (
+    a.byTurns === b.byTurns &&
+    a.maxTurns === b.maxTurns &&
+    a.byContext === b.byContext &&
+    a.maxContextTokens === b.maxContextTokens
+  );
+}
+
 /** 保活配置逐字段比较（缺失按默认关闭配置比较）。 */
 function acpKeepAliveConfigsEqual(
   left: AcpKeepAliveConfig | null | undefined,
@@ -3847,6 +4396,9 @@ function bindingStatesEqual(left: UiBindingState, right: UiBindingState): boolea
     left.acpSessionId === right.acpSessionId &&
     left.compatAssistantPrefill === right.compatAssistantPrefill &&
     left.acpSessionPolicy === right.acpSessionPolicy &&
+    left.acpAutoCleanOnDirty === right.acpAutoCleanOnDirty &&
+    acpAutoRefreshConfigsEqual(left.acpAutoRefresh, right.acpAutoRefresh) &&
+    left.sessionTurnCount === right.sessionTurnCount &&
     sessionRefreshHintsEqual(left.sessionRefreshHint, right.sessionRefreshHint) &&
     acpKeepAliveConfigsEqual(left.acpKeepAlive, right.acpKeepAlive) &&
     // ⚡ 立刻保活的预约态（false ↔ true）必须参与去重比对，
@@ -5291,12 +5843,17 @@ export class BridgeClient {
    */
   async getAcpUsageDashboard(
     period: AcpUsagePeriod = 'today',
+    options?: { nodeScope?: string },
   ): Promise<AcpUsageDashboardResponse> {
     const wanted: AcpUsagePeriod =
       period === '7d' || period === '30d' || period === 'all' ? period : 'today';
+    const rawScope = typeof options?.nodeScope === 'string' ? options.nodeScope.trim() : '';
+    const query = rawScope
+      ? `/ui/acp/usage?period=${wanted}&nodeScope=${encodeURIComponent(rawScope)}`
+      : `/ui/acp/usage?period=${wanted}`;
     try {
       const response = await requestJson<unknown>(
-        `/ui/acp/usage?period=${wanted}`,
+        query,
         { method: 'GET' },
         { acceptErrorBody: true, timeoutMs: 8_000 },
       );
@@ -5304,6 +5861,14 @@ export class BridgeClient {
     } catch {
       return normalizeAcpUsageDashboardResponse(null, wanted);
     }
+  }
+
+  /** `GET /ui/acp/usage` 别名（兼容带 `nodeScope` 的调用签名）。 */
+  async getAcpUsage(
+    period: AcpUsagePeriod = 'today',
+    options?: { nodeScope?: string },
+  ): Promise<AcpUsageDashboardResponse> {
+    return this.getAcpUsageDashboard(period, options);
   }
 
   /**
@@ -5352,6 +5917,8 @@ export class BridgeClient {
       | {
           compatAssistantPrefill?: boolean;
           acpSessionPolicy?: AcpSessionPolicy;
+          acpAutoCleanOnDirty?: boolean;
+          acpAutoRefresh?: AcpAutoRefreshConfig;
           acpKeepAlive?: AcpKeepAliveConfig;
         },
   ): Promise<AcpPreferencesResponse> {
@@ -5365,6 +5932,12 @@ export class BridgeClient {
       if (payload.acpSessionPolicy !== undefined) {
         patch.acpSessionPolicy = normalizeAcpSessionPolicy(payload.acpSessionPolicy);
       }
+      if (typeof payload.acpAutoCleanOnDirty === 'boolean') {
+        patch.acpAutoCleanOnDirty = payload.acpAutoCleanOnDirty;
+      }
+      if (payload.acpAutoRefresh !== undefined) {
+        patch.acpAutoRefresh = normalizeAcpAutoRefreshConfig(payload.acpAutoRefresh);
+      }
       if (payload.acpKeepAlive !== undefined) {
         patch.acpKeepAlive = normalizeAcpKeepAliveConfig(payload.acpKeepAlive);
       }
@@ -5372,6 +5945,8 @@ export class BridgeClient {
     const expected = normalizePreferencesBaseline({
       compatAssistantPrefill: patch.compatAssistantPrefill,
       acpSessionPolicy: patch.acpSessionPolicy,
+      acpAutoCleanOnDirty: patch.acpAutoCleanOnDirty,
+      acpAutoRefresh: patch.acpAutoRefresh,
       acpKeepAlive: patch.acpKeepAlive,
     });
     const next: AcpPreferencesResponse = {
@@ -5397,6 +5972,11 @@ export class BridgeClient {
           patch.acpSessionPolicy !== undefined
             ? normalized.acpSessionPolicy
             : normalizeAcpSessionPolicy(normalized.acpSessionPolicy),
+        acpAutoCleanOnDirty: normalized.acpAutoCleanOnDirty === true,
+        acpAutoRefresh:
+          patch.acpAutoRefresh !== undefined
+            ? normalized.acpAutoRefresh
+            : normalizeAcpAutoRefreshConfig(normalized.acpAutoRefresh),
         acpKeepAlive:
           patch.acpKeepAlive !== undefined
             ? normalized.acpKeepAlive
@@ -5774,7 +6354,7 @@ export class BridgeClient {
    * 与「复制链接」两个入口；失败一律收口为可读 message，绝不抛出未捕获异常。
    */
   async startAcpWebLogin(): Promise<AcpAuthStatusResponse> {
-    return this.requestAcpAuthStatus('/ui/acp/auth/start', {}, 15_000);
+    return this.requestAcpAuthStatus('/ui/acp/auth/start', {}, 22_000);
   }
 
   /**
@@ -6281,6 +6861,377 @@ export class BridgeClient {
       return response?.ok === true;
     } catch {
       return false;
+    }
+  }
+
+  onAgyVersionChange(handler: (patch: AcpVersionStatus & { activeNodeId?: string }) => void): () => void {
+    const subscriptions = [
+      this.on('HELLO', handler),
+      this.on('STATUS_UPDATE', handler),
+      this.on('ACP_TURN_ERROR', event => {
+        if (event?.errorCode === 'AGY_CLI_UPDATE_REQUIRED') {
+          handler({ activeNodeId: event.nodeId, agyCliUpdateRequired: true });
+        }
+      }),
+    ];
+    return () => subscriptions.forEach(unsubscribe => unsubscribe());
+  }
+
+  private updateRequest<T>(path: string, method: 'GET' | 'POST' = 'POST'): Promise<T> {
+    return requestJson<T>(
+      '/ui/acp/' + path,
+      method === 'GET' ? { method } : { method, body: '{}' },
+      { structuredUpdateError: true, timeoutMs: method === 'GET' ? 10_000 : 300_000 },
+    );
+  }
+
+  getSystemUpdateStatus(): Promise<SystemUpdateStatusResponse> {
+    return this.updateRequest('system/update-status', 'GET');
+  }
+
+  checkSystemUpdate(): Promise<RemoteNodeUpdateCheckResponse> {
+    return this.updateRequest('system/check-update');
+  }
+
+  triggerSystemUpdate(): Promise<RemoteNodeUpdateResponse> {
+    return this.updateRequest('system/update');
+  }
+
+  upgradeSystemAgy(): Promise<RemoteNodeAgyUpgradeResponse> {
+    return this.updateRequest('system/agy/upgrade');
+  }
+
+  checkRemoteNodeUpdate(nodeId: string): Promise<RemoteNodeUpdateCheckResponse> {
+    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/check-update`);
+  }
+
+  triggerRemoteNodeUpdate(nodeId: string): Promise<RemoteNodeUpdateResponse> {
+    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/update`);
+  }
+
+  upgradeRemoteNodeAgy(nodeId: string): Promise<RemoteNodeAgyUpgradeResponse> {
+    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/agy/upgrade`);
+  }
+
+  restartRemoteNode(nodeId: string): Promise<RemoteNodeRestartResponse> {
+    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/restart`);
+  }
+
+  /** 读取运行节点列表与活跃节点状态（`GET /ui/acp/nodes`，绝不含明文密钥）。 */
+  async getAcpNodes(): Promise<AcpNodesStateResponse> {
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/nodes',
+        { method: 'GET' },
+        { acceptErrorBody: true, timeoutMs: 8_000 },
+      );
+      return normalizeAcpNodesStateResponse(response);
+    } catch {
+      return createEmptyAcpNodesState();
+    }
+  }
+
+  /** 新增远端运行节点（`POST /ui/acp/nodes`）。 */
+  async addAcpNode(
+    payload: AcpNodeMutatePayload,
+  ): Promise<AcpNodesStateResponse & { node?: AcpRemoteNodePublicItem; errorCode?: string; error?: string }> {
+    try {
+      const body: Record<string, unknown> = {
+        name: String(payload?.name ?? '').trim(),
+        endpoint: String(payload?.endpoint ?? '').trim(),
+        secret: String(payload?.secret ?? ''),
+        ...(typeof payload.note === 'string' ? { note: payload.note.trim() } : {}),
+      };
+      if (typeof payload?.tlsCaPath === 'string' && payload.tlsCaPath.trim()) {
+        body.tlsCaPath = payload.tlsCaPath.trim();
+      }
+      if (typeof payload?.tlsCaPem === 'string' && payload.tlsCaPem.trim()) {
+        body.tlsCaPem = payload.tlsCaPem.trim();
+      }
+      if (payload?.allowInsecurePublicHttp === true) {
+        body.allowInsecurePublicHttp = true;
+      }
+      if (payload?.activate === true) {
+        body.activate = true;
+      }
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/nodes',
+        { method: 'POST', body: JSON.stringify(body) },
+        { acceptErrorBody: true, timeoutMs: 10_000 },
+      );
+      const base = normalizeAcpNodesStateResponse(response);
+      const node = normalizeAcpRemoteNodePublicItem(response?.node) ?? undefined;
+      const errorCode =
+        typeof response?.code === 'string' && response.code.trim()
+          ? response.code.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      const errorMessage =
+        typeof response?.message === 'string' && response.message.trim()
+          ? response.message.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      return {
+        ...base,
+        ...(node ? { node } : {}),
+        ...(base.ok ? {} : { ...(errorCode ? { errorCode } : {}), ...(errorMessage ? { error: errorMessage } : {}) }),
+      };
+    } catch (error) {
+      return {
+        ...createEmptyAcpNodesState(),
+        errorCode: 'REMOTE_NODE_REQUEST_FAILED',
+        error: formatBridgeRequestError(error),
+      };
+    }
+  }
+
+  /** 更新远端运行节点（`PUT /ui/acp/nodes/:id`）。 */
+  async updateAcpNode(
+    id: string,
+    payload: AcpNodeMutatePayload,
+  ): Promise<AcpNodesStateResponse & { node?: AcpRemoteNodePublicItem; errorCode?: string; error?: string }> {
+    const cleanId = String(id ?? '').trim();
+    try {
+      const body: Record<string, unknown> = {
+        name: String(payload?.name ?? '').trim(),
+        endpoint: String(payload?.endpoint ?? '').trim(),
+        ...(typeof payload.note === 'string' ? { note: payload.note.trim() } : {}),
+      };
+      if (typeof payload?.secret === 'string') {
+        body.secret = payload.secret;
+      }
+      if (payload?.tlsCaPath !== undefined) {
+        body.tlsCaPath = String(payload.tlsCaPath ?? '').trim();
+      }
+      if (payload?.tlsCaPem !== undefined) {
+        body.tlsCaPem =
+          payload.tlsCaPem === null ? null : String(payload.tlsCaPem ?? '').trim();
+      }
+      if (payload?.allowInsecurePublicHttp !== undefined) {
+        body.allowInsecurePublicHttp = payload.allowInsecurePublicHttp === true;
+      }
+      const response = await requestJson<Record<string, unknown>>(
+        `/ui/acp/nodes/${encodeURIComponent(cleanId)}`,
+        { method: 'PUT', body: JSON.stringify(body) },
+        { acceptErrorBody: true, timeoutMs: 10_000 },
+      );
+      const base = normalizeAcpNodesStateResponse(response);
+      const node = normalizeAcpRemoteNodePublicItem(response?.node) ?? undefined;
+      const errorCode =
+        typeof response?.code === 'string' && response.code.trim()
+          ? response.code.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      const errorMessage =
+        typeof response?.message === 'string' && response.message.trim()
+          ? response.message.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      return {
+        ...base,
+        ...(node ? { node } : {}),
+        ...(base.ok ? {} : { ...(errorCode ? { errorCode } : {}), ...(errorMessage ? { error: errorMessage } : {}) }),
+      };
+    } catch (error) {
+      return {
+        ...createEmptyAcpNodesState(),
+        errorCode: 'REMOTE_NODE_REQUEST_FAILED',
+        error: formatBridgeRequestError(error),
+      };
+    }
+  }
+
+  /** 删除远端运行节点（`DELETE /ui/acp/nodes/:id`）。 */
+  async deleteAcpNode(
+    id: string,
+  ): Promise<AcpNodesStateResponse & { errorCode?: string; error?: string }> {
+    const cleanId = String(id ?? '').trim();
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        `/ui/acp/nodes/${encodeURIComponent(cleanId)}`,
+        { method: 'DELETE' },
+        { acceptErrorBody: true, timeoutMs: 10_000 },
+      );
+      const base = normalizeAcpNodesStateResponse(response);
+      const errorCode =
+        typeof response?.code === 'string' && response.code.trim()
+          ? response.code.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      const errorMessage =
+        typeof response?.message === 'string' && response.message.trim()
+          ? response.message.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      return {
+        ...base,
+        ...(base.ok ? {} : { ...(errorCode ? { errorCode } : {}), ...(errorMessage ? { error: errorMessage } : {}) }),
+      };
+    } catch (error) {
+      return {
+        ...createEmptyAcpNodesState(),
+        errorCode: 'REMOTE_NODE_REQUEST_FAILED',
+        error: formatBridgeRequestError(error),
+      };
+    }
+  }
+
+  /** 测试已保存节点或草稿连通性（`POST /ui/acp/nodes/:id/test` 或 `POST /ui/acp/nodes/test`）。 */
+  async testAcpNode(
+    idOrDraft: string | AcpNodeTestPayload,
+  ): Promise<AcpNodeTestResponse> {
+    try {
+      if (typeof idOrDraft === 'string') {
+        const cleanId = idOrDraft.trim();
+        const response = await requestJson<Record<string, unknown>>(
+          `/ui/acp/nodes/${encodeURIComponent(cleanId)}/test`,
+          { method: 'POST', body: JSON.stringify({}) },
+          { acceptErrorBody: true, timeoutMs: 15_000 },
+        );
+        return normalizeAcpNodeTestResponse(response);
+      }
+      const body: Record<string, unknown> = {};
+      if (typeof idOrDraft?.id === 'string' && idOrDraft.id.trim()) {
+        body.id = idOrDraft.id.trim();
+      }
+      if (typeof idOrDraft?.endpoint === 'string') {
+        body.endpoint = idOrDraft.endpoint.trim();
+      }
+      if (typeof idOrDraft?.secret === 'string') {
+        body.secret = idOrDraft.secret;
+      }
+      if (typeof idOrDraft?.tlsCaPath === 'string' && idOrDraft.tlsCaPath.trim()) {
+        body.tlsCaPath = idOrDraft.tlsCaPath.trim();
+      }
+      if (typeof idOrDraft?.tlsCaPem === 'string' && idOrDraft.tlsCaPem.trim()) {
+        body.tlsCaPem = idOrDraft.tlsCaPem.trim();
+      }
+      if (idOrDraft?.allowInsecurePublicHttp === true) {
+        body.allowInsecurePublicHttp = true;
+      }
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/nodes/test',
+        { method: 'POST', body: JSON.stringify(body) },
+        { acceptErrorBody: true, timeoutMs: 15_000 },
+      );
+      return normalizeAcpNodeTestResponse(response);
+    } catch (error) {
+      return {
+        ok: false,
+        reachable: false,
+        ...(/AbortError|TimeoutError|timed?\s*out|超时/i.test(
+          String((error as { name?: unknown } | null)?.name ?? '') + ' ' + String(error),
+        )
+          ? { errorCode: 'REMOTE_NODE_TIMEOUT', error: '测试远端节点超时，请检查节点地址、端口与防火墙' }
+          : { errorCode: 'REMOTE_NODE_UNREACHABLE', error: formatBridgeRequestError(error) }),
+      };
+    }
+  }
+
+  /** 手动切换当前活跃运行节点（`POST /ui/acp/nodes/active`）。 */
+  async activateAcpNode(nodeId: string): Promise<AcpNodeActivateResponse> {
+    const cleanId = String(nodeId ?? '').trim();
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/nodes/active',
+        { method: 'POST', body: JSON.stringify({ nodeId: cleanId }) },
+        { acceptErrorBody: true, timeoutMs: 10_000 },
+      );
+      const ok = response?.ok === true;
+      const activeNode =
+        response?.activeNode && typeof response.activeNode === 'object' && !Array.isArray(response.activeNode)
+          ? (response.activeNode as Record<string, unknown>)
+          : null;
+      const stateObj =
+        response?.state && typeof response.state === 'object' && !Array.isArray(response.state)
+          ? (response.state as Record<string, unknown>)
+          : null;
+      const activeNodeId =
+        typeof response?.activeNodeId === 'string' && response.activeNodeId.trim()
+          ? response.activeNodeId.trim()
+          : typeof activeNode?.id === 'string' && activeNode.id.trim()
+            ? activeNode.id.trim()
+            : typeof stateObj?.activeNodeId === 'string' && stateObj.activeNodeId.trim()
+              ? stateObj.activeNodeId.trim()
+              : cleanId || 'local';
+      const activeNodeType: 'local' | 'remote' =
+        response?.activeNodeType === 'remote' ||
+        activeNode?.type === 'remote' ||
+        stateObj?.activeNodeType === 'remote'
+          ? 'remote'
+          : 'local';
+      const activeNodeName =
+        typeof response?.activeNodeName === 'string' && response.activeNodeName.trim()
+          ? response.activeNodeName.trim()
+          : typeof activeNode?.name === 'string' && activeNode.name.trim()
+            ? activeNode.name.trim()
+            : typeof stateObj?.activeNodeName === 'string' && stateObj.activeNodeName.trim()
+              ? stateObj.activeNodeName.trim()
+              : activeNodeType === 'local'
+                ? '本地节点'
+                : activeNodeId;
+      const errorCode =
+        typeof response?.code === 'string' && response.code.trim()
+          ? response.code.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      const errorMessage =
+        typeof response?.message === 'string' && response.message.trim()
+          ? response.message.trim()
+          : typeof response?.error === 'string' && response.error.trim()
+            ? response.error.trim()
+            : undefined;
+      const busy =
+        response?.busy === true || errorCode === 'REMOTE_NODE_SWITCH_BUSY';
+      return {
+        ok,
+        activeNodeId,
+        activeNodeName,
+        activeNodeType,
+        ...(busy ? { busy: true } : {}),
+        ...(ok ? {} : { ...(errorCode ? { errorCode } : {}), ...(errorMessage ? { error: errorMessage } : {}) }),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        activeNodeId: 'local',
+        activeNodeName: '本地节点',
+        activeNodeType: 'local',
+        errorCode: 'REMOTE_NODE_SWITCH_FAILED',
+        error: formatBridgeRequestError(error),
+      };
+    }
+  }
+
+  /** 持久化用量统计的节点筛选范围（`POST /ui/acp/usage/scope`）。 */
+  async setAcpUsageScope(nodeScope: string): Promise<AcpUsageScopeResponse> {
+    const cleanScope = String(nodeScope ?? '').trim() || '__active__';
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/usage/scope',
+        { method: 'POST', body: JSON.stringify({ nodeScope: cleanScope }) },
+        { acceptErrorBody: true, timeoutMs: 8_000 },
+      );
+      const persisted =
+        typeof response?.usageNodeScope === 'string' && response.usageNodeScope.trim()
+          ? response.usageNodeScope.trim()
+          : cleanScope;
+      return {
+        ok: response?.ok === true,
+        usageNodeScope: persisted,
+      };
+    } catch {
+      return {
+        ok: false,
+        usageNodeScope: cleanScope,
+      };
     }
   }
 }

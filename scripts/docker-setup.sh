@@ -3,7 +3,7 @@
 #
 # 核心原则：
 # - 绝不修改用户原有的 docker-compose.yml 与 config/config.yaml；
-# - 所有新增文件 100% 收口在 <ST目录>/agy-bridge/，插件以只读方式挂载进容器；
+# - 酒馆桥接文件收口在 <ST目录>/agy-bridge/，前后端插件目录可写以支持热更新；
 # - 支持 enable（安装/开启）、disable（暂停并保留登录态）、update（同步升级）、
 #   uninstall（彻底无痛卸载零残留）、status（状态巡检）；
 # - 零 Node 裸机：宿主机没有 Node.js / 没有预编译 dist/ 时，自动用一次性构建容器
@@ -15,7 +15,6 @@ set -euo pipefail
 SCRIPT_NAME="docker-setup.sh"
 LOCAL_IMAGE="sillytavern-agy:local"
 DEFAULT_BASE_IMAGE="ghcr.io/sillytavern/sillytavern:latest"
-DEFAULT_AGY_INSTALL_URL="https://antigravity.google/cli/install.sh"
 DEFAULT_REPO_URL="https://github.com/Stalker457/antigravity-tavern-plugin.git"
 DEFAULT_ST_PORT="8000"
 # 零 Node 宿主机的一次性构建镜像（与包装镜像底座保持同一 Node 大版本）
@@ -34,7 +33,6 @@ BUNDLE_URL="${AGY_TAVERN_BUNDLE_URL:-}"
 REPO_URL=""
 AGY_BIN_SRC=""
 PROXY_URL=""
-AGY_INSTALL_URL="${AGY_INSTALL_URL:-$DEFAULT_AGY_INSTALL_URL}"
 DO_PULL=0
 DO_PURGE=0
 NON_INTERACTIVE=0
@@ -43,6 +41,21 @@ INIT_ST_PORT=""
 NEW_ST_INITIALIZED=0
 PENDING_TMP_DIRS=()
 BUILD_OUT_DIR=""
+LAST_CLONED_REPO_DIR=""
+
+NODE_CONTAINER_NAME="${AGY_REMOTE_NODE_CONTAINER:-agy-tavern-node}"
+NODE_IMAGE="agy-tavern-node:local"
+NODE_DATA_DIR_EXPLICIT=0
+if [ -n "${AGY_REMOTE_NODE_DOCKER_DIR:-}" ]; then
+  NODE_DATA_DIR_EXPLICIT=1
+fi
+NODE_DATA_DIR="${AGY_REMOTE_NODE_DOCKER_DIR:-${HOME:-/tmp}/.agy-tavern-node-docker}"
+NODE_PORT_EXPLICIT=0
+NODE_PORT="${AGY_REMOTE_NODE_PORT:-18767}"
+NODE_NET_MODE="${AGY_REMOTE_NODE_NET_MODE:-auto}"
+NODE_PUBLIC_IP="${AGY_REMOTE_NODE_PUBLIC_IP:-}"
+NODE_NAME="${AGY_REMOTE_NODE_NAME:-}"
+NODE_PUBLIC_ENDPOINT="${AGY_REMOTE_NODE_PUBLIC_ENDPOINT:-}"
 
 log() {
   printf '[agy-docker] %s\n' "$*"
@@ -69,12 +82,16 @@ Antigravity Tavern Bridge — NAS Docker 全挂载一键运维脚本
   bash docker-setup.sh [命令] [选项]
 
 命令（终端直接运行无参数时自动进入数字交互菜单；非交互默认 enable）:
-  menu        打开交互式数字菜单（1~5 一键操作，0 退出）
-  enable      安装或开启全挂载 ACP 桥接（构建 Debian+agy 底座并叠加启动，保留原配置）
-  disable     按需暂停并切回原官方 SillyTavern 镜像（保留 agy-bridge/home 登录态与账本）
-  update      更新插件文件或重建底座镜像并重启（可配 --pull 拉取最新官方酒馆镜像）
-  uninstall   彻底无痛卸载：切回原官方镜像、清理空挂载点、删除包装镜像并可选删除 agy-bridge/
-  status      查看当前容器底座、插件健康状态、agy 版本与挂载状态
+  menu          打开交互式数字菜单（1~6 一键操作，0 退出）
+  enable        安装或开启全挂载 ACP 桥接（构建 Debian+agy 底座并叠加启动，保留原配置）
+  disable       按需暂停并切回原官方 SillyTavern 镜像（保留 agy-bridge/home 登录态与账本）
+  update        更新插件文件或重建底座镜像并重启（可配 --pull 拉取最新官方酒馆镜像）
+  uninstall     彻底无痛卸载：切回原官方镜像、清理空挂载点、删除包装镜像并可选删除 agy-bridge/
+  status        查看当前容器底座、插件健康状态、agy 版本与挂载状态
+  node-enable   部署为独立远端运行节点容器（agy-tavern-node，绝不触碰 sillytavern 容器）
+  node-pair     在当前终端输出 agy-tavern-node 的一键配对串（agy-node://v1/...）
+  node-update   更新并重启 agy-tavern-node 节点容器（保留密钥、证书与登录态）
+  node-uninstall 卸载 agy-tavern-node 节点容器（绝不触碰 sillytavern 容器）
 
 选项:
   --menu                  强制打开交互式数字菜单
@@ -89,9 +106,15 @@ Antigravity Tavern Bridge — NAS Docker 全挂载一键运维脚本
   --init-st               未检测到已有酒馆容器且无 docker-compose.yml 时，一键初始化官方 SillyTavern
   --st-port <n>           全新初始化酒馆时映射的宿主机端口（默认 8000，仅初始化时使用）
   --agy-bin <path>        可选：使用本地 Linux agy 二进制文件（离线/内网免下载）
-  --proxy <url>           可选：配置 HTTP/HTTPS 代理访问 Google（自动追加 NO_PROXY）
+  --proxy <url>           可选：配置无凭据 HTTP/HTTPS 代理访问 Google（自动追加 NO_PROXY）
   --pull                  在 enable/update 时先拉取最新基础镜像
-  --purge                 配合 uninstall 直接清空 agy-bridge/ 目录（含登录态与账本）
+  --purge                 配合 uninstall / node-uninstall 清空隔离数据目录
+  --node-port <n>         远端节点容器端口（默认 18767）
+  --node-net-mode <mode>  远端节点组网方式：auto|vpn|lan|public|proxy（默认 auto）
+  --node-public-ip <ip>   远端节点 public 模式公网 IP（写入自签 HTTPS 证书 SAN）
+  --node-name <name>      远端节点配对名称
+  --public-endpoint <url> 远端节点配对串自定义访问地址
+  --node-dir <dir>        远端节点容器隔离数据目录（默认 ~/.agy-tavern-node-docker）
   --non-interactive, -y   非交互模式（不等待终端确认）
   -h, --help              显示本帮助
 
@@ -143,7 +166,7 @@ cleanup_build_workspace() {
 parse_args() {
   if [ "$#" -gt 0 ]; then
     case "$1" in
-      enable|disable|update|uninstall|status)
+      enable|disable|update|uninstall|status|node-enable|node-pair|node-update|node-uninstall)
         ACTION="$1"
         ACTION_EXPLICIT=1
         shift
@@ -233,6 +256,38 @@ parse_args() {
       --purge)
         DO_PURGE=1
         shift
+        ;;
+      --node-port)
+        [ "$#" -ge 2 ] || die "--node-port 缺少参数值"
+        NODE_PORT="$2"
+        NODE_PORT_EXPLICIT=1
+        shift 2
+        ;;
+      --node-net-mode)
+        [ "$#" -ge 2 ] || die "--node-net-mode 缺少参数值"
+        NODE_NET_MODE="$2"
+        shift 2
+        ;;
+      --node-public-ip)
+        [ "$#" -ge 2 ] || die "--node-public-ip 缺少参数值"
+        NODE_PUBLIC_IP="$2"
+        shift 2
+        ;;
+      --node-name)
+        [ "$#" -ge 2 ] || die "--node-name 缺少参数值"
+        NODE_NAME="$2"
+        shift 2
+        ;;
+      --public-endpoint)
+        [ "$#" -ge 2 ] || die "--public-endpoint 缺少参数值"
+        NODE_PUBLIC_ENDPOINT="$2"
+        shift 2
+        ;;
+      --node-dir)
+        [ "$#" -ge 2 ] || die "--node-dir 缺少参数值"
+        NODE_DATA_DIR="$2"
+        NODE_DATA_DIR_EXPLICIT=1
+        shift 2
         ;;
       --non-interactive|-y)
         NON_INTERACTIVE=1
@@ -593,10 +648,33 @@ is_port_in_use() {
   elif command -v netstat >/dev/null 2>&1; then
     netstat -tln 2>/dev/null | awk '{print $4}' | grep -Eq "(:|\\.)${p}$" && return 0
   fi
+  # 精简镜像可能没有 ss、lsof 或 netstat。
+  if [ -r /proc/net/tcp ]; then
+    awk -v port="$(printf ':%04X' "$p")" '$4 == "0A" && substr($2,length($2)-4)==port {found=1} END {exit !found}' /proc/net/tcp* 2>/dev/null && return 0
+  fi
   if command -v docker >/dev/null 2>&1; then
     docker ps --format '{{.Ports}}' 2>/dev/null | grep -Eq ":${p}->" && return 0
   fi
   return 1
+}
+
+is_color_tty() {
+  [ -t 1 ] && [ -z "${NO_COLOR:-}" ]
+}
+
+get_port_owner_name() {
+  local p="$1"
+  local name=""
+  if command -v docker >/dev/null 2>&1; then
+    name="$(docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null | awk -F'\t' -v pat=":$p->" '$2 ~ pat {print $1; exit}' || true)"
+  fi
+  if [ -z "$name" ] && command -v ss >/dev/null 2>&1; then
+    name="$(ss -tlnp 2>/dev/null | awk -v port=":$p" '$4 ~ (port "$") { print $0 }' | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | head -n 1 || true)"
+  fi
+  if [ -z "$name" ] && command -v lsof >/dev/null 2>&1; then
+    name="$(lsof -iTCP:"$p" -sTCP:LISTEN -Pn -F c 2>/dev/null | sed -n 's/^c//p' | head -n 1 || true)"
+  fi
+  printf '%s' "$name"
 }
 
 pick_random_high_port() {
@@ -866,6 +944,15 @@ discover_environment() {
   fi
 }
 
+validate_docker_urls() {
+  # 代理会写入构建参数、运行环境和 meta.env，只接受无凭据的代理地址。
+  local proxy_pattern='^https?://([a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\])(:[0-9]+)?/?$'
+  if [ -n "$PROXY_URL" ] && [[ ! "$PROXY_URL" =~ $proxy_pattern ]]; then
+    die "请使用无凭据的 HTTP/HTTPS 代理地址（仅主机和可选端口）。"
+  fi
+  [[ "$BASE_IMAGE" != *://* ]] || die "请使用 Docker 镜像名，不能使用 URL。"
+}
+
 prompt_proxy_if_needed() {
   if [ -n "$PROXY_URL" ] || [ "$NON_INTERACTIVE" -eq 1 ]; then
     return 0
@@ -940,12 +1027,19 @@ build_bundle_in_container() {
   command -v docker >/dev/null 2>&1 || die "未检测到 docker 命令，无法在临时容器内编译插件产物。"
   log "宿主机未检测到 Node.js >= 20：正在用一次性容器 ${BUILD_IMAGE} 编译插件产物…"
 
+  local host_commit=""
+  if [ -d "${repo_root}/.git" ] || [ -f "${repo_root}/.git" ]; then
+    host_commit="$(git_short_commit "$repo_root" "HEAD")"
+  fi
   local run_args=()
   run_args+=(-v "${repo_root}:/src:ro")
   run_args+=(-v "${out_dir}:/out")
   run_args+=(-e "HOST_UID=$(id -u)")
   run_args+=(-e "HOST_GID=$(id -g)")
   run_args+=(-e "NPM_CONFIG_UPDATE_NOTIFIER=false")
+  if [[ "$host_commit" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+    run_args+=(-e "AGY_PLUGIN_COMMIT=${host_commit:0:7}")
+  fi
   if [ -n "$PROXY_URL" ]; then
     run_args+=(-e "HTTP_PROXY=${PROXY_URL}")
     run_args+=(-e "HTTPS_PROXY=${PROXY_URL}")
@@ -1018,15 +1112,27 @@ fetch_bundle_from_url() {
   log "已从远程预构建包解出插件产物：${url}"
 }
 
+redact_repo_url() {
+  local raw="${1:-}"
+  printf '%s' "$raw" | sed -E 's#(https?://)[^/@]+@#\1***@#'
+}
+
 # 将源码仓库浅克隆到目标目录（宿主机无 git 时自动退回一次性构建容器执行克隆）
 clone_repo_shallow() {
   local url="$1"
   local repo_dir="$2"
+  local safe_url=""
+  safe_url="$(redact_repo_url "$url")"
   if command -v git >/dev/null 2>&1; then
-    log "正在克隆源码仓库：${url}"
-    git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${url}"
+    log "正在克隆源码仓库：${safe_url}"
+    if [ -n "$PROXY_URL" ]; then
+      HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL" NO_PROXY="localhost,127.0.0.1,::1" \
+        git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${safe_url}"
+    else
+      git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${safe_url}"
+    fi
   elif command -v docker >/dev/null 2>&1; then
-    log "宿主机无 git，正在用一次性容器克隆源码仓库：${url}"
+    log "宿主机无 git，正在用一次性容器克隆源码仓库：${safe_url}"
     mkdir -p "$repo_dir"
     local clone_args=()
     clone_args+=(--user "$(id -u):$(id -g)")
@@ -1035,12 +1141,13 @@ clone_repo_shallow() {
       clone_args+=(-e "HTTP_PROXY=${PROXY_URL}" -e "HTTPS_PROXY=${PROXY_URL}" -e "NO_PROXY=localhost,127.0.0.1,::1")
     fi
     docker run --rm "${clone_args[@]}" --entrypoint git "$BUILD_IMAGE" clone --depth 1 "$url" /repo \
-      || die "容器内克隆源码仓库失败：${url}"
+      || die "容器内克隆源码仓库失败：${safe_url}"
   else
-    die "宿主机既无 git 也无 docker，无法克隆源码仓库：${url}"
+    die "宿主机既无 git 也无 docker，无法克隆源码仓库：${safe_url}"
   fi
 
-  [ -f "${repo_dir}/package.json" ] || die "克隆到的源码仓缺少 package.json：${url}"
+  [ -f "${repo_dir}/package.json" ] || die "克隆到的源码仓缺少 package.json：${safe_url}"
+  LAST_CLONED_REPO_DIR="$repo_dir"
 }
 
 # 既无本地 dist 又不在源码仓：按 --repo 克隆源码到临时目录后自动编译
@@ -1099,7 +1206,7 @@ sync_bundle_files() {
     repo_root=""
   fi
 
-  mkdir -p "${AGY_DIR}/server-plugin" "${AGY_DIR}/ui-extension" "${AGY_DIR}/home" "${AGY_DIR}/bin"
+  mkdir -p "${AGY_DIR}/server-plugin" "${AGY_DIR}/ui-extension" "${AGY_DIR}/home/agy-bin" "${AGY_DIR}/bin"
   : > "${AGY_DIR}/bin/.gitkeep"
 
   # #6 实测结论（agy 1.5.25 / NAS Docker 三组受控实验）：
@@ -1152,6 +1259,27 @@ sync_bundle_files() {
     cp -f "${ui_dir}/index.js" "${AGY_DIR}/ui-extension/index.js"
     cp -f "${ui_dir}/style.css" "${AGY_DIR}/ui-extension/style.css"
     cp -f "${ui_dir}/manifest.json" "${AGY_DIR}/ui-extension/manifest.json"
+    rm -f "${AGY_DIR}/server-plugin/build-meta.json"
+    local meta_commit=""
+    local meta_repo=""
+    for meta_repo in "${UPDATE_REPO_ROOT:-}" "${LAST_CLONED_REPO_DIR:-}" "${repo_root:-}"; do
+      if [ -n "$meta_repo" ] && { [ -d "${meta_repo}/.git" ] || [ -f "${meta_repo}/.git" ]; }; then
+        meta_commit="$(git_short_commit "$meta_repo" "HEAD")"
+        if [[ "$meta_commit" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+          meta_commit="${meta_commit:0:7}"
+          break
+        fi
+        meta_commit=""
+      fi
+    done
+    local meta_version=""
+    meta_version="$(read_json_version_from_file "${ui_dir}/manifest.json")"
+    if [ -n "$meta_commit" ] && [ -n "$meta_version" ]; then
+      local meta_ts=""
+      meta_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '1970-01-01T00:00:00Z')"
+      printf '{"version":"%s","commit":"%s","updatedAt":"%s"}\n' \
+        "$meta_version" "$meta_commit" "$meta_ts" > "${AGY_DIR}/server-plugin/build-meta.json"
+    fi
     log "已同步最新插件产物到 ${AGY_DIR}/{server-plugin,ui-extension}"
   else
     [ -f "${AGY_DIR}/server-plugin/index.mjs" ] || die "缺少服务端插件文件：${AGY_DIR}/server-plugin/index.mjs（请通过 --bundle-dir 传入编译产物目录）"
@@ -1159,11 +1287,19 @@ sync_bundle_files() {
     log "复用已有插件产物：${AGY_DIR}/{server-plugin,ui-extension}"
   fi
 
-  # 同步本脚本自身到 agy-bridge/docker-setup.sh，确保网页菜单展示的命令直接可用
+  # 同步本脚本自身到 agy-bridge/docker-setup.sh，确保网页菜单展示的命令直接可用；
+  # 若通过 bash <(curl ...) 进程替换运行（BASH_SOURCE[0] 为 /dev/fd/* 管道而非普通文件），
+  # 自动回落从刚克隆的仓库复制，绝不写出空文件。
   local self_path="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
   local target_script="${AGY_DIR}/${SCRIPT_NAME}"
-  if [ "$self_path" != "$target_script" ] && [ -f "$self_path" ]; then
-    cp -f "$self_path" "$target_script"
+  local copy_src=""
+  if [ -f "$self_path" ]; then
+    copy_src="$self_path"
+  elif [ -n "$LAST_CLONED_REPO_DIR" ] && [ -f "${LAST_CLONED_REPO_DIR}/scripts/${SCRIPT_NAME}" ]; then
+    copy_src="${LAST_CLONED_REPO_DIR}/scripts/${SCRIPT_NAME}"
+  fi
+  if [ -n "$copy_src" ] && [ "$copy_src" != "$target_script" ]; then
+    cp -f "$copy_src" "$target_script"
     chmod +x "$target_script"
   fi
 
@@ -1193,10 +1329,9 @@ FROM node:24-bookworm-slim
 ARG HTTP_PROXY
 ARG HTTPS_PROXY
 ARG NO_PROXY=localhost,127.0.0.1,::1
-ARG AGY_INSTALL_URL=https://antigravity.google/cli/install.sh
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl git gosu tini util-linux \
+    bash ca-certificates curl gosu tini util-linux \
     && ln -sf /usr/sbin/gosu /usr/local/bin/su-exec \
     && rm -rf /var/lib/apt/lists/*
 
@@ -1208,7 +1343,7 @@ RUN set -e; \
     if [ -f /tmp/agy-bin/agy ]; then \
       install -m 0755 /tmp/agy-bin/agy /usr/local/bin/agy; \
     else \
-      curl -fsSL "${AGY_INSTALL_URL}" | bash; \
+      curl -fsSL https://antigravity.google/cli/install.sh | bash; \
       if [ -x /root/.local/bin/agy ]; then \
         ln -sf /root/.local/bin/agy /usr/local/bin/agy; \
       elif command -v agy >/dev/null 2>&1; then \
@@ -1218,6 +1353,15 @@ RUN set -e; \
     rm -rf /tmp/agy-bin; \
     agy --version
 
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /root/.gemini/agy-bin
+ENV PATH="/root/.gemini/agy-bin:$PATH"
+ENV AGY_TAVERN_DOCKER=1
+ENV AGY_TAVERN_PLUGIN_DIR=/home/node/app/plugins/agy-tavern-bridge
+ENV AGY_TAVERN_UI_DIR=/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui
+ENV AGY_TAVERN_AGY_BIN_DIR=/root/.gemini/agy-bin
 ENTRYPOINT ["tini", "--", "/bin/bash", "./docker-entrypoint.sh"]
 EOF
 }
@@ -1228,12 +1372,12 @@ generate_overlay_compose() {
     printf 'services:\n'
     printf '  %s:\n' "$SERVICE_NAME"
     printf '    image: %s\n' "$LOCAL_IMAGE"
+    printf '    restart: unless-stopped\n'
     printf '    build:\n'
     printf '      context: "%s"\n' "$AGY_DIR"
     printf '      dockerfile: Dockerfile.agy\n'
     printf '      args:\n'
     printf '        BASE_IMAGE: "%s"\n' "$BASE_IMAGE"
-    printf '        AGY_INSTALL_URL: "%s"\n' "$AGY_INSTALL_URL"
     if [ -n "$PROXY_URL" ]; then
       printf '        HTTP_PROXY: "%s"\n' "$PROXY_URL"
       printf '        HTTPS_PROXY: "%s"\n' "$PROXY_URL"
@@ -1252,8 +1396,8 @@ generate_overlay_compose() {
       printf '      - no_proxy=localhost,127.0.0.1,::1\n'
     fi
     printf '    volumes:\n'
-    printf '      - "%s/server-plugin:/home/node/app/plugins/agy-tavern-bridge:ro"\n' "$AGY_DIR"
-    printf '      - "%s/ui-extension:/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui:ro"\n' "$AGY_DIR"
+    printf '      - "%s/server-plugin:/home/node/app/plugins/agy-tavern-bridge"\n' "$AGY_DIR"
+    printf '      - "%s/ui-extension:/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui"\n' "$AGY_DIR"
     printf '      - "%s/home:/root/.gemini"\n' "$AGY_DIR"
   } > "$compose_out"
 }
@@ -1568,6 +1712,7 @@ refresh_repo_for_update() {
 cmd_enable_or_update() {
   check_host_arch
   prompt_proxy_if_needed
+  validate_docker_urls
   refresh_repo_for_update
   if [ "$UPDATE_CANCELLED" -eq 1 ]; then
     wait_for_exit_confirm
@@ -1723,41 +1868,49 @@ cmd_status() {
 }
 
 show_interactive_menu() {
-  local container="${CONTAINER_NAME:-$SERVICE_NAME}"
-  local cur_img="(未知)"
-  local cur_status="(未知)"
-  if docker inspect "$container" >/dev/null 2>&1; then
+  local container="${CONTAINER_NAME:-${SERVICE_NAME:-}}"
+  local cur_img="(未检测到酒馆)"
+  local cur_status="(未安装)"
+  if [ -n "$container" ] && docker inspect "$container" >/dev/null 2>&1; then
     cur_img="$(docker inspect "$container" --format '{{.Config.Image}}' 2>/dev/null || echo '(未知)')"
     cur_status="$(docker inspect "$container" --format '{{.State.Status}}' 2>/dev/null || echo '(未知)')"
   fi
 
+  local agy_dir_display="${AGY_DIR:-（未检测到酒馆）}"
   local bridge_state="未安装"
   if [ "$cur_img" = "$LOCAL_IMAGE" ] && [ "$cur_status" = "running" ]; then
     bridge_state="已开启（全挂载运行中）"
-  elif [ -d "${AGY_DIR}/home" ]; then
+  elif [ -n "${AGY_DIR:-}" ] && [ -d "${AGY_DIR}/home" ]; then
     bridge_state="已暂停（登录态与账本已保留）"
+  fi
+
+  local node_status="(未部署)"
+  if docker inspect "$NODE_CONTAINER_NAME" >/dev/null 2>&1; then
+    node_status="$(docker inspect "$NODE_CONTAINER_NAME" --format '{{.State.Status}}' 2>/dev/null || echo '(未知)')"
   fi
 
   printf '\n'
   printf '======================================================\n'
   printf '  Antigravity Tavern Bridge — NAS Docker 运维菜单\n'
   printf '======================================================\n'
-  printf '  容器名称：%s（状态：%s）\n' "$container" "$cur_status"
+  printf '  酒馆容器：%s（状态：%s）\n' "${container:-（未检测到）}" "$cur_status"
   printf '  桥接状态：%s\n' "$bridge_state"
   printf '  当前镜像：%s\n' "$cur_img"
-  printf '  隔离目录：%s\n' "$AGY_DIR"
+  printf '  隔离目录：%s\n' "$agy_dir_display"
+  printf '  远端节点：%s（状态：%s）\n' "$NODE_CONTAINER_NAME" "$node_status"
   printf -- '------------------------------------------------------\n'
   printf '  1) 安装 / 开启桥接（enable）\n'
   printf '  2) 暂停关闭并切回原官方镜像（disable）\n'
   printf '  3) 同步更新插件 / 重建底座（update）\n'
-  printf '  4) 卸载桥接（uninstall）\n'
-  printf '  5) 查看详细运行状态（status）\n'
+  printf '  4) 部署为远端运行节点容器（agy-tavern-node，不装酒馆）\n'
+  printf '  5) 卸载桥接（uninstall）\n'
+  printf '  6) 查看详细运行状态（status）\n'
   printf '  0) 退出\n'
   printf -- '------------------------------------------------------\n'
 
   local choice=""
   while true; do
-    printf '请输入操作编号 [0-5]: '
+    printf '请输入操作编号 [0-6]: '
     if ! read -r choice; then
       printf '\n'
       log "未检测到输入，已退出菜单。"
@@ -1787,10 +1940,32 @@ show_interactive_menu() {
         return 0
         ;;
       4)
+        if docker inspect "$NODE_CONTAINER_NAME" >/dev/null 2>&1; then
+          printf '\n检测到本机已部署远端运行节点容器（%s），请选择操作：\n' "$NODE_CONTAINER_NAME"
+          printf '  1) 更新现有远端节点（保留密钥、证书与端口，极速编译重启，推荐）\n'
+          printf '  2) 重新配置并覆盖部署（修改端口 / 组网方式 / 开机自启）\n'
+          printf '  3) 重新查看一键配对串\n'
+          printf '  4) 卸载远端节点\n'
+          printf '请输入 1/2/3/4 [默认 1]: '
+          local node_sub=""
+          read -r node_sub || node_sub=""
+          case "$node_sub" in
+            1|"") ACTION="node-update" ; return 0 ;;
+            2) ACTION="node-enable" ; return 0 ;;
+            3) ACTION="node-pair" ; return 0 ;;
+            4) ACTION="node-uninstall" ; return 0 ;;
+            *) warn "无效编号：${node_sub}，请输入 1-4 之间的数字。" ;;
+          esac
+        else
+          ACTION="node-enable"
+          return 0
+        fi
+        ;;
+      5)
         ACTION="uninstall"
         return 0
         ;;
-      5)
+      6)
         ACTION="status"
         return 0
         ;;
@@ -1799,25 +1974,636 @@ show_interactive_menu() {
         exit 0
         ;;
       *)
-        warn "无效编号：${choice:-（空）}，请输入 0-5 之间的数字。"
+        warn "无效编号：${choice:-（空）}，请输入 0-6 之间的数字。"
         ;;
     esac
   done
+}
+
+node_detect_vpn_ip() {
+  local vpn_ip=""
+  if command -v tailscale >/dev/null 2>&1; then
+    vpn_ip="$(tailscale ip -4 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+    if [ -n "$vpn_ip" ]; then
+      printf '%s' "$vpn_ip"
+      return 0
+    fi
+  fi
+  if command -v ip >/dev/null 2>&1; then
+    vpn_ip="$(ip -4 -o addr show 2>/dev/null | awk '
+      $2 ~ /^tailscale/ {
+        split($4, a, "/");
+        split(a[1], o, ".");
+        if (o[1]==100 && o[2]>=64 && o[2]<=127) { print a[1]; exit }
+      }
+    ' || true)"
+    if [ -n "$vpn_ip" ]; then
+      printf '%s' "$vpn_ip"
+      return 0
+    fi
+    vpn_ip="$(ip -4 -o addr show 2>/dev/null | awk '
+      $2 ~ /^(tailscale|wg|zt|easytier|nebula)[a-zA-Z0-9._-]*$/ {
+        split($4, a, "/");
+        if (a[1] !~ /^127\./) { print a[1]; exit }
+      }
+    ' || true)"
+    if [ -n "$vpn_ip" ]; then
+      printf '%s' "$vpn_ip"
+      return 0
+    fi
+  fi
+  return 0
+}
+
+node_detect_lan_ip() {
+  local ip=""
+  if command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i !~ /^127\./ && $i !~ /:/) {print $i; exit}}' || true)"
+  fi
+  if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+  fi
+  printf '%s' "$ip"
+}
+
+node_detect_public_ip() {
+  if [ -n "$NODE_PUBLIC_IP" ]; then
+    printf '%s' "$NODE_PUBLIC_IP"
+    return 0
+  fi
+  local pub=""
+  if command -v curl >/dev/null 2>&1; then
+    pub="$(curl -fsS --max-time 3 https://api.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+    if ! printf '%s' "$pub" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+      pub="$(curl -fsS --max-time 3 https://ifconfig.me/ip 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+  fi
+  if printf '%s' "$pub" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+    printf '%s' "$pub"
+  fi
+}
+
+node_ensure_tls_cert() {
+  local san_ip="$1"
+  local tls_dir="${NODE_DATA_DIR}/tls"
+  local cert_path="${tls_dir}/cert.pem"
+  local key_path="${tls_dir}/key.pem"
+  mkdir -p "$tls_dir"
+  chmod 700 "$tls_dir" 2>/dev/null || true
+
+  if command -v openssl >/dev/null 2>&1; then
+    log "正在生成 ECDSA P-256 自签 HTTPS 证书（SAN=IP:${san_ip}）..."
+    openssl ecparam -name prime256v1 -genkey -noout -out "$key_path" 2>/dev/null
+    openssl req -new -x509 -sha256 -key "$key_path" -out "$cert_path" -days 3650 \
+      -subj "/CN=agy-tavern-node" \
+      -addext "subjectAltName=IP:${san_ip}" \
+      -addext "basicConstraints=critical,CA:TRUE" \
+      -addext "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign" 2>/dev/null
+    chmod 600 "$key_path"
+    chmod 644 "$cert_path" 2>/dev/null || true
+    return 0
+  fi
+
+  die "生成公网自签 HTTPS 证书需要宿主机安装 openssl。"
+}
+
+NODE_RESOLVED_PUBLISH_BIND="0.0.0.0"
+NODE_RESOLVED_ENDPOINT=""
+NODE_RESOLVED_USE_TLS=0
+
+choose_node_port() {
+  local input=""
+  while true; do
+    printf '请输入远端节点监听端口（1024-65535，回车默认：18767）: '
+    read -r input || die "未读取到端口，已取消部署。"
+    input="${input:-18767}"
+    if [[ ! "$input" =~ ^[0-9]{1,5}$ ]] || (( 10#$input < 1 || 10#$input > 65535 )); then
+      warn "请输入 1..65535 的整数。"
+      continue
+    fi
+    input=$((10#$input))
+    # 更新时旧容器会先被替换，可复用它当前发布的 TCP 端口。
+    if is_port_in_use "$input"; then
+      if docker port "$NODE_CONTAINER_NAME" 2>/dev/null | grep -Eq "/tcp -> .*:${input}$"; then
+        log "检测到本机已有远端节点正在使用端口 $input，继续将自动重启接管该端口"
+      else
+        local owner=""
+        owner="$(get_port_owner_name "$input" || true)"
+        if [ -n "$owner" ]; then
+          warn "TCP $input 已被占用（占用进程：$owner），请重新输入。"
+        else
+          warn "TCP $input 已被占用，请重新输入。"
+        fi
+        continue
+      fi
+    fi
+    NODE_PORT="$input"
+    return 0
+  done
+}
+
+node_is_cloud_host() {
+  if grep -Eiq 'Google Compute Engine|Amazon EC2|Alibaba Cloud|Tencent Cloud|Oracle ?Cloud|DigitalOcean|Vultr|Hetzner|Linode' \
+      /sys/class/dmi/id/{sys_vendor,product_name,board_vendor} 2>/dev/null; then
+    return 0
+  fi
+  local addresses="" pub=""
+  addresses="$(hostname -I 2>/dev/null || true)"
+  [ -n "$addresses" ] || addresses="$1"
+  # 仅有 10.x 私网地址时再探测公网出口，避免误判家庭多网卡主机。
+  awk '{for(i=1;i<=NF;i++) if ($i ~ /^[0-9]+\./ && $i !~ /^127\./) {
+    if ($i !~ /^10\./) exit 1
+    found=1
+  }} END {if (!found) exit 1}' <<< "$addresses" || return 1
+  pub="$(node_detect_public_ip)"
+  awk -F. 'NF != 4 {exit 1}
+    {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1}
+    $1==0 || $1==10 || $1==127 || $1>=224 || ($1==169 && $2==254) ||
+    ($1==192 && $2==168) || ($1==172 && $2>=16 && $2<=31) ||
+    ($1==100 && $2>=64 && $2<=127) {exit 1}' <<< "$pub" || return 1
+  NODE_PUBLIC_IP="$pub"
+}
+
+confirm_node_autostart() {
+  [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] || return 0
+  local answer=""
+  printf '是否设置远端节点容器开机自启？（回车默认：是，输入 n 仅本次启动不设开机自启）: '
+  read -r answer || return 1
+  case "$answer" in
+    ""|y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+node_resolve_network_topology() {
+  local vpn_ip="" lan_ip=""
+  vpn_ip="$(node_detect_vpn_ip)"
+  lan_ip="$(node_detect_lan_ip)"
+
+  local chosen_mode="$NODE_NET_MODE"
+  if [ "$chosen_mode" = "auto" ]; then
+    local recommended="lan"
+    if [ -n "$vpn_ip" ]; then recommended="vpn"; fi
+    if [ "$NON_INTERACTIVE" -eq 1 ] || { [ ! -t 0 ] && [ "$FORCE_MENU" -eq 0 ]; }; then
+      chosen_mode="$recommended"
+    else
+      if [ -z "$vpn_ip" ] && node_is_cloud_host "$lan_ip"; then recommended="public"; fi
+      printf '\n== 智能网络检测（agy-tavern-node 容器组网） ==\n'
+      if [ -n "$vpn_ip" ]; then log "检测到 Mesh VPN / Tailscale IP：${vpn_ip}"; fi
+      if [ -n "$lan_ip" ]; then log "检测到局域网 IP：${lan_ip}"; fi
+      printf '  1) Mesh VPN / Tailscale 私网直连%s\n' "$([ "$recommended" = "vpn" ] && printf '（推荐，零公网暴露）' || printf '')"
+      printf '  2) 局域网直连（家用 NAS / 局域网电脑 / PVE 虚拟机选此项）%s\n' "$([ "$recommended" = "lan" ] && printf '（推荐）' || printf '')"
+      printf '  3) 公网 VPS 自签 HTTPS 直连（公网云服务器 / GCP / 阿里云 / 搬瓦工等选此项，零域名自动生成证书）%s\n' "$([ "$recommended" = "public" ] && printf '（推荐）' || printf '')"
+      printf '  4) 已有反向代理 / SSH 隧道（仅绑定 127.0.0.1）\n'
+      local def_idx="2"
+      if [ "$recommended" = "vpn" ]; then def_idx="1"; fi
+      if [ "$recommended" = "public" ]; then def_idx="3"; fi
+      printf '请选择组网方式 [1/2/3/4，默认 %s]: ' "$def_idx"
+      local pick=""
+      read -r pick || pick=""
+      if [ -z "$pick" ]; then pick="$def_idx"; fi
+      case "$pick" in
+        1) chosen_mode="vpn" ;;
+        2) chosen_mode="lan" ;;
+        3) chosen_mode="public" ;;
+        4) chosen_mode="proxy" ;;
+        *) die "非法组网选择：${pick}" ;;
+      esac
+    fi
+  fi
+
+  NODE_NET_MODE="$chosen_mode"
+  NODE_RESOLVED_USE_TLS=0
+
+  case "$NODE_NET_MODE" in
+    vpn)
+      [ -n "$vpn_ip" ] || die "未检测到 Tailscale / WireGuard / ZeroTier / tun 虚拟网卡 IP，请改用 --node-net-mode lan|public|proxy。"
+      NODE_RESOLVED_PUBLISH_BIND="$vpn_ip"
+      NODE_RESOLVED_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://${vpn_ip}:${NODE_PORT}}"
+      ;;
+    lan)
+      NODE_RESOLVED_PUBLISH_BIND="0.0.0.0"
+      NODE_RESOLVED_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://${lan_ip:-127.0.0.1}:${NODE_PORT}}"
+      ;;
+    public)
+      NODE_RESOLVED_PUBLISH_BIND="0.0.0.0"
+      local pub_ip="${NODE_PUBLIC_IP:-}"
+      if [ -z "$pub_ip" ]; then pub_ip="$(node_detect_public_ip || true)"; fi
+      if [ -z "$pub_ip" ] && [ -t 0 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+        printf '请输入当前服务器公网 IP（用于写入自签 HTTPS 证书 SAN）: '
+        read -r pub_ip || pub_ip=""
+      fi
+      if [ -z "$pub_ip" ]; then
+        pub_ip="${lan_ip:-127.0.0.1}"
+        warn "未能自动探测公网 IP，暂使用 ${pub_ip} 作为证书 SAN。"
+      fi
+      NODE_PUBLIC_IP="$pub_ip"
+      node_ensure_tls_cert "$pub_ip"
+      NODE_RESOLVED_USE_TLS=1
+      NODE_RESOLVED_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-https://${pub_ip}:${NODE_PORT}}"
+      ;;
+    proxy)
+      NODE_RESOLVED_PUBLISH_BIND="127.0.0.1"
+      NODE_RESOLVED_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://127.0.0.1:${NODE_PORT}}"
+      ;;
+    *)
+      die "非法 --node-net-mode：${NODE_NET_MODE}"
+      ;;
+  esac
+}
+
+node_prepare_build_context() {
+  local ctx_dir="$1"
+  local repo_src=""
+  if [ -z "$REPO_URL" ]; then
+    local script_dir=""
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local parent_dir=""
+    parent_dir="$(dirname "$script_dir")"
+    if [ -f "${parent_dir}/package.json" ] && [ -d "${parent_dir}/src/remote-node" ]; then
+      repo_src="$parent_dir"
+    elif [ -f "$(pwd)/package.json" ] && [ -d "$(pwd)/src/remote-node" ]; then
+      repo_src="$(pwd)"
+    fi
+  fi
+
+  NODE_BUILD_COMMIT=""
+  if [ -n "$repo_src" ]; then
+    # 仅复制构建输入，避免复用过期产物或把宿主机工作目录带进镜像。
+    mkdir -p "$ctx_dir/app/scripts"
+    cp -a "$repo_src"/package*.json "$repo_src/tsconfig.json" "$repo_src/src" "$ctx_dir/app/"
+    cp "$repo_src/scripts/build.mjs" "$ctx_dir/app/scripts/"
+    if [ -d "${repo_src}/.git" ] || [ -f "${repo_src}/.git" ]; then
+      NODE_BUILD_COMMIT="$(git_short_commit "$repo_src" "HEAD")"
+    fi
+  else
+    local url="${REPO_URL:-$DEFAULT_REPO_URL}"
+    log "正在克隆源码用于构建 ${NODE_IMAGE}：$(redact_repo_url "$url")"
+    clone_repo_shallow "$url" "${ctx_dir}/app"
+    if [ -d "${ctx_dir}/app/.git" ] || [ -f "${ctx_dir}/app/.git" ]; then
+      NODE_BUILD_COMMIT="$(git_short_commit "${ctx_dir}/app" "HEAD")"
+    fi
+  fi
+  if [[ "$NODE_BUILD_COMMIT" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+    NODE_BUILD_COMMIT="${NODE_BUILD_COMMIT:0:7}"
+  else
+    NODE_BUILD_COMMIT=""
+  fi
+
+  mkdir -p "${ctx_dir}/agy-bin"
+  : > "${ctx_dir}/agy-bin/.gitkeep"
+  if [ -n "$AGY_BIN_SRC" ] && [ -f "$AGY_BIN_SRC" ]; then
+    cp -f "$AGY_BIN_SRC" "${ctx_dir}/agy-bin/agy"
+    chmod 755 "${ctx_dir}/agy-bin/agy" 2>/dev/null || true
+  fi
+
+  cat > "${ctx_dir}/.dockerignore" <<'EOF'
+app/.git
+app/node_modules
+app/dist
+EOF
+
+  # 按变更频率由低到高分层：apt -> agy CLI -> package*.json + npm install -> src + 极速单入口构建，
+  # 确保后续 node-update 仅改业务代码时 100% 命中 agy 与 npm 缓存，数秒内完成重建。
+  cat > "${ctx_dir}/Dockerfile" <<'EOF'
+FROM node:24-bookworm-slim
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG NO_PROXY=localhost,127.0.0.1,::1
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates git && rm -rf /var/lib/apt/lists/*
+COPY agy-bin/ /tmp/agy-bin/
+RUN set -e; \
+    if [ -f /tmp/agy-bin/agy ]; then \
+      install -m 0755 /tmp/agy-bin/agy /usr/local/bin/agy; \
+    else \
+      curl -fsSL https://antigravity.google/cli/install.sh | bash; \
+      AGY_FOUND=""; \
+      for cand in /root/.local/bin/agy /root/.agy/bin/agy "$(command -v agy 2>/dev/null || true)"; do \
+        if [ -n "$cand" ] && [ -x "$cand" ]; then AGY_FOUND="$cand"; break; fi; \
+      done; \
+      [ -n "$AGY_FOUND" ] || { echo "agy binary not found after install" >&2; exit 1; }; \
+      if [ "$AGY_FOUND" != "/usr/local/bin/agy" ]; then \
+        install -m 0755 "$AGY_FOUND" /usr/local/bin/agy; \
+      fi; \
+    fi; \
+    rm -rf /tmp/agy-bin; \
+    agy --version
+COPY app/package*.json /app/
+RUN npm install --no-audit --no-fund
+COPY app/tsconfig.json /app/
+COPY app/scripts/build.mjs /app/scripts/build.mjs
+COPY app/src/ /app/src/
+ARG AGY_PLUGIN_COMMIT=""
+RUN node scripts/build.mjs --only-remote-node --skip-typecheck
+ENV PATH="/data/agy-bin:/usr/local/bin:/root/.local/bin:/root/.agy/bin:${PATH}"
+ENV AGY_REMOTE_NODE_DOCKER=1
+ENV AGY_REMOTE_NODE_RUNTIME_DIST_DIR=/data/runtime-dist
+ENV AGY_REMOTE_NODE_AGY_BIN_DIR=/data/agy-bin
+ENV AGY_REMOTE_NODE_DATA_DIR="/data"
+ENTRYPOINT ["/bin/sh", "-c", "if [ -f /data/runtime-dist/index.mjs ]; then exec node /data/runtime-dist/index.mjs \"$@\"; else exec node /app/dist/remote-node/index.mjs \"$@\"; fi", "--"]
+CMD ["--host", "0.0.0.0", "--port", "18767"]
+EOF
+}
+
+read_node_pairing_uri() {
+  local container="$NODE_CONTAINER_NAME"
+  docker inspect "$container" >/dev/null 2>&1 || die "未检测到远端节点容器 ${container}，请先运行：bash scripts/docker-setup.sh node-enable"
+  local args=(node /app/dist/remote-node/index.mjs --print-pairing)
+  if [ -n "$NODE_RESOLVED_ENDPOINT" ]; then
+    args+=(--public-endpoint "$NODE_RESOLVED_ENDPOINT")
+  elif [ -n "$NODE_PUBLIC_ENDPOINT" ]; then
+    args+=(--public-endpoint "$NODE_PUBLIC_ENDPOINT")
+  fi
+  if [ -n "$NODE_NAME" ]; then
+    args+=(--node-name "$NODE_NAME")
+  fi
+  if [ "$NODE_RESOLVED_USE_TLS" -eq 1 ]; then
+    args+=(--tls-cert /data/tls/cert.pem)
+  fi
+  docker exec "$container" "${args[@]}"
+}
+
+cmd_node_pair() {
+  [ -t 1 ] || die "请在交互终端查看配对串，禁止重定向到日志。"
+  local uri=""
+  uri="$(read_node_pairing_uri)" || die "无法生成配对串"
+  printf '\n%s\n\n' "$uri"
+}
+
+resolve_node_data_dir() {
+  # 未显式指定 --node-dir 时，若已有同名容器则优先沿用其原有宿主机数据目录
+  if [ "$NODE_DATA_DIR_EXPLICIT" -eq 0 ] && command -v docker >/dev/null 2>&1; then
+    local existing_mount=""
+    existing_mount="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$NODE_CONTAINER_NAME" 2>/dev/null || true)"
+    if [ -n "$existing_mount" ]; then
+      case "$existing_mount" in
+        */node-data) NODE_DATA_DIR="${existing_mount%/node-data}" ;;
+      esac
+    fi
+  fi
+
+  if mkdir -p "${NODE_DATA_DIR}/node-data" "${NODE_DATA_DIR}/agy-home" "${NODE_DATA_DIR}/gemini-home" 2>/dev/null; then
+    return 0
+  fi
+
+  if [ "$NODE_DATA_DIR_EXPLICIT" -eq 1 ]; then
+    die "无法创建指定的节点数据目录：${NODE_DATA_DIR}（请检查目录权限，或改用可写路径传入 --node-dir）"
+  fi
+
+  warn "当前账号家目录（${HOME:-未设置}）不可写，无法创建默认节点数据目录：${NODE_DATA_DIR}"
+
+  local suggested_dir=""
+  if [ -n "$ST_DIR" ] && [ -d "$ST_DIR" ] && [ -w "$ST_DIR" ]; then
+    suggested_dir="${ST_DIR}/agy-tavern-node-docker"
+  elif [ -n "${PWD:-}" ] && [ "$PWD" != "/" ] && [ "$PWD" != "/tmp" ] && [ -w "$PWD" ]; then
+    suggested_dir="${PWD}/agy-tavern-node-docker"
+  else
+    suggested_dir="/tmp/agy-tavern-node-docker"
+  fi
+
+  if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    local candidate=""
+    while true; do
+      printf '请输入用于保存远端节点配置与登录态的可写目录（回车默认：%s）: ' "$suggested_dir"
+      read -r candidate || candidate=""
+      candidate="${candidate:-$suggested_dir}"
+      if mkdir -p "${candidate}/node-data" "${candidate}/agy-home" "${candidate}/gemini-home" 2>/dev/null; then
+        NODE_DATA_DIR="$candidate"
+        break
+      fi
+      warn "目录不可写或无法创建：${candidate}，请更换一个有写入权限的路径（例如 /vol1/1000/agy-tavern-node）。"
+    done
+  else
+    NODE_DATA_DIR="$suggested_dir"
+    mkdir -p "${NODE_DATA_DIR}/node-data" "${NODE_DATA_DIR}/agy-home" "${NODE_DATA_DIR}/gemini-home" \
+      || die "无法创建兜底节点数据目录：${NODE_DATA_DIR}（请通过 --node-dir 指定可写目录）"
+  fi
+
+  log "已改用可写节点数据目录：${NODE_DATA_DIR}"
+  case "$NODE_DATA_DIR" in
+    /tmp|/tmp/*)
+      warn "提示：当前目录位于 /tmp，NAS 重启后密钥与登录态可能丢失，建议改用持久化卷路径（如 --node-dir /vol1/1000/agy-tavern-node）。"
+      ;;
+  esac
+}
+
+cmd_node_enable_or_update() {
+  validate_docker_urls
+  local is_update=0
+  if [ "$ACTION" = "node-update" ]; then is_update=1; fi
+
+  if [ "$NODE_PORT_EXPLICIT" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    choose_node_port
+  fi
+  if [[ ! "$NODE_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$NODE_PORT" -lt 1 ] || [ "$NODE_PORT" -gt 65535 ]; then
+    die "非法 --node-port：${NODE_PORT}"
+  fi
+
+  resolve_node_data_dir
+  mkdir -p "${NODE_DATA_DIR}/node-data/agy-bin" "${NODE_DATA_DIR}/node-data/runtime-dist"
+  node_resolve_network_topology
+
+  local ctx_dir=""
+  ctx_dir="$(mktemp -d)" || die "无法创建临时构建目录"
+  register_tmp_dir "$ctx_dir"
+  node_prepare_build_context "$ctx_dir"
+  log "正在构建独立远端节点镜像：${NODE_IMAGE}（绝不触碰 sillytavern 容器）..."
+  local build_args=(
+    docker build
+    -t "$NODE_IMAGE"
+  )
+  if [ -n "${NODE_BUILD_COMMIT:-}" ]; then
+    build_args+=(--build-arg "AGY_PLUGIN_COMMIT=${NODE_BUILD_COMMIT}")
+  fi
+  if [ -n "$PROXY_URL" ]; then
+    build_args+=(
+      --build-arg "HTTP_PROXY=${PROXY_URL}"
+      --build-arg "HTTPS_PROXY=${PROXY_URL}"
+      --build-arg "NO_PROXY=localhost,127.0.0.1,::1"
+    )
+  fi
+  "${build_args[@]}" "$ctx_dir"
+
+  # 清理旧版网页热更新残留，确保重建后的镜像内产物不会被 /data/runtime-dist 覆盖。
+  rm -f "${NODE_DATA_DIR}/node-data/runtime-dist/index.mjs" "${NODE_DATA_DIR}/node-data/runtime-dist/build-meta.json"
+
+  local restart_policy=no
+  if confirm_node_autostart; then restart_policy=unless-stopped; fi
+  if docker inspect "$NODE_CONTAINER_NAME" >/dev/null 2>&1; then
+    log "正在替换旧的 ${NODE_CONTAINER_NAME} 容器（保留隔离目录 ${NODE_DATA_DIR}）..."
+    docker rm -f "$NODE_CONTAINER_NAME" >/dev/null 2>&1 || true
+  fi
+
+  local run_args=(
+    docker run -d
+    --name "$NODE_CONTAINER_NAME"
+    --restart "$restart_policy"
+    -p "${NODE_RESOLVED_PUBLISH_BIND}:${NODE_PORT}:${NODE_PORT}"
+    -e "AGY_REMOTE_NODE_DATA_DIR=/data"
+    -v "${NODE_DATA_DIR}/node-data:/data"
+    -v "${NODE_DATA_DIR}/agy-home:/root/.agy"
+    -v "${NODE_DATA_DIR}/gemini-home:/root/.gemini"
+  )
+  if [ -n "$PROXY_URL" ]; then
+    run_args+=(
+      -e "HTTP_PROXY=${PROXY_URL}"
+      -e "HTTPS_PROXY=${PROXY_URL}"
+      -e "http_proxy=${PROXY_URL}"
+      -e "https_proxy=${PROXY_URL}"
+      -e "NO_PROXY=localhost,127.0.0.1,::1"
+      -e "no_proxy=localhost,127.0.0.1,::1"
+    )
+  fi
+
+  local node_cmd=(--host 0.0.0.0 --port "$NODE_PORT")
+  if [ "$NODE_RESOLVED_USE_TLS" -eq 1 ] && [ -f "${NODE_DATA_DIR}/tls/cert.pem" ] && [ -f "${NODE_DATA_DIR}/tls/key.pem" ]; then
+    run_args+=(-v "${NODE_DATA_DIR}/tls:/data/tls:ro")
+    node_cmd+=(--tls-cert /data/tls/cert.pem --tls-key /data/tls/key.pem)
+  fi
+
+  "${run_args[@]}" "$NODE_IMAGE" "${node_cmd[@]}" >/dev/null
+  log "远端节点容器 ${NODE_CONTAINER_NAME} 已启动（隔离目录：${NODE_DATA_DIR}）。"
+
+  local meta_args=(node /app/dist/remote-node/index.mjs --save-pair-meta --host 0.0.0.0 --port "$NODE_PORT" --public-endpoint "$NODE_RESOLVED_ENDPOINT")
+  if [ -n "$NODE_NAME" ]; then
+    meta_args+=(--node-name "$NODE_NAME")
+  fi
+  if [ "$NODE_RESOLVED_USE_TLS" -eq 1 ]; then
+    meta_args+=(--tls-cert /data/tls/cert.pem)
+  fi
+  docker exec "$NODE_CONTAINER_NAME" "${meta_args[@]}" >/dev/null 2>&1 || true
+
+  if [ "$is_update" -eq 0 ] && [ -t 0 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+    printf '\n在 SSH 终端登录时，请用鼠标拖动选中 / 右键 / Ctrl+Shift+C 复制授权链接，切勿按 Ctrl+C，否则会中断登录。\n'
+    printf '是否现在在容器内执行 agy acp --login 登录 Google 账号？（回车默认：否，配对后在酒馆控制台点「网页登录」更方便；如有安全顾虑想在终端登录请输入 y）: '
+    local login_ans=""
+    read -r login_ans || login_ans=n
+    case "$login_ans" in
+      y|Y|yes|YES)
+        docker exec -it "$NODE_CONTAINER_NAME" agy acp --login || warn "容器内 agy acp --login 未完成，稍后可执行：docker exec -it ${NODE_CONTAINER_NAME} agy acp --login"
+        ;;
+      *)
+        log "已跳过容器内终端登录；配对后可在酒馆控制台直接点击「网页登录」，或稍后执行：docker exec -it ${NODE_CONTAINER_NAME} agy acp --login"
+        ;;
+    esac
+  fi
+
+  if [ -t 0 ] && [ -t 1 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+    sleep 1
+    local uri=""
+    if uri="$(read_node_pairing_uri 2>/dev/null)"; then
+      if is_color_tty; then
+        printf '\n\033[1;30;46m  重要信息：一键配对串与常用管理命令  \033[0m\n'
+      else
+        printf '\n=== 重要信息：一键配对串与常用管理命令 ===\n'
+      fi
+      log "一键配对串（仅在当前终端显示，不写入容器日志）："
+      printf '\n%s\n\n' "$uri"
+      if [ "$NODE_NET_MODE" = "proxy" ]; then
+        hint "反代 / SSH 隧道提示：在 SillyTavern「添加节点」粘贴此配对串后，将访问地址改为您的 https://<域名> 或本地转发端口。"
+      fi
+    else
+      hint "稍后可随时运行：bash scripts/docker-setup.sh node-pair 获取一键配对串。"
+    fi
+  else
+    hint "非交互模式不输出配对串；请在交互终端运行：bash scripts/docker-setup.sh node-pair"
+  fi
+  # 持久化一份脚本副本到 NODE_DATA_DIR，避免通过 mktemp 或 bash <(curl ...) 运行后
+  # 结束页打印的「重看配对串 / 彻底卸载」指向已失效的临时路径。
+  local manage_script="$0"
+  local node_script_copy="${NODE_DATA_DIR}/${SCRIPT_NAME}"
+  local node_self_src=""
+  if [ -f "${BASH_SOURCE[0]:-}" ]; then
+    node_self_src="${BASH_SOURCE[0]}"
+  elif [ -n "$LAST_CLONED_REPO_DIR" ] && [ -f "${LAST_CLONED_REPO_DIR}/scripts/${SCRIPT_NAME}" ]; then
+    node_self_src="${LAST_CLONED_REPO_DIR}/scripts/${SCRIPT_NAME}"
+  fi
+  if [ -n "$node_self_src" ] && [ -d "$NODE_DATA_DIR" ]; then
+    if [ "$node_self_src" = "$node_script_copy" ] || (cp -f "$node_self_src" "$node_script_copy" 2>/dev/null && chmod +x "$node_script_copy" 2>/dev/null); then
+      manage_script="$node_script_copy"
+    fi
+  elif [ -f "$node_script_copy" ]; then
+    manage_script="$node_script_copy"
+  fi
+
+  if is_color_tty; then
+    printf '  \033[1;36m容器重启策略：\033[0m%s\n' "$restart_policy"
+    printf '  \033[1;36m暂停节点：\033[0mdocker stop %q\n' "$NODE_CONTAINER_NAME"
+    printf '  \033[1;36m恢复启动：\033[0mdocker start %q\n' "$NODE_CONTAINER_NAME"
+    printf '  \033[1;36m重看配对串：\033[0mAGY_REMOTE_NODE_CONTAINER=%q bash %q node-pair\n' "$NODE_CONTAINER_NAME" "$manage_script"
+    printf '  \033[1;36m彻底卸载（删除节点数据和登录态）：\033[0mAGY_REMOTE_NODE_CONTAINER=%q bash %q node-uninstall --node-dir %q --purge\n' "$NODE_CONTAINER_NAME" "$manage_script" "$NODE_DATA_DIR"
+  else
+    printf '  容器重启策略：%s\n' "$restart_policy"
+    printf '  暂停节点：docker stop %q\n' "$NODE_CONTAINER_NAME"
+    printf '  恢复启动：docker start %q\n' "$NODE_CONTAINER_NAME"
+    printf '  重看配对串：AGY_REMOTE_NODE_CONTAINER=%q bash %q node-pair\n' "$NODE_CONTAINER_NAME" "$manage_script"
+    printf '  彻底卸载（删除节点数据和登录态）：AGY_REMOTE_NODE_CONTAINER=%q bash %q node-uninstall --node-dir %q --purge\n' "$NODE_CONTAINER_NAME" "$manage_script" "$NODE_DATA_DIR"
+  fi
+}
+
+cmd_node_uninstall() {
+  log "正在卸载独立远端节点容器 ${NODE_CONTAINER_NAME}（绝不触碰 sillytavern 容器）..."
+  if docker inspect "$NODE_CONTAINER_NAME" >/dev/null 2>&1; then
+    docker rm -f "$NODE_CONTAINER_NAME" >/dev/null 2>&1 || true
+    log "已移除容器：${NODE_CONTAINER_NAME}"
+  fi
+  if docker image inspect "$NODE_IMAGE" >/dev/null 2>&1; then
+    docker image rm -f "$NODE_IMAGE" >/dev/null 2>&1 || true
+    log "已移除镜像：${NODE_IMAGE}"
+  fi
+  if [ "$DO_PURGE" -eq 1 ] && [ -d "$NODE_DATA_DIR" ]; then
+    rm -rf "$NODE_DATA_DIR"
+    log "已清空隔离数据目录：${NODE_DATA_DIR}"
+  else
+    log "已保留隔离数据目录：${NODE_DATA_DIR}（如需清空请追加 --purge）。"
+  fi
 }
 
 main() {
   parse_args "$@"
   # 兜底清理：无论成功失败，临时构建目录都不会残留在宿主机
   trap cleanup_build_workspace EXIT
+
+  if [ "$FORCE_MENU" -eq 1 ] || { [ "$ACTION_EXPLICIT" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; }; then
+    command -v docker >/dev/null 2>&1 || die "未检测到 docker 命令，请在运行 Docker 的 NAS 宿主机执行本脚本。"
+    ensure_writable_docker_config
+    # 菜单展示前仅做轻量无害探测，避免纯新机器想选「4) 远端运行节点」时被强制要求初始化酒馆
+    if [ -z "$CONTAINER_NAME" ]; then
+      CONTAINER_NAME="$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -i 'sillytavern' | head -n 1 || true)"
+    fi
+    if [ -z "${AGY_DIR:-}" ] && [ -n "$ST_DIR" ]; then
+      AGY_DIR="${ST_DIR}/agy-bridge"
+    fi
+    show_interactive_menu
+  fi
+
+  case "$ACTION" in
+    node-enable|node-update)
+      command -v docker >/dev/null 2>&1 || die "未检测到 docker 命令，请在运行 Docker 的 NAS 宿主机执行本脚本。"
+      ensure_writable_docker_config
+      cmd_node_enable_or_update
+      return 0
+      ;;
+    node-pair)
+      command -v docker >/dev/null 2>&1 || die "未检测到 docker 命令，请在运行 Docker 的 NAS 宿主机执行本脚本。"
+      ensure_writable_docker_config
+      cmd_node_pair
+      return 0
+      ;;
+    node-uninstall)
+      command -v docker >/dev/null 2>&1 || die "未检测到 docker 命令，请在运行 Docker 的 NAS 宿主机执行本脚本。"
+      ensure_writable_docker_config
+      cmd_node_uninstall
+      return 0
+      ;;
+  esac
+
   detect_docker_tools
   detect_container
   # 既有容器 / compose：100% 沿用原零污染叠加流程；完全未探测到且显式允许时才初始化新环境
   ensure_st_environment
   discover_environment
-
-  if [ "$FORCE_MENU" -eq 1 ] || { [ "$ACTION_EXPLICIT" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; }; then
-    show_interactive_menu
-  fi
 
   case "$ACTION" in
     enable|update)

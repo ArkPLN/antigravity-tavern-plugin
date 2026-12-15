@@ -12,6 +12,10 @@
  *    开关纯内存、进程重启后自动回落为关闭，**绝不落盘、绝不引入定时任务**。
  */
 
+import { extractSanitizedUpstreamCode } from '../acp-driver/acp-client.js';
+
+const AGY_UPDATE_CODE = 'AGY_CLI_UPDATE_REQUIRED';
+
 /**
  * 诊断日志级别。
  *
@@ -358,6 +362,27 @@ export function explainAcpErrorCode(rawCode: string): string {
   if (!upper) {
     return '上游或本地服务返回了未分类错误，可先重试一次或复制诊断报告排查。';
   }
+  if (upper.includes('REMOTE_NODE_VERSION_MISMATCH')) {
+    return '本地插件与远端运行端协议版本不兼容（426 REMOTE_NODE_VERSION_MISMATCH）；请核对本地与远端版本，并在远端 VPS 执行 setup-linux.sh --mode node --update 同步升级。';
+  }
+  if (upper.includes('REMOTE_NODE_AUTH_FAILED') || upper.includes('REMOTE_NODE_RATE_LIMITED')) {
+    return '远端运行端鉴权失败或触发防爆破退避冷却（401 REMOTE_NODE_AUTH_FAILED）；请核对「高级设置」中填写的节点访问密钥（nodeSecret）是否与远端一致，连续输错 5 次后会进入冷却期。';
+  }
+  if (upper.includes('REMOTE_NODE_TLS_ERROR')) {
+    return '远端运行端 HTTPS/TLS 证书校验失败（REMOTE_NODE_TLS_ERROR）；请检查远端反代证书是否有效，或为自签证书正确配置本地 CA 证书路径（tlsCaPath）。';
+  }
+  if (upper.includes('REMOTE_NODE_STREAM_DROPPED')) {
+    return '远端运行端流式响应中途意外断开（REMOTE_NODE_STREAM_DROPPED）；请检查反向代理是否关闭缓冲（X-Accel-Buffering: no）以及跨网连接稳定性后重试。';
+  }
+  if (upper.includes('REMOTE_NODE_TIMEOUT')) {
+    return '连接或等待远端运行端响应超时（504 REMOTE_NODE_TIMEOUT）；请检查跨网延迟、远端负载以及反向代理超时设置后重试。';
+  }
+  if (upper.includes('REMOTE_NODE_UNREACHABLE')) {
+    return '无法连接到远端运行端（502 REMOTE_NODE_UNREACHABLE）；请检查远端服务是否运行、host:port 地址是否正确，以及 Tailscale / 私网 / 防火墙连通性。';
+  }
+  if (upper.includes('REMOTE_NODE_SESSION_BUSY')) {
+    return '远端运行端当前会话仍有上一轮正在取消收尾（409 REMOTE_NODE_SESSION_BUSY）；请稍等 1~3 秒后重试。';
+  }
   if (
     upper.includes('429') ||
     upper.includes('RESOURCE_EXHAUSTED') ||
@@ -374,6 +399,9 @@ export function explainAcpErrorCode(rawCode: string): string {
   }
   if (upper.includes('BACKGROUND_EXTENSION_BLOCKED')) {
     return '该请求未携带有效的人类主动发送票据，已被判定为第三方后台静默扩展请求并自动拦截（正常聊天不受影响）。';
+  }
+  if (upper.includes(AGY_UPDATE_CODE)) {
+    return '官方 agy CLI 版本可能已过期或与服务端不兼容，请一键升级 agy 后重试';
   }
   if (upper.includes('ACP_PROMPT_TOO_LARGE')) {
     return '本轮输入体积超过底层单轮 192 KB 硬限制或模型上下文窗口的安全上限（> 6 片或估算占用 > 窗口 85%），已在发送前直接拦截，避免模型静默截断尾部规则；建议调低酒馆上下文上限、拆分大文件分批发送，或精简世界书 / 数据库表后重试。';
@@ -428,6 +456,27 @@ export function explainAcpErrorCode(rawCode: string): string {
 }
 
 function inferHttpAndType(upper: string): { httpStatus: number; errorType: string } {
+  if (upper.includes('REMOTE_NODE_VERSION_MISMATCH')) {
+    return { httpStatus: 426, errorType: 'remote_node_version_mismatch' };
+  }
+  if (upper.includes('REMOTE_NODE_AUTH_FAILED') || upper.includes('REMOTE_NODE_RATE_LIMITED')) {
+    return { httpStatus: 401, errorType: 'remote_node_auth_failed' };
+  }
+  if (upper.includes('REMOTE_NODE_SESSION_BUSY')) {
+    return { httpStatus: 409, errorType: 'remote_node_session_busy' };
+  }
+  if (upper.includes('REMOTE_NODE_TIMEOUT')) {
+    return { httpStatus: 504, errorType: 'remote_node_timeout' };
+  }
+  if (upper.includes('REMOTE_NODE_TLS_ERROR')) {
+    return { httpStatus: 502, errorType: 'remote_node_tls_error' };
+  }
+  if (upper.includes('REMOTE_NODE_STREAM_DROPPED')) {
+    return { httpStatus: 502, errorType: 'remote_node_stream_dropped' };
+  }
+  if (upper.includes('REMOTE_NODE_UNREACHABLE')) {
+    return { httpStatus: 502, errorType: 'remote_node_unreachable' };
+  }
   if (
     upper.includes('429') ||
     upper.includes('RESOURCE_EXHAUSTED') ||
@@ -441,6 +490,9 @@ function inferHttpAndType(upper: string): { httpStatus: number; errorType: strin
   }
   if (isAccountRestrictedCode(upper)) {
     return { httpStatus: 403, errorType: 'acp_account_restricted' };
+  }
+  if (upper.includes(AGY_UPDATE_CODE)) {
+    return { httpStatus: 426, errorType: 'agy_cli_update_required' };
   }
   if (isPermissionDeniedCode(upper)) {
     return { httpStatus: 403, errorType: 'acp_permission_denied' };
@@ -484,6 +536,12 @@ function inferHttpAndType(upper: string): { httpStatus: number; errorType: strin
   return { httpStatus: 502, errorType: 'acp_upstream_error' };
 }
 
+/** 对话与健康检查共用同一脱敏判定，原始消息仅用于匹配。 */
+export function isAgyCliUpdateRequiredError(error: unknown): boolean {
+  const source = typeof error === 'string' ? { message: error } : error;
+  return extractSanitizedUpstreamCode(source) === AGY_UPDATE_CODE;
+}
+
 /**
  * 将任意 ACP / 驱动异常分类为「脱敏具体错误码 + HTTP 状态码 + 用户提示 + 中文含义」。
  */
@@ -503,8 +561,9 @@ export function classifyAcpError(error: unknown): AcpErrorClassification {
       ? Math.trunc(record.rpcCode)
       : undefined;
 
-  const errorCode = upstreamCode || rawCode || rawName || 'UNKNOWN';
-  const upper = (errorCode + ' ' + rawCode).toUpperCase();
+  const updateRequired = isAgyCliUpdateRequiredError(error);
+  const errorCode = updateRequired ? AGY_UPDATE_CODE : upstreamCode || rawCode || rawName || 'UNKNOWN';
+  const upper = updateRequired ? AGY_UPDATE_CODE : (errorCode + ' ' + rawCode).toUpperCase();
   const { httpStatus, errorType } = inferHttpAndType(upper);
   const explanation = explainAcpErrorCode(errorCode);
   const userMessage = '请求失败（错误码：' + errorCode + '）';

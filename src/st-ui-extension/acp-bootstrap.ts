@@ -36,10 +36,13 @@ import {
   ACP_QUOTA_NOT_SIGNED_IN_TEXT,
   readTailSwipeState,
   resolveAuthStatusAuthenticated,
+  normalizeAcpAutoRefreshConfig,
   normalizeAcpCacheFreshness,
   normalizeAcpKeepAliveConfig,
   normalizeAcpSessionPolicy,
   normalizeAcpSessionRefreshHint,
+  createDefaultAcpAutoRefreshConfig,
+  type AcpAutoRefreshConfig,
   type AcpCacheFreshnessInfo,
   type AcpCacheTtlSource,
   type AcpContextBreakdown,
@@ -1230,6 +1233,7 @@ export interface AcpStatusBarHandle {
   setSessionRefreshHint: (hint: AcpSessionRefreshHint | null) => void;
   /** 「无状态」警示徽章显隐（仅 `stateless` 策略下显示，防忘关）。 */
   setSessionPolicy: (policy: AcpSessionPolicy) => void;
+  setAutoRefreshStatus?: (config: AcpAutoRefreshConfig, sessionTurnCount: number) => void;
   /**
    * 方案 C「距上轮间隔 / 缓存热度指示灯」。
    *
@@ -2234,6 +2238,56 @@ export function mountAcpStatusBar(
     setFreshSessionState(next === true ? 'armed' : 'idle');
   };
 
+  let currentSessionPolicy: AcpSessionPolicy = 'sticky';
+  let currentAutoRefreshConfig: AcpAutoRefreshConfig = createDefaultAcpAutoRefreshConfig();
+  let currentSessionTurnCount = 0;
+  let currentRefreshHint: AcpSessionRefreshHint | null = null;
+
+  const formatAutoRefreshProgressText = (): string => {
+    if (currentSessionPolicy !== 'auto_refresh') return '';
+    const parts: string[] = [];
+    if (currentAutoRefreshConfig.byTurns) {
+      parts.push(
+        '已聊 ' +
+          String(currentSessionTurnCount) +
+          '/' +
+          String(currentAutoRefreshConfig.maxTurns) +
+          ' 轮',
+      );
+    }
+    if (currentAutoRefreshConfig.byContext) {
+      parts.push(
+        '上下文阈值 ' +
+          String(Math.round(currentAutoRefreshConfig.maxContextTokens / 1000)) +
+          'K',
+      );
+    }
+    return parts.length > 0 ? '定期换新：' + parts.join(' · ') : '';
+  };
+
+  const syncFreshSessionTitle = (): void => {
+    const progress = formatAutoRefreshProgressText();
+    if (currentRefreshHint) {
+      const reason = String(currentRefreshHint.message ?? '').trim();
+      const base = reason
+        ? reason + ACP_FRESH_SESSION_HINT_SUFFIX
+        : ACP_FRESH_SESSION_BUTTON_TEXT + ACP_FRESH_SESSION_HINT_SUFFIX;
+      freshSessionButton.title = progress ? base + '（' + progress + '）' : base;
+      return;
+    }
+    if (currentFreshState === 'done') {
+      freshSessionButton.title = ACP_FRESH_SESSION_SUCCESS_TEXT;
+      return;
+    }
+    if (currentFreshState === 'armed') {
+      freshSessionButton.title = ACP_FRESH_SESSION_ARMED_TEXT;
+      return;
+    }
+    freshSessionButton.title = progress
+      ? ACP_FRESH_SESSION_BUTTON_TEXT + '（' + progress + '）'
+      : ACP_FRESH_SESSION_BUTTON_TEXT;
+  };
+
   /**
    * 「✨ 换新会话」智能提醒微高亮。
    *
@@ -2243,18 +2297,17 @@ export function mountAcpStatusBar(
    */
   const setSessionRefreshHint = (hint: AcpSessionRefreshHint | null): void => {
     const normalized = hint === null ? null : normalizeAcpSessionRefreshHint(hint);
+    currentRefreshHint = normalized;
     try {
       if (normalized) {
         freshSessionButton.dataset[ACP_REFRESH_HINT_FLAG] = 'true';
-        const reason = String(normalized.message ?? '').trim();
-        freshSessionButton.title = reason
-          ? reason + ACP_FRESH_SESSION_HINT_SUFFIX
-          : ACP_FRESH_SESSION_BUTTON_TEXT + ACP_FRESH_SESSION_HINT_SUFFIX;
+        syncFreshSessionTitle();
         return;
       }
       delete freshSessionButton.dataset[ACP_REFRESH_HINT_FLAG];
       // 恢复当前四态文案对应的原始 title（绝不留上一轮提醒的原因）。
       setFreshSessionState(currentFreshState);
+      syncFreshSessionTitle();
     } catch {
       // 极简 Fake DOM 缺少 dataset 时静默跳过，绝不影响主链路。
     }
@@ -2267,6 +2320,7 @@ export function mountAcpStatusBar(
    */
   const setSessionPolicy = (policy: AcpSessionPolicy): void => {
     const next = normalizeAcpSessionPolicy(policy);
+    currentSessionPolicy = next;
     const active = next === 'stateless';
     // data-policy 是徽章的**身份标记**（恒为 stateless），当前生效策略另存
     // 到 data-active-policy，避免样式选择器随策略漂移而失效。
@@ -2274,6 +2328,17 @@ export function mountAcpStatusBar(
     statelessBadge.dataset.activePolicy = next;
     statelessBadge.dataset.visible = active ? 'true' : 'false';
     statelessBadge.classList.toggle('agy-hidden', !active);
+    syncFreshSessionTitle();
+  };
+
+  /** 更新定期自动换新进度提示（用于丰富换新按钮 tooltip）。 */
+  const setAutoRefreshStatus = (
+    config: AcpAutoRefreshConfig,
+    sessionTurnCount: number,
+  ): void => {
+    currentAutoRefreshConfig = normalizeAcpAutoRefreshConfig(config);
+    currentSessionTurnCount = Math.max(0, Math.trunc(Number(sessionTurnCount) || 0));
+    syncFreshSessionTitle();
   };
 
   /**
@@ -2606,6 +2671,7 @@ export function mountAcpStatusBar(
     setFreshSessionArmed,
     setSessionRefreshHint,
     setSessionPolicy,
+    setAutoRefreshStatus,
     setCacheFreshness,
     repaintCacheFreshness,
     setCollapsed,
@@ -2990,10 +3056,13 @@ export async function syncToolPromptsBeforeSend(options: {
       return { syncedCount: 0, skipped: true };
     }
 
+    const effectiveSyncChatKey = state.effectiveChatKey || chatKey;
     const scopePrefix =
-      state.effectiveScope === 'chat' && state.effectiveChatKey
-        ? 'chat:' + state.effectiveChatKey + ':'
-        : 'global:';
+      state.effectiveScope === 'chat' && effectiveSyncChatKey
+        ? 'chat:' + effectiveSyncChatKey + ':'
+        : effectiveSyncChatKey
+          ? 'global:' + effectiveSyncChatKey + ':'
+          : 'global:';
 
     const changedItems: Array<{ id: string; content: string }> = [];
     const pendingHashes: Array<[string, string]> = [];
@@ -3025,7 +3094,7 @@ export async function syncToolPromptsBeforeSend(options: {
 
     await client.syncAcpToolPrompts({
       scope: state.effectiveScope,
-      ...(state.effectiveChatKey ? { chatKey: state.effectiveChatKey } : {}),
+      ...(effectiveSyncChatKey ? { chatKey: effectiveSyncChatKey } : {}),
       items: changedItems,
     });
 
@@ -3409,6 +3478,8 @@ export async function bootAcpMode(
    * @returns 是否真正完成了端点绑定。
    */
   let bound = false;
+  let versionPatch: Parameters<ConsoleModalHandle['updateState']>[0] = {};
+  let consoleModal: ConsoleModalHandle | null = null;
   const ensureBound = async (): Promise<boolean> => {
     if (bound) return true;
     let activatedProfile = false;
@@ -3430,6 +3501,13 @@ export async function bootAcpMode(
       try {
         const status = await client.getAcpPluginStatus();
         rememberActiveBridgeV1Url(status?.bridgeV1Url);
+        if (status?.ok && status.pluginCommit !== undefined) {
+          const { pluginVersion, pluginCommit, agyVersion, agyOutdated, minRecommendedAgyVersion,
+            agyCliUpdateRequired, updateMode, activeNodeId } = status;
+          versionPatch = { pluginVersion, pluginCommit, agyVersion, agyOutdated, minRecommendedAgyVersion,
+            agyCliUpdateRequired, updateMode, activeNodeId };
+          consoleModal?.updateState(versionPatch);
+        }
       } catch {
         // 旧服务端没有该端点：忽略。
       }
@@ -3460,7 +3538,6 @@ export async function bootAcpMode(
    * 缓存命中率、说明文案、切换安全模式、重启服务与会话 ID 详情全部收进这里；
    * 外部极简状态栏只保留 5 项核心元素。
    */
-  let consoleModal: ConsoleModalHandle | null = null;
   let promptInspector: PromptInspectorHandle | null = null;
   /** 登录 / 重连后模型补拉的账号去重键（空串 = 尚未补拉过）。 */
   let lastAuthModelRefreshKey = '';
@@ -3508,6 +3585,7 @@ export async function bootAcpMode(
       },
     });
     consoleModal = createConsoleModal({
+      ...versionPatch,
       document: doc,
       client: client as unknown as ConsoleModalClient,
       onPromptLayersUpdated: (payload) => {
@@ -4142,6 +4220,8 @@ export async function bootAcpMode(
   let latestSessionRefreshHint: AcpSessionRefreshHint | null = null;
   /** Batch 2：最近一次服务端下发的会话保鲜策略（缺省 sticky）。 */
   let latestSessionPolicy: AcpSessionPolicy = 'sticky';
+  let latestAutoRefreshConfig: AcpAutoRefreshConfig = createDefaultAcpAutoRefreshConfig();
+  let latestSessionTurnCount = 0;
   /** Batch 2：方案 C 缓存保鲜估算（null = 无样本 / 刚换新）。 */
   let latestCacheFreshness: AcpCacheFreshnessInfo | null = null;
   /** 每分钟本地文本刷新的单次定时器句柄（**绝不是 setInterval**）。 */
@@ -4273,6 +4353,23 @@ export async function bootAcpMode(
       latestSessionPolicy = normalizeAcpSessionPolicy(raw.acpSessionPolicy);
       statusBar?.setSessionPolicy?.(latestSessionPolicy);
       consoleModal?.updateState({ acpSessionPolicy: latestSessionPolicy });
+    }
+    if (typeof raw.acpAutoCleanOnDirty === 'boolean') {
+      consoleModal?.updateState({ acpAutoCleanOnDirty: raw.acpAutoCleanOnDirty });
+    }
+    let autoRefreshTouched = false;
+    if ('acpAutoRefresh' in raw && raw.acpAutoRefresh !== null && raw.acpAutoRefresh !== undefined) {
+      latestAutoRefreshConfig = normalizeAcpAutoRefreshConfig(raw.acpAutoRefresh);
+      consoleModal?.updateState({ acpAutoRefresh: latestAutoRefreshConfig });
+      autoRefreshTouched = true;
+    }
+    if (typeof raw.sessionTurnCount === 'number' && Number.isFinite(raw.sessionTurnCount)) {
+      latestSessionTurnCount = Math.max(0, Math.trunc(raw.sessionTurnCount));
+      consoleModal?.updateState({ sessionTurnCount: latestSessionTurnCount });
+      autoRefreshTouched = true;
+    }
+    if (autoRefreshTouched) {
+      statusBar?.setAutoRefreshStatus?.(latestAutoRefreshConfig, latestSessionTurnCount);
     }
     // Batch 2·2：会话保鲜提醒 —— 换新按钮的温和提示圆点与原因 tooltip。
     if ('sessionRefreshHint' in raw) {
@@ -4779,11 +4876,13 @@ export async function bootAcpMode(
       // 绝不让上一档的「距上轮 Xm」或旧提示残留在新会话上。
       latestSessionRefreshHint = null;
       latestCacheFreshness = null;
+      latestSessionTurnCount = 0;
       // Batch 2·5：手动换新后一次性立刻保活的预约必须就地复位，
       // 绝不让旧会话的「已预约」状态残留在新会话的按钮上。
-      consoleModal?.updateState({ keepAlivePendingOnce: false });
+      consoleModal?.updateState({ keepAlivePendingOnce: false, sessionTurnCount: 0 });
       clearFreshnessTick();
       statusBar?.setSessionRefreshHint?.(null);
+      statusBar?.setAutoRefreshStatus?.(latestAutoRefreshConfig, 0);
       statusBar?.setCacheFreshness?.(null);
       statusBar?.setContextUsage(null, null);
       statusBar?.setCacheUsage(null, null);

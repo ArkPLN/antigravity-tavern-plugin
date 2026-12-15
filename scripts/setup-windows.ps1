@@ -54,150 +54,243 @@ $script:AgyZhB64 = (
   'aW5kb3dzIOS4gOmUruWuieijhSA9PT09PT09PT09PT09PT09IiwibWVudV9vcHQxIjoiICAxKSBB' +
   'bnRpZ3Jhdml0eSBDTEkrU2lsbHlUYXZlcm7ni6znq4vlronoo4XvvIjmjqjojZDvvIkiLCJtZW51' +
   'X29wdDIiOiIgIDIpIOaOpeWFpeeOsOaciVNpbGx5VGF2ZXJuIiwibWVudV9vcHQzIjoiICAzKSBB' +
-  'bnRpZ3Jhdml0eSDmoYzpnaLnq6/pg6jnvbIiLCJtZW51X29wdDQiOiIgIDQpIOabtOaWsOacrOaP' +
-  'kuS7tiIsIm1lbnVfcHJvbXB0Ijoi6K+36YCJ5oup5pON5L2cIFsxLzIvMy80LzXvvIzpu5jorqQg' +
-  'MV0iLCJtZW51X2ludmFsaWQiOiLpnZ7ms5XpgInmi6nvvJp7MH3vvIjor7fovpPlhaUgMeOAgTLj' +
-  'gIEz44CBNCDmiJYgNe+8ieOAgiIsIm1vZGVfZXJyIjoi5LiN5pSv5oyB55qE5qih5byP77yaezB9' +
-  '77yI5LuF5pSv5oyBIGRlc2t0b3AgLyBjbGkgLyBleHRlcm5hbCAvIHVwZGF0ZSAvIHVuaW5zdGFs' +
-  'bO+8ieOAgiIsIm1vZGVfc3VtbWFyeSI6IuaJp+ihjOaooeW8j++8mnswfSB8IOaPkuS7tuebruW9' +
-  'le+8mnsxfSIsImRlc2t0b3BfbWlzc2luZ18xIjoi5pyq5qOA5rWL5Yiw5pys5Zyw5bey5a6J6KOF' +
-  'IEFudGlncmF2aXR5IOahjOmdouerr++8iGh0dHBzOi8vYW50aWdyYXZpdHkuZ29vZ2xlL2Rvd25s' +
-  'b2Fk77yJ44CCIiwiZGVza3RvcF9taXNzaW5nXzIiOiLohJrmnKzlsIbnu6fnu63lrozmiJDmj5Lk' +
-  'u7bpg6jnvbLvvIzlkI7nu63lronoo4XlubbmiZPlvIAgQW50aWdyYXZpdHkg5qGM6Z2i56uv5Y2z' +
-  '5Y+v55u05o6l5L2/55So44CCIiwicmVwb191cGRhdGluZyI6IuajgOa1i+WIsOW3suacieS7k+W6' +
-  'k+ebruW9le+8jOato+WcqOWwneivleabtOaWsO+8mnswfSIsInJlcG9fcHVsbF93YXJuIjoiZ2l0' +
-  'IHB1bGwg5pyq6IO95b+r6L+b5pu05paw77yM5bCG5Z+65LqO5b2T5YmN5pys5Zyw5Luj56CB57un' +
-  '57ut5p6E5bu66YOo572y44CCIiwicmVwb19jbG9uaW5nIjoi5q2j5Zyo5YWL6ZqG5LuT5bqT77ya' +
-  'ezB9IiwicmVwb19jbG9uZV9lcnIiOiJnaXQgY2xvbmUg5aSx6LSl77yIZXhpdD17MH3vvInjgIIi' +
-  'LCJucG1faW5zdGFsbGluZyI6Iuato+WcqOWuieijheS+nei1li4uLiIsIm5wbV9pbnN0YWxsX2Vy' +
-  'ciI6Im5wbS5jbWQgaW5zdGFsbCDlpLHotKXvvIhleGl0PXswfe+8ieOAgiIsImRlcGxveV9ydW5u' +
-  'aW5nIjoi5q2j5Zyo5omn6KGM5qGM6Z2i56uv5LiA6ZSu5p6E5bu644CB6YOo572y5o+S5Lu25LiO' +
-  '6aKE6KOF54us56uLIFNpbGx5VGF2ZXJuLi4uIiwiZGVwbG95X2VyciI6Im5wbS5jbWQgcnVuIGRl' +
-  'cGxveSDlpLHotKXvvIhleGl0PXswfe+8ieOAgiIsImJ1aWxkX3J1bm5pbmciOiLmraPlnKjnvJbo' +
-  'r5Hmj5Lku7blubbpooToo4Xni6znq4sgU2lsbHlUYXZlcm4uLi4iLCJidWlsZF9vbmx5X3J1bm5p' +
-  'bmciOiLmraPlnKjnvJbor5Hmj5Lku7bkuqfniakuLi4iLCJidWlsZF9lcnIiOiJucG0uY21kIHJ1' +
-  'biBidWlsZCDlpLHotKXvvIhleGl0PXswfe+8ieOAgiIsInN0X2luc3RhbGxfZXJyIjoi6aKE6KOF' +
-  'IFNpbGx5VGF2ZXJuIOWksei0pe+8iGV4aXQ9ezB977yJ44CCIiwiYmF0X25hbWVfZGVza3RvcCI6' +
-  'IuWQr+WKqOmFkummhi3mtY/op4jlmajmqKHlvI8uYmF0IiwiYmF0X25hbWVfY2xpIjoi5ZCv5Yqo' +
-  '6YWS6aaGLmJhdCIsImJhdF9yZXBvX29rIjoi5bey55Sf5oiQ5b+r5o235ZCv5Yqo6ISa5pys77ya' +
-  'ezB9IiwiYmF0X2Rlc2t0b3Bfb2siOiLlt7LlnKjmoYzpnaLnlJ/miJDlv6vmjbfmlrnlvI/vvJp7' +
-  'MH0iLCJleHRfc2Nhbm5pbmciOiLmraPlnKjmiavmj4/mnKzmnLrlt7LmnInnmoQgU2lsbHlUYXZl' +
-  'cm4g55uu5b2VLi4uIiwiZXh0X2ZvdW5kX3RpdGxlIjoi5qOA5rWL5Yiw5Lul5LiL5bey5pyJIFNp' +
-  'bGx5VGF2ZXJuIOebruW9le+8miIsImV4dF9mb3VuZF9tYW51YWwiOiIgIDApIOaJi+WKqOi+k+WF' +
-  'peWFtuS7lumFkummhuagueebruW9lSIsImV4dF9jaG9vc2VfcHJvbXB0Ijoi6K+36YCJ5oup6KaB' +
-  '5o6l5YWl55qE6YWS6aaG57yW5Y+3IFvpu5jorqQgMV0iLCJleHRfY2hvb3NlX2ludmFsaWQiOiLp' +
-  'nZ7ms5XnvJblj7fvvJp7MH3jgIIiLCJleHRfaW5wdXRfcHJvbXB0Ijoi6K+36L6T5YWl77yI5oiW' +
-  '55u05o6l5ouW5YWl77yJ546w5pyJIFNpbGx5VGF2ZXJuIOagueebruW9lei3r+W+hCIsImV4dF9u' +
-  'b3RfZm91bmRfYXV0byI6IuacquiHquWKqOaOoua1i+WIsOeOsOaciSBTaWxseVRhdmVybiDnm67l' +
-  'vZXvvIzor7fmiYvliqjovpPlhaXot6/lvoTjgIIiLCJleHRfbm9uX2ludGVyYWN0aXZlX25lZWQi' +
-  'OiLpnZ7kuqTkupIgZXh0ZXJuYWwg5qih5byP6ZyA5oyH5a6aIC1TdFJvb3QgPOeOsOaciemFkumm' +
-  'huagueebruW9lT7vvIjmnKroh6rliqjlrprkvY3liLDllK/kuIDphZLppobvvInjgIIiLCJleHRf' +
-  'YXV0b19waWNrZWQiOiLlt7Loh6rliqjlrprkvY3liLDllK/kuIDnjrDmnInphZLppobvvJp7MH0i' +
-  'LCJleHRfZGlyX21pc3NpbmciOiLmjIflrprnmoTphZLppobnm67lvZXkuI3lrZjlnKjvvJp7MH0i' +
-  'LCJleHRfZGlyX3dhcm4iOiLor6Xnm67lvZXmnKrmo4DmtYvliLDlhbjlnosgU2lsbHlUYXZlcm4g' +
-  '5qCH6K+G77yIcGFja2FnZS5qc29uIC8gc2VydmVyLmpz77yJ77yM5bCG57un57ut5bCd6K+V5oyJ' +
-  '5qCH5YeG55uu5b2V57uT5p6E5rOo5YWl5o+S5Lu277yaezB9IiwiZXh0X2V4cG9ydGluZyI6Iuat' +
-  'o+WcqOWQkeeOsOaciemFkummhuazqOWFpeaPkuS7tu+8mnswfSIsImV4dF9leHBvcnRfZXJyIjoi' +
-  '5a+85Ye65o+S5Lu25Yiw546w5pyJ6YWS6aaG5aSx6LSl77yIZXhpdD17MH3vvInjgIIiLCJleHRf' +
-  'Y2ZnX29rIjoi5bey5qOA5rWL5Yiw546w5pyJ6YWS6aaGIGNvbmZpZy55YW1sIOW3suW8gOWQryBl' +
-  'bmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVl44CCIiwiZXh0X2NmZ19taXNzaW5nIjoi5pyq5Zyo546w' +
-  '5pyJ6YWS6aaG55uu5b2V5om+5YiwIGNvbmZpZy55YW1s77yM6K+35byA5ZCvIGVuYWJsZVNlcnZl' +
-  'clBsdWdpbnM6IHRydWUg5ZCO6YeN5ZCv6YWS6aaG44CCIiwiZXh0X2NmZ19uZWVkX3Byb21wdCI6' +
-  'IuajgOa1i+WIsOeOsOaciemFkummhiBjb25maWcueWFtbCDmnKrlvIDlkK8gZW5hYmxlU2VydmVy' +
-  'UGx1Z2luczogdHJ1Ze+8jOaYr+WQpuiHquWKqOWkh+S7veS4uiBjb25maWcueWFtbC5hZ3ktYmFr' +
-  'IOW5tuW8gOWQr++8n1tZL25dIiwiZXh0X2NmZ191cGRhdGVkIjoi5bey5aSH5Lu95Y6f6YWN572u' +
-  '6IezIHswfe+8jOW5tuW8gOWQryBlbmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVl44CCIiwiZXh0X2Nm' +
-  'Z19za2lwcGVkIjoi5bey5L+d5oyBIGNvbmZpZy55YW1sIOWOn+agt+S4jeWPmO+8jOivt+aJi+WK' +
-  'qOW8gOWQryBlbmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVlIOWQjumHjeWQr+mFkummhuOAgiIsImV4' +
-  'dF9jZmdfbm9uaW50ZXJhY3RpdmUiOiLmo4DmtYvliLAgY29uZmlnLnlhbWwg5pyq5byA5ZCvIGVu' +
-  'YWJsZVNlcnZlclBsdWdpbnM6IHRydWXvvIzor7fmiYvliqjmlLnkuLogdHJ1ZSDlkI7ph43lkK/p' +
-  'hZLppobjgIIiLCJwYXRoc190aXRsZSI6IuWuieijheS9jee9ruaxh+aAu++8miIsInBhdGhfcmVw' +
-  'byI6IiAg5o+S5Lu255uu5b2V77yaICAgICAgezB9IiwicGF0aF9zdF9hcHAiOiIgIOeLrOeri+mF' +
-  'kummhueoi+W6j++8miAgezB9IiwicGF0aF9zdF9kYXRhIjoiICDni6znq4vphZLppobmlbDmja7v' +
-  'vJogIHswfSIsImRvbmVfYmFubmVyIjoiPT09PT09PT09PT09PT09PSDlronoo4XkuI7pg6jnvbLl' +
-  'rozmiJAgPT09PT09PT09PT09PT09PSIsImRvbmVfdXJsIjoi6YWS6aaG6K6/6Zeu5Zyw5Z2A77ya' +
-  'aHR0cDovLzEyNy4wLjAuMTp7MH0vIiwiZG9uZV9leHRfdXJsIjoi6YWS6aaG6K6/6Zeu5Zyw5Z2A' +
-  '77yaaHR0cDovLzEyNy4wLjAuMTp7MH0v77yI6YeN5ZCv546w5pyJIFNpbGx5VGF2ZXJuIOWQjuaJ' +
-  'k+W8gO+8iSIsImRvbmVfZGVza3RvcF8xIjoiMS4g5omT5byAIEFudGlncmF2aXR5IOahjOmdouer' +
-  'r+W5tuWQr+eUqOaPkuS7tu+8jOWcqOS+p+i+uSBBdXggUGFuZSDmiZPlvIAgU2lsbHlUYXZlcm7v' +
-  'vJsiLCJkb25lX2Rlc2t0b3BfMiI6IiAgIOaIluiAheebtOaOpeWPjOWHu+ahjOmdoueahOOAjOWQ' +
-  'r+WKqOmFkummhi3mtY/op4jlmajmqKHlvI8uYmF044CN5Zyo5rWP6KeI5Zmo5Lit5L2/55So44CC' +
-  'IiwiZG9uZV9jbGlfMSI6IjEuIOebtOaOpeWPjOWHu+ahjOmdoueahOOAjOWQr+WKqOmFkummhi5i' +
-  'YXTjgI3vvIznlKjmtY/op4jlmajmiZPlvIDkuIrmlrnphZLppoblnLDlnYDjgIIiLCJkb25lX2V4' +
-  'dF8xIjoiMS4g5bey5bCG5o+S5Lu25rOo5YWl5Yiw5L2g55qE546w5pyJ6YWS6aaG77yaezB9Iiwi' +
-  'ZG9uZV9leHRfMiI6IiAgIC0g5pyN5Yqh56uv5o+S5Lu277yaezB9IiwiZG9uZV9leHRfMyI6IiAg' +
-  'IC0g5YmN56uv5omp5bGV77yaICB7MH0iLCJkb25lX2V4dF80IjoiMi4g6K+36YeN5ZCv5L2g55qE' +
-  '546w5pyJIFNpbGx5VGF2ZXJu77yM5omT5byA6aG16Z2i5ZCO6L+b5YWl5o+S5Lu25o6n5Yi25Lit' +
-  '5b+D54K55Ye744CM572R6aG155m75b2V44CN5a6M5oiQ5Liq5Lq6IEdvb2dsZSDotKblj7fmjojm' +
-  'nYPljbPlj6/lvIDogYrvvIEiLCJkb25lX2NvbW1vbl8yIjoiMi4g5o+S5Lu25bey6Ieq5Yqo5byA' +
-  '5ZCv6buY6K6kIEFDUCDmqKHlvI/lubboh6rliqjov57mjqUgQVBJIOerr+eCueOAgiIsImRvbmVf' +
-  'Y29tbW9uXzMiOiIzLiDpppbmrKHkvb/nlKjlj6rpnIDlnKjphZLppobmj5Lku7bmjqfliLbkuK3l' +
-  'v4Pngrnlh7vjgIznvZHpobXnmbvlvZXjgI3vvIzlrozmiJDkuKrkurogR29vZ2xlIOi0puWPt+aO' +
-  'iOadg+WNs+WPr+W8gOiBiu+8gSIsInVuaW5zdF9zdGFydCI6Ij09PT09PT09PT09PT09PT0g5Y24' +
-  '6L29IEFudGlncmF2aXR5IFRhdmVybiBQbHVnaW4gPT09PT09PT09PT09PT09PSIsInVuaW5zdF9y' +
-  'ZW1vdmVkIjoi5bey56e76Zmk77yaezB9IiwidW5pbnN0X3NraXBfcmVwbyI6Iui3s+i/h+WIoOmZ' +
-  'pOebruW9le+8iOacquivhuWIq+S4uuacrOaPkuS7tuS7k+W6k+ebruW9le+8ie+8mnswfSIsInVu' +
-  'aW5zdF9yZXBvX2xvY2tlZCI6IuebruW9leiiq+W9k+WJjee7iOerr+aIluWFtuS7lui/m+eoi+WN' +
-  'oOeUqO+8jOacquiDveWujOWFqOWIoOmZpO+8jOivt+WFs+mXreWNoOeUqOWQjuaJi+WKqOWIoOmZ' +
-  'pO+8mnswfSIsInVuaW5zdF9ub3RoaW5nIjoi5pyq5qOA5rWL5Yiw5Y+v56e76Zmk55qE5o+S5Lu2' +
-  '5q6L55WZ5paH5Lu244CCIiwidW5pbnN0X2RvbmUiOiLljbjovb3lrozmiJDvvIEiLCJ1bmluc3Rf' +
-  'ZG9uZV93aXRoX3N0Ijoi5Y246L295a6M5oiQ77yB5bey6L+e5ZCM54us56uL5a6J6KOF55qEIFNp' +
-  'bGx5VGF2ZXJuIOS4gOW5tuenu+mZpOOAgiIsInVuaW5zdF9tYW5hZ2VkX2ZvdW5kIjoi5qOA5rWL' +
-  '5Yiw6YCa6L+H5pa55byPIDEg54us56uL5a6J6KOF55qEIFNpbGx5VGF2ZXJu77yI5ZCr6KeS6Imy' +
-  '5Y2h5LiO6IGK5aSp6K6w5b2V77yJ77yaezB9IiwidW5pbnN0X2tlZXBfcHJvbXB0Ijoi5piv5ZCm' +
-  '5L+d55WZ6K+l54us56uL6YWS6aaG77yfW1kvbu+8jOm7mOiupOS/neeVmV0iLCJ1bmluc3Rfa2Vw' +
-  'dF9iYXQiOiLlt7Lkv53nlZnnuq/lrpjmlrnphZLppoblubbmm7TmlrDlkK/liqjlv6vmjbfmlrnl' +
-  'vI/vvIjkuI3lkKvmnKzmj5Lku7bvvIzlnLDlnYAgaHR0cDovLzEyNy4wLjAuMToxODc2NS/vvInv' +
-  'vJp7MH0iLCJ1bmluc3RfZGF0YV9ub3RlIjoi5o+Q56S677ya54us56uL6YWS6aaG5pWw5o2u55uu' +
-  '5b2V5bey5Y6f5qC35L+d55WZ77yaezB9IiwiaGVscF90ZXh0Ijoi55So5rOV77yacG93ZXJzaGVs' +
-  'bCAtRXhlY3V0aW9uUG9saWN5IEJ5cGFzcyAtRmlsZSBzY3JpcHRzXFxzZXR1cC13aW5kb3dzLnBz' +
-  'MSBbLU1vZGUgZGVza3RvcHxjbGl8ZXh0ZXJuYWx8dXBkYXRlfHVuaW5zdGFsbF0gWy1TdFJvb3Qg' +
-  'POeOsOaciemFkummhuebruW9lT5dIFstUG9ydCAxODc2NV0gWy1Qcm94eSBodHRwOi8vLi4uXSBb' +
-  'LUluc3RhbGxEaXIgPOebruW9lT5dIFstUmVwb1VybCA85Zyw5Z2APl0gWy1VcGRhdGVdIFstVW5p' +
-  'bnN0YWxsXSBbLU5vbkludGVyYWN0aXZlXSIsIm1lbnVfb3B0NSI6IiAgNSkg5Y246L295pys5o+S' +
-  '5Lu2IiwidmVyX3Vua25vd24iOiLmnKrnn6UiLCJwcmVzc19lbnRlcl9leGl0Ijoi5oyJ5Zue6L2m' +
-  '6ZSu5YWz6Zet56qX5Y+jLi4uIiwidXBkYXRlX3N0YXJ0IjoiPT09PT09PT09PT09PT09PSDmm7Tm' +
-  'lrAgQW50aWdyYXZpdHkgVGF2ZXJuIFBsdWdpbiA9PT09PT09PT09PT09PT09IiwidXBkYXRlX2No' +
-  'ZWNraW5nIjoi5q2j5Zyo5qOA5p+l5pys5Zyw54mI5pys5LiO6L+c56iL5LuT5bqT5pyA5paw54mI' +
-  '5pysLi4uIiwidXBkYXRlX3Zlcl9sb2NhbCI6IuacrOWcsOS7k+W6k+eJiOacrO+8mnswfSIsInVw' +
-  'ZGF0ZV92ZXJfZGVwbG95ZWQiOiLlvZPliY3lt7Lpg6jnvbLniYjmnKzvvJp2ezB9IiwidXBkYXRl' +
-  'X3Zlcl9yZW1vdGUiOiLku5PlupPmnIDmlrDniYjmnKzvvJp7MH0iLCJ1cGRhdGVfdmVyX3JlbW90' +
-  'ZV9iZWhpbmQiOiLku5PlupPmnIDmlrDniYjmnKzvvJp7MH3vvIjokL3lkI4gezF9IOS4quaPkOS6' +
-  'pO+8iSIsInVwZGF0ZV9yZW1vdGVfdW5rbm93biI6IuacquiDveiOt+WPlui/nOeoi+S7k+W6k+ac' +
-  'gOaWsOaPkOS6pOS/oeaBr++8iOe9kee7nOWPl+mZkOaIluacqumFjee9rui/nOerr+WIhuaUr++8' +
-  'ie+8jOWPr+mAieaLqeWfuuS6juacrOWcsOS7o+eggee7p+e7reWQjOatpeOAgiIsInVwZGF0ZV9h' +
-  'bHJlYWR5X2xhdGVzdCI6IuW9k+WJjeW3suaYr+acgOaWsOeJiOacrO+8mnswfSIsInVwZGF0ZV9j' +
-  'b25maXJtX25ldyI6IuajgOa1i+WIsOaWsOeJiOacrOaIluW+heWQjOatpeWPmOabtO+8jOaYr+WQ' +
-  'pueri+WNs+abtOaWsO+8n1tZL25dIiwidXBkYXRlX2NvbmZpcm1fZm9yY2UiOiLlvZPliY3lt7Lm' +
-  'mK/mnIDmlrDniYjmnKzvvIzmmK/lkKbku43opoHlvLrliLbph43mlrDmnoTlu7rlubblkIzmraXv' +
-  'vJ9beS9OXSIsInVwZGF0ZV9jb25maXJtX29mZmxpbmUiOiLmnKrog73ov57mjqXov5znqIvku5Pl' +
-  'upPmo4Dmn6Xmm7TmlrDvvIzmmK/lkKbln7rkuo7lvZPliY3mnKzlnLDku6PnoIHph43mlrDmnoTl' +
-  'u7rlubblkIzmraXvvJ9bWS9uXSIsInVwZGF0ZV9jYW5jZWxsZWQiOiLlt7Llj5bmtojmm7TmlrDv' +
-  'vIzmnKrlgZrku7vkvZXmlLnliqjjgIIiLCJ1cGRhdGVfcmVwb19taXNzaW5nIjoi5pyq5qOA5rWL' +
-  '5Yiw5bey5a6J6KOF55qE5o+S5Lu25LuT5bqT55uu5b2V77yaezB944CC6K+35YWI6YCJ5oupIDEv' +
-  'Mi8zIOWujOaIkOWuieijhe+8jOaIlumAmui/hyAtSW5zdGFsbERpciDmjIflrprlt7LmnInku5Pl' +
-  'upPot6/lvoTjgIIiLCJ1cGRhdGVfZGVza3RvcF9zeW5jIjoi5qOA5rWL5YiwIEFudGlncmF2aXR5' +
-  'IOahjOmdouerr+mDqOe9su+8jOato+WcqOWQjOatpeaPkuS7tuS6p+eJqe+8iOS/neeVmeaXouac' +
-  'iemFjee9ruS4juS8muivnee7keWumu+8iS4uLiIsInVwZGF0ZV9kZXNrdG9wX29rIjoi5bey5a6M' +
-  '5oiQ5qGM6Z2i56uv5o+S5Lu25LiO5omY566h6YWS6aaG5Lqn54mp5pu05paw44CC5aaC5qGM6Z2i' +
-  '56uv5q2j5Zyo6L+Q6KGM77yM6K+35Zyo5o+S5Lu26aG15YWz6Zet5YaN5byA5ZCv5LiA5qyh5o+S' +
-  '5Lu25Lul5Yqg6L295paw54mIIExhdW5jaGVy44CCIiwidXBkYXRlX21hbmFnZWRfc3luYyI6Iuaj' +
-  'gOa1i+WIsOeLrOeri+aJmOeuoSBTaWxseVRhdmVybu+8jOato+WcqOWQjOatpeacgOaWsOaPkuS7' +
-  'tuS6p+eJqe+8iOS4jeaUueWKqOerr+WPo+S4juWtmOaho++8iS4uLiIsInVwZGF0ZV9tYW5hZ2Vk' +
-  'X29rIjoi5bey5a6M5oiQ54us56uL5omY566hIFNpbGx5VGF2ZXJuIOaPkuS7tuabtOaWsOOAguWm' +
-  'gumFkummhuato+WcqOi/kOihjO+8jOivt+WFs+mXreaXp+eql+WPo+WQjumHjeaWsOWPjOWHu+OA' +
-  'jOWQr+WKqOmFkummhi5iYXTjgI3jgIIiLCJ1cGRhdGVfZXh0X3N5bmMiOiLmo4DmtYvliLDlt7Lm' +
-  'jqXlhaXnmoTnjrDmnIkgU2lsbHlUYXZlcm7vvIzmraPlnKjlkIzmraXmnIDmlrDmj5Lku7bkuqfn' +
-  'ianvvJp7MH0iLCJ1cGRhdGVfZXh0X29rIjoi5bey5a6M5oiQ546w5pyJIFNpbGx5VGF2ZXJuIOaP' +
-  'kuS7tuabtOaWsO+8mnswfe+8iOivt+mHjeWQr+ivpemFkummhuS9v+WFtueUn+aViO+8ieOAgiIs' +
-  'InVwZGF0ZV9leHRfbWlzc2luZyI6Iui3s+i/h+W3suS4jeWtmOWcqOeahOWklumDqOmFkummhui3' +
-  'r+W+hO+8mnswfSIsInVwZGF0ZV9ub190YXJnZXQiOiLmj5Lku7bku5PlupPku6PnoIHlt7Llrozm' +
-  'iJDmi4nlj5bkuI7nvJbor5HvvIzkvYbmnKrmo4DmtYvliLDlt7Lpg6jnvbLnm67moIfvvJvlpoLp' +
-  'nIDpg6jnvbLor7fph43mlrDov5DooYzohJrmnKzpgInmi6kgMS8yLzPjgIIiLCJ1cGRhdGVfZG9u' +
-  'ZSI6Ij09PT09PT09PT09PT09PT0g5o+S5Lu25pu05paw5oiQ5YqfID09PT09PT09PT09PT09PT0i' +
-  'LCJ1cGRhdGVfdmVyX3Jlc3VsdCI6IuabtOaWsOaIkOWKn++8geeJiOacrO+8mnswfSAtPiB7MX3v' +
-  'vIjlvZPliY3ov5DooYzniYjmnKzvvJp7MX3vvIkiLCJ1cGRhdGVfdmVyX3Jlc3VsdF9zYW1lIjoi' +
-  '5ZCM5q2l5a6M5oiQ77yB5b2T5YmN54mI5pys77yaezB9In0='
+  'bnRpZ3Jhdml0eSDmoYzpnaLnq6/pg6jnvbIiLCJtZW51X29wdDQiOiIgIDQpIOmDqOe9suS4uui/' +
+  'nOerr+i/kOihjOiKgueCue+8iOS4jeijhemFkummhu+8iSIsIm1lbnVfcHJvbXB0Ijoi6K+36YCJ' +
+  '5oup5pON5L2cIFsxLzIvMy80LzUvNu+8jOm7mOiupCAxXSIsIm1lbnVfaW52YWxpZCI6IuaXoOaV' +
+  'iOmAieaLqe+8mnswfe+8iOivt+i+k+WFpSAx44CBMuOAgTPjgIE044CBNSDmiJYgNu+8ieOAgiIs' +
+  'Im1vZGVfZXJyIjoi5LiN5pSv5oyB55qE5qih5byP77yaezB977yI5LuF5pSv5oyBIGRlc2t0b3Ag' +
+  'LyBjbGkgLyBleHRlcm5hbCAvIHVwZGF0ZSAvIHVuaW5zdGFsbCAvIG5vZGXvvInjgIIiLCJtb2Rl' +
+  'X3N1bW1hcnkiOiLmiafooYzmqKHlvI/vvJp7MH0gfCDmj5Lku7bnm67lvZXvvJp7MX0iLCJkZXNr' +
+  'dG9wX21pc3NpbmdfMSI6IuacquajgOa1i+WIsOacrOWcsOW3suWuieijhSBBbnRpZ3Jhdml0eSDm' +
+  'oYzpnaLnq6/vvIhodHRwczovL2FudGlncmF2aXR5Lmdvb2dsZS9kb3dubG9hZO+8ieOAgiIsImRl' +
+  'c2t0b3BfbWlzc2luZ18yIjoi6ISa5pys5bCG57un57ut5a6M5oiQ5o+S5Lu26YOo572y77yM5ZCO' +
+  '57ut5a6J6KOF5bm25omT5byAIEFudGlncmF2aXR5IOahjOmdouerr+WNs+WPr+ebtOaOpeS9v+eU' +
+  'qOOAgiIsInJlcG9fdXBkYXRpbmciOiLmo4DmtYvliLDlt7LmnInku5PlupPnm67lvZXvvIzmraPl' +
+  'nKjlsJ3or5Xmm7TmlrDvvJp7MH0iLCJyZXBvX3B1bGxfd2FybiI6ImdpdCBwdWxsIOacquiDveW/' +
+  'q+i/m+abtOaWsO+8jOWwhuWfuuS6juW9k+WJjeacrOWcsOS7o+eggee7p+e7reaehOW7uumDqOe9' +
+  'suOAgiIsInJlcG9fY2xvbmluZyI6Iuato+WcqOWFi+mahuS7k+W6k++8mnswfSIsInJlcG9fY2xv' +
+  'bmVfZXJyIjoiZ2l0IGNsb25lIOWksei0pe+8iGV4aXQ9ezB977yJ44CCIiwibnBtX2luc3RhbGxp' +
+  'bmciOiLmraPlnKjlronoo4Xkvp3otZYuLi4iLCJucG1faW5zdGFsbF9lcnIiOiJucG0uY21kIGlu' +
+  'c3RhbGwg5aSx6LSl77yIZXhpdD17MH3vvInjgIIiLCJkZXBsb3lfcnVubmluZyI6Iuato+WcqOaJ' +
+  'p+ihjOahjOmdouerr+S4gOmUruaehOW7uuOAgemDqOe9suaPkuS7tuS4jumihOijheeLrOeriyBT' +
+  'aWxseVRhdmVybi4uLiIsImRlcGxveV9lcnIiOiJucG0uY21kIHJ1biBkZXBsb3kg5aSx6LSl77yI' +
+  'ZXhpdD17MH3vvInjgIIiLCJidWlsZF9ydW5uaW5nIjoi5q2j5Zyo57yW6K+R5o+S5Lu25bm26aKE' +
+  '6KOF54us56uLIFNpbGx5VGF2ZXJuLi4uIiwiYnVpbGRfb25seV9ydW5uaW5nIjoi5q2j5Zyo57yW' +
+  '6K+R5o+S5Lu25Lqn54mpLi4uIiwiYnVpbGRfZXJyIjoibnBtLmNtZCBydW4gYnVpbGQg5aSx6LSl' +
+  '77yIZXhpdD17MH3vvInjgIIiLCJzdF9pbnN0YWxsX2VyciI6IumihOijhSBTaWxseVRhdmVybiDl' +
+  'pLHotKXvvIhleGl0PXswfe+8ieOAgiIsImJhdF9uYW1lX2Rlc2t0b3AiOiLlkK/liqjphZLppoYt' +
+  '5rWP6KeI5Zmo5qih5byPLmJhdCIsImJhdF9uYW1lX2NsaSI6IuWQr+WKqOmFkummhi5iYXQiLCJi' +
+  'YXRfcmVwb19vayI6IuW3sueUn+aIkOW/q+aNt+WQr+WKqOiEmuacrO+8mnswfSIsImJhdF9kZXNr' +
+  'dG9wX29rIjoi5bey5Zyo5qGM6Z2i55Sf5oiQ5b+r5o235pa55byP77yaezB9IiwiZXh0X3NjYW5u' +
+  'aW5nIjoi5q2j5Zyo5omr5o+P5pys5py65bey5pyJ55qEIFNpbGx5VGF2ZXJuIOebruW9lS4uLiIs' +
+  'ImV4dF9mb3VuZF90aXRsZSI6IuajgOa1i+WIsOS7peS4i+W3suaciSBTaWxseVRhdmVybiDnm67l' +
+  'vZXvvJoiLCJleHRfZm91bmRfbWFudWFsIjoiICAwKSDmiYvliqjovpPlhaXlhbbku5bphZLppobm' +
+  'oLnnm67lvZUiLCJleHRfY2hvb3NlX3Byb21wdCI6Iuivt+mAieaLqeimgeaOpeWFpeeahOmFkumm' +
+  'hue8luWPtyBb6buY6K6kIDFdIiwiZXh0X2Nob29zZV9pbnZhbGlkIjoi6Z2e5rOV57yW5Y+377ya' +
+  'ezB944CCIiwiZXh0X2lucHV0X3Byb21wdCI6Iuivt+i+k+WFpe+8iOaIluebtOaOpeaLluWFpe+8' +
+  'ieeOsOaciSBTaWxseVRhdmVybiDmoLnnm67lvZXot6/lvoQiLCJleHRfbm90X2ZvdW5kX2F1dG8i' +
+  'OiLmnKroh6rliqjmjqLmtYvliLDnjrDmnIkgU2lsbHlUYXZlcm4g55uu5b2V77yM6K+35omL5Yqo' +
+  '6L6T5YWl6Lev5b6E44CCIiwiZXh0X25vbl9pbnRlcmFjdGl2ZV9uZWVkIjoi6Z2e5Lqk5LqSIGV4' +
+  'dGVybmFsIOaooeW8j+mcgOaMh+WumiAtU3RSb290IDznjrDmnInphZLppobmoLnnm67lvZU+77yI' +
+  '5pyq6Ieq5Yqo5a6a5L2N5Yiw5ZSv5LiA6YWS6aaG77yJ44CCIiwiZXh0X2F1dG9fcGlja2VkIjoi' +
+  '5bey6Ieq5Yqo5a6a5L2N5Yiw5ZSv5LiA546w5pyJ6YWS6aaG77yaezB9IiwiZXh0X2Rpcl9taXNz' +
+  'aW5nIjoi5oyH5a6a55qE6YWS6aaG55uu5b2V5LiN5a2Y5Zyo77yaezB9IiwiZXh0X2Rpcl93YXJu' +
+  'Ijoi6K+l55uu5b2V5pyq5qOA5rWL5Yiw5YW45Z6LIFNpbGx5VGF2ZXJuIOagh+ivhu+8iHBhY2th' +
+  'Z2UuanNvbiAvIHNlcnZlci5qc++8ie+8jOWwhue7p+e7reWwneivleaMieagh+WHhuebruW9lee7' +
+  'k+aehOazqOWFpeaPkuS7tu+8mnswfSIsImV4dF9leHBvcnRpbmciOiLmraPlnKjlkJHnjrDmnInp' +
+  'hZLppobms6jlhaXmj5Lku7bvvJp7MH0iLCJleHRfZXhwb3J0X2VyciI6IuWvvOWHuuaPkuS7tuWI' +
+  'sOeOsOaciemFkummhuWksei0pe+8iGV4aXQ9ezB977yJ44CCIiwiZXh0X2NmZ19vayI6IuW3suaj' +
+  'gOa1i+WIsOeOsOaciemFkummhiBjb25maWcueWFtbCDlt7LlvIDlkK8gZW5hYmxlU2VydmVyUGx1' +
+  'Z2luczogdHJ1ZeOAgiIsImV4dF9jZmdfbWlzc2luZyI6IuacquWcqOeOsOaciemFkummhuebruW9' +
+  'leaJvuWIsCBjb25maWcueWFtbO+8jOivt+W8gOWQryBlbmFibGVTZXJ2ZXJQbHVnaW5zOiB0cnVl' +
+  'IOWQjumHjeWQr+mFkummhuOAgiIsImV4dF9jZmdfbmVlZF9wcm9tcHQiOiLmo4DmtYvliLDnjrDm' +
+  'nInphZLppoYgY29uZmlnLnlhbWwg5pyq5byA5ZCvIGVuYWJsZVNlcnZlclBsdWdpbnM6IHRydWXv' +
+  'vIzmmK/lkKboh6rliqjlpIfku73kuLogY29uZmlnLnlhbWwuYWd5LWJhayDlubblvIDlkK/vvJ9b' +
+  'WS9uXSIsImV4dF9jZmdfdXBkYXRlZCI6IuW3suWkh+S7veWOn+mFjee9ruiHsyB7MH3vvIzlubbl' +
+  'vIDlkK8gZW5hYmxlU2VydmVyUGx1Z2luczogdHJ1ZeOAgiIsImV4dF9jZmdfc2tpcHBlZCI6IuW3' +
+  'suS/neaMgSBjb25maWcueWFtbCDljp/moLfkuI3lj5jvvIzor7fmiYvliqjlvIDlkK8gZW5hYmxl' +
+  'U2VydmVyUGx1Z2luczogdHJ1ZSDlkI7ph43lkK/phZLppobjgIIiLCJleHRfY2ZnX25vbmludGVy' +
+  'YWN0aXZlIjoi5qOA5rWL5YiwIGNvbmZpZy55YW1sIOacquW8gOWQryBlbmFibGVTZXJ2ZXJQbHVn' +
+  'aW5zOiB0cnVl77yM6K+35omL5Yqo5pS55Li6IHRydWUg5ZCO6YeN5ZCv6YWS6aaG44CCIiwicGF0' +
+  'aHNfdGl0bGUiOiLlronoo4XkvY3nva7msYfmgLvvvJoiLCJwYXRoX3JlcG8iOiIgIOaPkuS7tueb' +
+  'ruW9le+8miAgICAgIHswfSIsInBhdGhfc3RfYXBwIjoiICDni6znq4vphZLppobnqIvluo/vvJog' +
+  'IHswfSIsInBhdGhfc3RfZGF0YSI6IiAg54us56uL6YWS6aaG5pWw5o2u77yaICB7MH0iLCJkb25l' +
+  'X2Jhbm5lciI6Ij09PT09PT09PT09PT09PT0g5a6J6KOF5LiO6YOo572y5a6M5oiQID09PT09PT09' +
+  'PT09PT09PT0iLCJkb25lX3VybCI6IumFkummhuiuv+mXruWcsOWdgO+8mmh0dHA6Ly8xMjcuMC4w' +
+  'LjE6ezB9LyIsImRvbmVfZXh0X3VybCI6IumFkummhuiuv+mXruWcsOWdgO+8mmh0dHA6Ly8xMjcu' +
+  'MC4wLjE6ezB9L++8iOmHjeWQr+eOsOaciSBTaWxseVRhdmVybiDlkI7miZPlvIDvvIkiLCJkb25l' +
+  'X2Rlc2t0b3BfMSI6IjEuIOaJk+W8gCBBbnRpZ3Jhdml0eSDmoYzpnaLnq6/lubblkK/nlKjmj5Lk' +
+  'u7bvvIzlnKjkvqfovrkgQXV4IFBhbmUg5omT5byAIFNpbGx5VGF2ZXJu77ybIiwiZG9uZV9kZXNr' +
+  'dG9wXzIiOiIgICDmiJbogIXnm7TmjqXlj4zlh7vmoYzpnaLnmoTjgIzlkK/liqjphZLppoYt5rWP' +
+  '6KeI5Zmo5qih5byPLmJhdOOAjeWcqOa1j+iniOWZqOS4reS9v+eUqOOAgiIsImRvbmVfY2xpXzEi' +
+  'OiIxLiDnm7TmjqXlj4zlh7vmoYzpnaLnmoTjgIzlkK/liqjphZLppoYuYmF044CN77yM55So5rWP' +
+  '6KeI5Zmo5omT5byA5LiK5pa56YWS6aaG5Zyw5Z2A44CCIiwiZG9uZV9leHRfMSI6IjEuIOW3suWw' +
+  'huaPkuS7tuazqOWFpeWIsOS9oOeahOeOsOaciemFkummhu+8mnswfSIsImRvbmVfZXh0XzIiOiIg' +
+  'ICAtIOacjeWKoeerr+aPkuS7tu+8mnswfSIsImRvbmVfZXh0XzMiOiIgICAtIOWJjeerr+aJqeWx' +
+  'le+8miAgezB9IiwiZG9uZV9leHRfNCI6IjIuIOivt+mHjeWQr+S9oOeahOeOsOaciSBTaWxseVRh' +
+  'dmVybu+8jOaJk+W8gOmhtemdouWQjui/m+WFpeaPkuS7tuaOp+WItuS4reW/g+eCueWHu+OAjOe9' +
+  'kemhteeZu+W9leOAjeWujOaIkOS4quS6uiBHb29nbGUg6LSm5Y+35o6I5p2D5Y2z5Y+v5byA6IGK' +
+  '77yBIiwiZG9uZV9jb21tb25fMiI6IjIuIOaPkuS7tuW3suiHquWKqOW8gOWQr+m7mOiupCBBQ1Ag' +
+  '5qih5byP5bm26Ieq5Yqo6L+e5o6lIEFQSSDnq6/ngrnjgIIiLCJkb25lX2NvbW1vbl8zIjoiMy4g' +
+  '6aaW5qyh5L2/55So5Y+q6ZyA5Zyo6YWS6aaG5o+S5Lu25o6n5Yi25Lit5b+D54K55Ye744CM572R' +
+  '6aG155m75b2V44CN77yM5a6M5oiQ5Liq5Lq6IEdvb2dsZSDotKblj7fmjojmnYPljbPlj6/lvIDo' +
+  'gYrvvIEiLCJ1bmluc3Rfc3RhcnQiOiI9PT09PT09PT09PT09PT09IOWNuOi9vSBBbnRpZ3Jhdml0' +
+  'eSBUYXZlcm4gUGx1Z2luID09PT09PT09PT09PT09PT0iLCJ1bmluc3RfcmVtb3ZlZCI6IuW3suen' +
+  'u+mZpO+8mnswfSIsInVuaW5zdF9za2lwX3JlcG8iOiLot7Pov4fliKDpmaTnm67lvZXvvIjmnKro' +
+  'r4bliKvkuLrmnKzmj5Lku7bku5PlupPnm67lvZXvvInvvJp7MH0iLCJ1bmluc3RfcmVwb19sb2Nr' +
+  'ZWQiOiLnm67lvZXooqvlvZPliY3nu4jnq6/miJblhbbku5bov5vnqIvljaDnlKjvvIzmnKrog73l' +
+  'rozlhajliKDpmaTvvIzor7flhbPpl63ljaDnlKjlkI7miYvliqjliKDpmaTvvJp7MH0iLCJ1bmlu' +
+  'c3Rfbm90aGluZyI6IuacquajgOa1i+WIsOWPr+enu+mZpOeahOaPkuS7tuaui+eVmeaWh+S7tuOA' +
+  'giIsInVuaW5zdF9kb25lIjoi5Y246L295a6M5oiQ77yBIiwidW5pbnN0X2RvbmVfd2l0aF9zdCI6' +
+  'IuWNuOi9veWujOaIkO+8geW3sui/nuWQjOeLrOeri+WuieijheeahCBTaWxseVRhdmVybiDkuIDl' +
+  'ubbnp7vpmaTjgIIiLCJ1bmluc3RfbWFuYWdlZF9mb3VuZCI6IuajgOa1i+WIsOmAmui/h+aWueW8' +
+  'jyAxIOeLrOeri+WuieijheeahCBTaWxseVRhdmVybu+8iOWQq+inkuiJsuWNoeS4juiBiuWkqeiu' +
+  'sOW9le+8ie+8mnswfSIsInVuaW5zdF9rZWVwX3Byb21wdCI6IuaYr+WQpuS/neeVmeivpeeLrOer' +
+  'i+mFkummhu+8n1tZL27vvIzpu5jorqTkv53nlZldIiwidW5pbnN0X2tlcHRfYmF0Ijoi5bey5L+d' +
+  '55WZ57qv5a6Y5pa56YWS6aaG5bm25pu05paw5ZCv5Yqo5b+r5o235pa55byP77yI5LiN5ZCr5pys' +
+  '5o+S5Lu277yM5Zyw5Z2AIGh0dHA6Ly8xMjcuMC4wLjE6MTg3NjUv77yJ77yaezB9IiwidW5pbnN0' +
+  'X2RhdGFfbm90ZSI6IuaPkOekuu+8mueLrOeri+mFkummhuaVsOaNruebruW9leW3suWOn+agt+S/' +
+  'neeVme+8mnswfSIsImhlbHBfdGV4dCI6IueUqOazle+8mnBvd2Vyc2hlbGwgLUV4ZWN1dGlvblBv' +
+  'bGljeSBCeXBhc3MgLUZpbGUgc2NyaXB0c1xcc2V0dXAtd2luZG93cy5wczEgWy1Nb2RlIGRlc2t0' +
+  'b3B8Y2xpfGV4dGVybmFsfHVwZGF0ZXx1bmluc3RhbGx8bm9kZV0gWy1Ob2RlTW9kZV0gWy1QYWly' +
+  'XSBbLU5vZGVVcGRhdGVdIFstTm9kZVVuaW5zdGFsbF0gWy1Ob2RlUG9ydCAxODc2N10gWy1Ob2Rl' +
+  'TmV0TW9kZSBhdXRvfHZwbnxsYW58cHVibGljfHByb3h5XSBbLU5vZGVQdWJsaWNJcCA8aXA+XSBb' +
+  'LU5vZGVOYW1lIDxuYW1lPl0gWy1QdWJsaWNFbmRwb2ludCA8dXJsPl0gWy1TdFJvb3QgPOebruW9' +
+  'lT5dIFstUG9ydCAxODc2NV0gWy1Qcm94eSBodHRwOi8vLi4uXSBbLUluc3RhbGxEaXIgPOebruW9' +
+  'lT5dIFstUmVwb1VybCA85Zyw5Z2APl0gWy1VcGRhdGVdIFstVW5pbnN0YWxsXSBbLU5vbkludGVy' +
+  'YWN0aXZlXSIsIm1lbnVfb3B0NSI6IiAgNSkg5pu05paw5pys5o+S5Lu2IiwidmVyX3Vua25vd24i' +
+  'OiLmnKrnn6UiLCJwcmVzc19lbnRlcl9leGl0Ijoi5oyJ5Zue6L2m6ZSu5YWz6Zet56qX5Y+jLi4u' +
+  'IiwidXBkYXRlX3N0YXJ0IjoiPT09PT09PT09PT09PT09PSDmm7TmlrAgQW50aWdyYXZpdHkgVGF2' +
+  'ZXJuIFBsdWdpbiA9PT09PT09PT09PT09PT09IiwidXBkYXRlX2NoZWNraW5nIjoi5q2j5Zyo5qOA' +
+  '5p+l5pys5Zyw54mI5pys5LiO6L+c56iL5LuT5bqT5pyA5paw54mI5pysLi4uIiwidXBkYXRlX3Zl' +
+  'cl9sb2NhbCI6IuacrOWcsOS7k+W6k+eJiOacrO+8mnswfSIsInVwZGF0ZV92ZXJfZGVwbG95ZWQi' +
+  'OiLlvZPliY3lt7Lpg6jnvbLniYjmnKzvvJp2ezB9IiwidXBkYXRlX3Zlcl9yZW1vdGUiOiLku5Pl' +
+  'upPmnIDmlrDniYjmnKzvvJp7MH0iLCJ1cGRhdGVfdmVyX3JlbW90ZV9iZWhpbmQiOiLku5PlupPm' +
+  'nIDmlrDniYjmnKzvvJp7MH3vvIjokL3lkI4gezF9IOS4quaPkOS6pO+8iSIsInVwZGF0ZV9yZW1v' +
+  'dGVfdW5rbm93biI6IuacquiDveiOt+WPlui/nOeoi+S7k+W6k+acgOaWsOaPkOS6pOS/oeaBr++8' +
+  'iOe9kee7nOWPl+mZkOaIluacqumFjee9rui/nOerr+WIhuaUr++8ie+8jOWPr+mAieaLqeWfuuS6' +
+  'juacrOWcsOS7o+eggee7p+e7reWQjOatpeOAgiIsInVwZGF0ZV9hbHJlYWR5X2xhdGVzdCI6IuW9' +
+  'k+WJjeW3suaYr+acgOaWsOeJiOacrO+8mnswfSIsInVwZGF0ZV9jb25maXJtX25ldyI6IuajgOa1' +
+  'i+WIsOaWsOeJiOacrOaIluW+heWQjOatpeWPmOabtO+8jOaYr+WQpueri+WNs+abtOaWsO+8n1tZ' +
+  'L25dIiwidXBkYXRlX2NvbmZpcm1fZm9yY2UiOiLlvZPliY3lt7LmmK/mnIDmlrDniYjmnKzvvIzm' +
+  'mK/lkKbku43opoHlvLrliLbph43mlrDmnoTlu7rlubblkIzmraXvvJ9beS9OXSIsInVwZGF0ZV9j' +
+  'b25maXJtX29mZmxpbmUiOiLmnKrog73ov57mjqXov5znqIvku5PlupPmo4Dmn6Xmm7TmlrDvvIzm' +
+  'mK/lkKbln7rkuo7lvZPliY3mnKzlnLDku6PnoIHph43mlrDmnoTlu7rlubblkIzmraXvvJ9bWS9u' +
+  'XSIsInVwZGF0ZV9jYW5jZWxsZWQiOiLlt7Llj5bmtojmm7TmlrDvvIzmnKrlgZrku7vkvZXmlLnl' +
+  'iqjjgIIiLCJ1cGRhdGVfcmVwb19taXNzaW5nIjoi5pyq5qOA5rWL5Yiw5bey5a6J6KOF55qE5o+S' +
+  '5Lu25LuT5bqT55uu5b2V77yaezB944CC6K+35YWI6YCJ5oupIDEvMi8zIOWujOaIkOWuieijhe+8' +
+  'jOaIlumAmui/hyAtSW5zdGFsbERpciDmjIflrprlt7LmnInku5PlupPot6/lvoTjgIIiLCJ1cGRh' +
+  'dGVfZGVza3RvcF9zeW5jIjoi5qOA5rWL5YiwIEFudGlncmF2aXR5IOahjOmdouerr+mDqOe9su+8' +
+  'jOato+WcqOWQjOatpeaPkuS7tuS6p+eJqe+8iOS/neeVmeaXouaciemFjee9ruS4juS8muivnee7' +
+  'keWumu+8iS4uLiIsInVwZGF0ZV9kZXNrdG9wX29rIjoi5bey5a6M5oiQ5qGM6Z2i56uv5o+S5Lu2' +
+  '5LiO5omY566h6YWS6aaG5Lqn54mp5pu05paw44CC5aaC5qGM6Z2i56uv5q2j5Zyo6L+Q6KGM77yM' +
+  '6K+35Zyo5o+S5Lu26aG15YWz6Zet5YaN5byA5ZCv5LiA5qyh5o+S5Lu25Lul5Yqg6L295paw54mI' +
+  'IExhdW5jaGVy44CCIiwidXBkYXRlX21hbmFnZWRfc3luYyI6IuajgOa1i+WIsOeLrOeri+aJmOeu' +
+  'oSBTaWxseVRhdmVybu+8jOato+WcqOWQjOatpeacgOaWsOaPkuS7tuS6p+eJqe+8iOS4jeaUueWK' +
+  'qOerr+WPo+S4juWtmOaho++8iS4uLiIsInVwZGF0ZV9tYW5hZ2VkX29rIjoi5bey5a6M5oiQ54us' +
+  '56uL5omY566hIFNpbGx5VGF2ZXJuIOaPkuS7tuabtOaWsOOAguWmgumFkummhuato+WcqOi/kOih' +
+  'jO+8jOivt+WFs+mXreaXp+eql+WPo+WQjumHjeaWsOWPjOWHu+OAjOWQr+WKqOmFkummhi5iYXTj' +
+  'gI3jgIIiLCJ1cGRhdGVfZXh0X3N5bmMiOiLmo4DmtYvliLDlt7LmjqXlhaXnmoTnjrDmnIkgU2ls' +
+  'bHlUYXZlcm7vvIzmraPlnKjlkIzmraXmnIDmlrDmj5Lku7bkuqfnianvvJp7MH0iLCJ1cGRhdGVf' +
+  'ZXh0X29rIjoi5bey5a6M5oiQ546w5pyJIFNpbGx5VGF2ZXJuIOaPkuS7tuabtOaWsO+8mnswfe+8' +
+  'iOivt+mHjeWQr+ivpemFkummhuS9v+WFtueUn+aViO+8ieOAgiIsInVwZGF0ZV9leHRfbWlzc2lu' +
+  'ZyI6Iui3s+i/h+W3suS4jeWtmOWcqOeahOWklumDqOmFkummhui3r+W+hO+8mnswfSIsInVwZGF0' +
+  'ZV9ub190YXJnZXQiOiLmj5Lku7bku5PlupPku6PnoIHlt7LlrozmiJDmi4nlj5bkuI7nvJbor5Hv' +
+  'vIzkvYbmnKrmo4DmtYvliLDlt7Lpg6jnvbLnm67moIfvvJvlpoLpnIDpg6jnvbLor7fph43mlrDo' +
+  'v5DooYzohJrmnKzpgInmi6kgMS8yLzPjgIIiLCJ1cGRhdGVfZG9uZSI6Ij09PT09PT09PT09PT09' +
+  'PT0g5o+S5Lu25pu05paw5oiQ5YqfID09PT09PT09PT09PT09PT0iLCJ1cGRhdGVfdmVyX3Jlc3Vs' +
+  'dCI6IuabtOaWsOaIkOWKn++8geeJiOacrO+8mnswfSAtPiB7MX3vvIjlvZPliY3ov5DooYzniYjm' +
+  'nKzvvJp7MX3vvIkiLCJ1cGRhdGVfdmVyX3Jlc3VsdF9zYW1lIjoi5ZCM5q2l5a6M5oiQ77yB5b2T' +
+  '5YmN54mI5pys77yaezB9IiwibWVudV9vcHQ2IjoiICA2KSDljbjovb3mnKzmj5Lku7YiLCJiYXRf' +
+  'bmFtZV9ub2RlIjoi5ZCv5Yqo6L+c56uv6IqC54K5LmJhdCIsImJhdF9ub2RlX3N0YXJ0aW5nIjoi' +
+  'W0FudGlncmF2aXR5IFRhdmVybl0g5q2j5Zyo5ZCv5YqoIFJlbW90ZSBBQ1AgTm9kZe+8jOivt+S/' +
+  'neaMgeacrOeql+WPo+W8gOWQry4uLiIsIm5vZGVfdGl0bGUiOiI9PSBBbnRpZ3Jhdml0eSBUYXZl' +
+  'cm4gUmVtb3RlIEFDUCBOb2RlIChXaW5kb3dzIOS4gOmUrumDqOe9sikgPT0iLCJub2RlX25ldF90' +
+  'aXRsZSI6Ij09IOaZuuiDvee9kee7nOajgOa1i++8iFJlbW90ZSBBQ1AgTm9kZSDnu4TnvZHmlrnl' +
+  'vI/vvIkgPT0iLCJub2RlX25ldF92cG5fZGV0ZWN0ZWQiOiLmo4DmtYvliLAgTWVzaCBWUE4gLyBU' +
+  'YWlsc2NhbGUgSVDvvJp7MH0iLCJub2RlX25ldF9sYW5fZGV0ZWN0ZWQiOiLmo4DmtYvliLDlsYDl' +
+  'n5/nvZEgSVDvvJp7MH0iLCJub2RlX25ldF9vcHQxX3JlYyI6IiAgMSkgTWVzaCBWUE4gLyBUYWls' +
+  'c2NhbGUg56eB572R55u06L+e77yI5o6o6I2Q77yM6Zu25YWs572R5pq06Zyy77yJIiwibm9kZV9u' +
+  'ZXRfb3B0MSI6IiAgMSkgTWVzaCBWUE4gLyBUYWlsc2NhbGUg56eB572R55u06L+eIiwibm9kZV9u' +
+  'ZXRfb3B0Ml9yZWMiOiIgIDIpIOWxgOWfn+e9keebtOi/nu+8iExBTiAwLjAuMC4w77yM5o6o6I2Q' +
+  '77yJIiwibm9kZV9uZXRfb3B0MiI6IiAgMikg5bGA5Z+f572R55u06L+e77yITEFOIDAuMC4wLjDv' +
+  'vIkiLCJub2RlX25ldF9vcHQzIjoiICAzKSDlhaznvZHoh6rnrb4gSFRUUFMg55u06L+e77yI6Zu2' +
+  '5Z+f5ZCNL+mbtuWPjeS7o++8jOiHquWKqOeUn+aIkCBFQ0RTQSBQLTI1NiDor4HkuabvvIkiLCJu' +
+  'b2RlX25ldF9vcHQ0IjoiICA0KSDlt7LmnInlj43lkJHku6PnkIYgLyBTU0gg6Zqn6YGT77yI5LuF' +
+  '55uR5ZCsIDEyNy4wLjAuMe+8iSIsIm5vZGVfbmV0X3Byb21wdCI6Iuivt+mAieaLqee7hOe9keaW' +
+  'ueW8jyBbMS8yLzMvNO+8jOm7mOiupCB7MH1dIiwibm9kZV9uZXRfaW52YWxpZCI6Iumdnuazlee7' +
+  'hOe9kemAieaLqe+8mnswfSIsIm5vZGVfdnBuX21pc3NpbmciOiLmnKrmo4DmtYvliLAgVGFpbHNj' +
+  'YWxlIC8gV2lyZUd1YXJkIC8gWmVyb1RpZXIgLyBFYXN5VGllciAvIE5lYnVsYSDomZrmi5/nvZHl' +
+  'jaEgSVDvvIzor7fmlLnnlKggbGFuL3B1YmxpYy9wcm94eeOAgiIsIm5vZGVfcHViX2lwX3Byb21w' +
+  'dCI6Iuivt+i+k+WFpeWFrOe9kSBJUO+8iOeUqOS6juWGmeWFpeiHquetviBIVFRQUyDor4HkuaYg' +
+  'U0FO77yJIiwibm9kZV9jZXJ0X29rIjoi5bey55Sf5oiQ5YaF572uIEVDRFNBIFAtMjU2IEhUVFBT' +
+  'IOivgeS5pu+8mnswfSIsIm5vZGVfY2VydF9lcnIiOiLnlJ/miJDoh6rnrb4gSFRUUFMg6K+B5Lmm' +
+  '5aSx6LSl77yM6K+35a6J6KOFIE9wZW5TU0wg5oiW5qOA5p+lIFBvd2VyU2hlbGwg546v5aKD44CC' +
+  'Iiwibm9kZV9sb2dpbl9wcm9tcHQiOiLmmK/lkKbnjrDlnKjlnKjmnKzmnLrnu4jnq6/miafooYwg' +
+  'YWd5IGFjcCAtLWxvZ2luIOeZu+W9lSBHb29nbGUg6LSm5Y+377yf77yI5Zue6L2m6buY6K6k77ya' +
+  '5ZCm77yM6YWN5a+55ZCO5Zyo6YWS6aaG5o6n5Yi25Y+w54K544CM572R6aG155m75b2V44CN5pu0' +
+  '5pa55L6/77yb5aaC5pyJ5a6J5YWo6aG+6JmR5oOz5Zyo57uI56uv55m75b2V6K+36L6T5YWlIHnv' +
+  'vIkiLCJub2RlX2Z3X3Byb21wdCI6IuaYr+WQpuS4uuerr+WPoyB7MH0g5re75YqgIFdpbmRvd3Mg' +
+  '6Ziy54Gr5aKZ5pS+6KGM6KeE5YiZ77yI6ZyA566h55CG5ZGY5p2D6ZmQ77yJ77yf77yI5Zue6L2m' +
+  '6buY6K6k77ya5piv77yM6L6T5YWlIG4g6Lez6L+H77yJIiwibm9kZV9md19vayI6IuW3sua3u+WK' +
+  'oOmYsueBq+WimeWFpeermeinhOWIme+8iOerr+WPoyB7MH3vvInjgIIiLCJub2RlX2Z3X3NraXAi' +
+  'OiLmnKrog73oh6rliqjmt7vliqDpmLLngavlopnop4TliJnvvIzlpoLlsYDln5/nvZHml6Dms5Xo' +
+  'v57pgJror7fmiYvliqjmlL7ooYznq6/lj6MgezB944CCIiwibm9kZV9wYWlyX29rIjoi5LiA6ZSu' +
+  '6YWN5a+55Liy77yI5LuF5Zyo5b2T5YmN5o6n5Yi25Y+w5pi+56S677yM5LiN5Lya5YaZ5YWl5pel' +
+  '5b+X5paH5Lu277yJ77yaIiwibm9kZV9wYWlyX2hpbnQiOiLor7flpI3liLbmlbTooYwgYWd5LW5v' +
+  'ZGU6Ly92MS8uLi7vvIznspjotLTliLAgU2lsbHlUYXZlcm7jgIzpq5jnuqforr7nva4gLT4g5re7' +
+  '5Yqg6IqC54K5IC0+IOeymOi0tOS4gOmUrumFjeWvueS4suOAjeOAgiIsIm5vZGVfcGFpcl9wcm94' +
+  'eV9oaW50Ijoi5Y+N5LujIC8gU1NIIOmap+mBk+aPkOekuu+8muWcqCBTaWxseVRhdmVybiDnspjo' +
+  'tLTmraTphY3lr7nkuLLlkI7vvIzlsIborr/pl67lnLDlnYDmlLnkuLrmgqjnmoQgaHR0cHM6Ly88' +
+  '5Z+f5ZCNPiDmiJbovazlj5Hnq6/lj6PjgIIiLCJub2RlX3VwZGF0ZV9vayI6IlJlbW90ZSBBQ1Ag' +
+  'Tm9kZSDmm7TmlrDlrozmiJDvvIjlt7Lkv53nlZnoioLngrnlr4bpkqXjgIHor4HkuabkuI7phY3n' +
+  'va7vvInjgIIiLCJub2RlX3VuaW5zdF9vayI6IlJlbW90ZSBBQ1AgTm9kZSDljbjovb3lrozmiJDv' +
+  'vIjlt7Lkv53nlZkgTm9kZS5qc+OAgUdpdOOAgWFneSDlh63mja7kuI7oioLngrnmlbDmja7vvInj' +
+  'gIIiLCJub2RlX3N0YXJ0X2JhdF9oaW50Ijoi5YGc5q2i5ZCO5Y+w6IqC54K577ya5Y+M5Ye744CM' +
+  '5YGc5q2i6L+c56uv6IqC54K5LmJhdOOAjeOAgumHjeaWsOWQr+WKqO+8muWBnOatouWQjuWPjOWH' +
+  'u+OAjOWQr+WKqOi/nOerr+iKgueCuS5iYXTjgI3jgIIiLCJub2RlX3BvcnRfcHJvbXB0Ijoi6K+3' +
+  '6L6T5YWl6L+c56uv6IqC54K555uR5ZCs56uv5Y+j77yIMTAyNC02NTUzNe+8jOWbnui9pum7mOiu' +
+  'pO+8mjE4NzY377yJIiwibm9kZV9ib290X3Byb21wdCI6IuaYr+WQpuiuqei/nOerr+iKgueCueW8' +
+  'gOacuuWQjuWcqOW9k+WJjeeUqOaIt+eZu+W9leaXtuiHquWKqOWQjuWPsOWQr+WKqO+8n++8iOWb' +
+  'nui9pum7mOiupO+8muaYr++8jOi+k+WFpSBuIOS7heacrOasoeWQr+WKqOS4jeiuvuW8gOacuuiH' +
+  'quWQr++8iSIsIm5vZGVfYm9vdF9oaW50Ijoi5Y+W5raI5byA5py66Ieq5ZCv77ya5Yig6Zmk5ZCv' +
+  '5Yqo6aG5IHswfSIsIm5vZGVfY29tbWFuZHMiOiLlnKggUG93ZXJTaGVsbCDkuK3ph43mlrDmn6Xn' +
+  'nIvphY3lr7nkuLLvvJp7MH0gLVBhaXJ7MX3jgILljbjovb3oioLngrnvvJp7MH0gLU5vZGVVbmlu' +
+  'c3RhbGx7MX0iLCJub2RlX3N0YXJ0ZWQiOiLov5znq6/oioLngrnlt7LlnKjlkI7lj7DlkK/liqjv' +
+  'vIjnq6/lj6MgezB977yJ44CCIiwibm9kZV9mYWlsZWQiOiLov5znq6/oioLngrnmnKrog73lkK/l' +
+  'iqjvvIzor7flj4zlh7vjgIzlkK/liqjov5znq6/oioLngrkuYmF044CN5p+l55yL6ZSZ6K+v44CC' +
+  'Iiwibm9kZV9wYWlyX2ZhaWxlZCI6IuaXoOazleeUn+aIkOmFjeWvueS4su+8jOivt+ajgOafpeiK' +
+  'gueCueWuieijheebruW9leWSjOmFjee9ruOAgiIsIm5vZGVfcGFpcl9jb3B5Ijoi5bey6Ieq5Yqo' +
+  '5aSN5Yi25Yiw5Ymq6LS05p2/77yM5Lmf5Y+v5LuO5LiK5pa55omL5Yqo5aSN5Yi2Iiwibm9kZV9w' +
+  'YWlyX3dhaXQiOiLphY3lr7nkuLLlt7LmmL7npLrlnKjkuIrmlrnjgILlpI3liLblrozmr5XlkI7o' +
+  'r7fnm7TmjqXngrnlh7vnqpflj6Plj7PkuIrop5LlhbPpl63vvIzmiJbovpPlhaUgZXhpdCDlkI7l' +
+  'm57ovabpgIDlh7oiLCJiYXRfc3RvcF9ub2RlIjoi5YGc5q2i6L+c56uv6IqC54K5LmJhdCIsIm5v' +
+  'ZGVfYWNjZWxlcmF0b3IiOiLliqDpgJ/lmagiLCJub2RlX2xhbl9wcm9tcHQiOiLmnKzmnLrlsYDl' +
+  'n5/nvZEgSVDvvJp7MH3vvIjnm7TmjqXlm57ovabnoa7orqTvvJvoi6XmnKzmnLrlpJrnvZHljaHm' +
+  'iJbmo4DmtYvkuI3lh4bvvIzlj6/mlLnloavmnKzmnLrlhbbku5bnvZHljaEgSVDvvIkiLCJub2Rl' +
+  'X2xhbl9taXNzaW5nIjoi6K+36L6T5YWl5bGA5Z+f572RIElQdjQg5Zyw5Z2AIiwibm9kZV9idWls' +
+  'ZCI6Iuato+WcqOaehOW7uui/nOerr+iKgueCueKApiIsIm5vZGVfc3ViX3RpdGxlIjoi5qOA5rWL' +
+  '5Yiw5pys5py65bey6YOo572y6L+c56uv6L+Q6KGM6IqC54K577yIYWd5LXRhdmVybi1ub2Rl77yJ' +
+  '77yM6K+36YCJ5oup5pON5L2c77yaIiwibm9kZV9zdWJfMSI6IiAgMSkg5pu05paw546w5pyJ6L+c' +
+  '56uv6IqC54K577yI5L+d55WZ5a+G6ZKl44CB6K+B5Lmm5LiO56uv5Y+j77yM5p6B6YCf57yW6K+R' +
+  '6YeN5ZCv77yM5o6o6I2Q77yJIiwibm9kZV9zdWJfMiI6IiAgMikg6YeN5paw6YWN572u5bm26KaG' +
+  '55uW6YOo572y77yI5L+u5pS556uv5Y+jIC8g57uE572R5pa55byPIC8g5byA5py66Ieq5ZCv77yJ' +
+  'Iiwibm9kZV9zdWJfMyI6IiAgMykg6YeN5paw5p+l55yL5LiA6ZSu6YWN5a+55LiyIiwibm9kZV9z' +
+  'dWJfNCI6IiAgNCkg5Y246L296L+c56uv6IqC54K5Iiwibm9kZV9zdWJfcHJvbXB0Ijoi6K+36L6T' +
+  '5YWlIDEvMi8zLzQgW+m7mOiupCAxXSIsIm5vZGVfc3ViX2ludmFsaWQiOiLpnZ7ms5XpgInmi6nv' +
+  'vJp7MH3vvIjor7fovpPlhaUgMeOAgTLjgIEzIOaIliA077yJIiwibm9kZV9wb3J0X3NlbGYiOiLm' +
+  'o4DmtYvliLDmnKzmnLrlt7LmnInov5znq6/oioLngrnmraPlnKjkvb/nlKjnq6/lj6MgezB977yM' +
+  '57un57ut5bCG6Ieq5Yqo6YeN5ZCv5o6l566h6K+l56uv5Y+jIiwibm9kZV9wb3J0X2NvbmZsaWN0' +
+  'X293bmVyIjoi56uv5Y+jIHswfSDlt7LooqvljaDnlKjvvIjljaDnlKjov5vnqIvvvJp7MX3vvInv' +
+  'vIzor7fmm7TmjaLlhbbku5bnq6/lj6Plj7fjgIIiLCJub2RlX3VwZGF0ZV9yb3V0ZWQiOiLmo4Dm' +
+  'tYvliLDlvZPliY3kuLvmnLrku4Xpg6jnvbLkuobov5znq6/ov5DooYzoioLngrnvvIjmnKrlrono' +
+  'o4UgU2lsbHlUYXZlcm4g5qGl5o6l5o+S5Lu277yJ77yM6Ieq5Yqo5YiH5o2i5Li66L+c56uv6IqC' +
+  '54K55p6B6YCf5pu05pawLi4uIiwibm9kZV9zdW1tYXJ5X2Jhbm5lciI6IiAg6YeN6KaB5L+h5oGv' +
+  '77ya5LiA6ZSu6YWN5a+55Liy5LiO5bi455So566h55CG5ZG95LukICAiLCJub2RlX2J1aWxkX21p' +
+  'c3NpbmciOiLmnKrmib7liLDov5znq6/oioLngrnnvJbor5HkuqfnianvvIh7MH3vvInvvIzku5Pl' +
+  'upPnm67lvZXlj6/og73lt7Lov4fmnJ/miJbmnoTlu7rmnKrnlJ/miJDovpPlh7rvvIzor7fmo4Dm' +
+  'n6Xku6PnoIHlkI7ph43or5XjgIIiLCJub2RlX2ZhaWxlZF9kZXRhaWwiOiLov5znq6/oioLngrnm' +
+  'nKrog73lkK/liqjvvIzplJnor6/mkZjopoHvvJp7MH0ifQ=='
 )
 $script:M = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($script:AgyZhB64)) | ConvertFrom-Json
 
@@ -704,14 +797,28 @@ function Invoke-AgyTavernUninstall {
   Write-Step $script:M.uninst_start
   $removedAny = $false
 
+  # 0. Stop any running Remote ACP Node and clean up its launchers & startup entries (keeps .agy-tavern-node data).
+  try {
+    Stop-RemoteNode -RepoDir $InstallDir
+  } catch {
+  }
+  foreach ($startupFile in @((Get-NodeStartupPath), (Get-LegacyNodeStartupPath))) {
+    if (Remove-PathIfPresent -TargetPath $startupFile) { $removedAny = $true }
+  }
+
   # 1. Remove Antigravity global plugin dir (never touches other plugins or ~/.gemini config).
   if (Remove-PathIfPresent -TargetPath (Get-GlobalPluginDir)) { $removedAny = $true }
 
-  # 2. Remove Desktop shortcut bats created by this installer.
-  $desktopDir = [Environment]::GetFolderPath('Desktop')
+  # 2. Remove Desktop & repo shortcut bats created by this installer (including Remote Node bats).
+  $desktopDir = Get-NodeDesktopDir
   if ($desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
-    foreach ($batName in @($script:M.bat_name_desktop, $script:M.bat_name_cli)) {
+    foreach ($batName in @($script:M.bat_name_desktop, $script:M.bat_name_cli, $script:M.bat_name_node, $script:M.bat_stop_node)) {
       if (Remove-PathIfPresent -TargetPath (Join-Path $desktopDir $batName)) { $removedAny = $true }
+    }
+  }
+  if ($InstallDir -and (Test-Path -LiteralPath $InstallDir -PathType Container)) {
+    foreach ($batName in @($script:M.bat_name_node, $script:M.bat_stop_node)) {
+      if (Remove-PathIfPresent -TargetPath (Join-Path $InstallDir $batName)) { $removedAny = $true }
     }
   }
 
@@ -991,6 +1098,31 @@ function Wait-ForExitConfirm {
   }
 }
 
+function Test-ExistingStBridge {
+  if (Test-Path -LiteralPath (Get-GlobalPluginDir) -PathType Container) { return $true }
+  if (Test-Path -LiteralPath (Join-Path (Get-ManagedPluginDataDir) 'sillytavern') -PathType Container) { return $true }
+  $regFile = Get-ExternalRegistryFile
+  if (Test-Path -LiteralPath $regFile -PathType Leaf) {
+    $rawReg = [System.IO.File]::ReadAllText($regFile, [System.Text.Encoding]::UTF8).Trim()
+    if ($rawReg) { return $true }
+  }
+  return $false
+}
+
+function Test-ExistingRemoteNode {
+  param([string]$InstallDir = '')
+  $cfgName = 'node-config' + '.json'
+  if (Test-Path -LiteralPath (Join-Path (Get-NodeDataDir) $cfgName) -PathType Leaf) { return $true }
+  if ($InstallDir -and (Test-Path -LiteralPath (Join-Path $InstallDir $script:M.bat_name_node) -PathType Leaf)) { return $true }
+  try {
+    foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction SilentlyContinue)) {
+      if ($proc.CommandLine -and $proc.CommandLine -match 'dist\\remote-node\\index\.mjs') { return $true }
+    }
+  } catch {
+  }
+  return $false
+}
+
 function Invoke-AgyTavernUpdate {
   param(
     [string]$ExplicitInstallDir = '',
@@ -998,6 +1130,21 @@ function Invoke-AgyTavernUpdate {
     [string]$ExplicitStRoot = '',
     [bool]$NonInteractiveFlag = $false
   )
+  $candidateDir = if ($ExplicitInstallDir) { $ExplicitInstallDir } else { $DefaultInstallDir }
+  if (-not (Test-ExistingStBridge) -and (Test-ExistingRemoteNode -InstallDir $candidateDir)) {
+    Write-Host ''
+    Write-Step $script:M.node_update_routed
+    $repoDir = Resolve-UpdateRepoDir -ExplicitInstallDir $ExplicitInstallDir -DefaultInstallDir $DefaultInstallDir
+    if (-not $repoDir) { $repoDir = $candidateDir }
+    Ensure-NodeJs
+    Ensure-Git
+    if (Test-Path -LiteralPath (Join-Path $repoDir '.git')) {
+      try { & git.exe -C $repoDir pull --ff-only } catch {}
+    }
+    Build-RemoteNode -InstallDir $repoDir
+    Write-Ok $script:M.node_update_ok
+    return
+  }
   Write-Host ''
   Write-Step $script:M.update_start
 
@@ -1294,6 +1441,589 @@ function Write-ManagedPathsSummary {
   Write-Host (Format-Msg $script:M.path_st_data @($stData))
 }
 
+function Get-NodeDataDir {
+  if ($env:AGY_REMOTE_NODE_DATA_DIR) { return $env:AGY_REMOTE_NODE_DATA_DIR }
+  return (Join-Path $env:USERPROFILE '.agy-tavern-node')
+}
+
+function Get-NodeVpnIp {
+  param($Adapters = $null)
+  if ($null -eq $Adapters) {
+    try {
+      $tsCmd = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+      if (-not $tsCmd) { $tsCmd = Get-Command tailscale -ErrorAction SilentlyContinue }
+      if ($tsCmd) {
+        $tsOut = (& $tsCmd.Source ip -4 2>$null | Select-Object -First 1)
+        if ($tsOut) {
+          $tsTrim = $tsOut.Trim()
+          if ($tsTrim -match '^\d+\.\d+\.\d+\.\d+$') { return $tsTrim }
+        }
+      }
+    } catch {
+    }
+  }
+
+  try {
+    $nics = if ($null -ne $Adapters) { $Adapters } else { [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() }
+    $exclude = '^uu$|uu\b|wintun|tap-windows|clash|mihomo|sing-box|meta|leigod|netch|radmin|hamachi|vethernet|wsl|docker|hyper-v|vmware|virtualbox|vbox|virtual|' + $script:M.node_accelerator
+    foreach ($nic in $nics) {
+      if ([string]$nic.OperationalStatus -ne 'Up') { continue }
+      if ($nic.Name -match $exclude -or $nic.Description -match $exclude) { continue }
+      $name = ($nic.Name + ' ' + $nic.Description).ToLowerInvariant()
+      if ($name -notmatch 'tailscale|wireguard|zerotier|easytier|nebula|headscale') { continue }
+      foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+        if ([string]$ua.Address.AddressFamily -eq 'InterNetwork') {
+          $ip = $ua.Address.ToString()
+          if ($ip -notmatch '^127\.') { return $ip }
+        }
+      }
+    }
+  } catch {
+  }
+  return ''
+}
+
+function Get-NodeLanIp {
+  param($Adapters = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())
+  $metrics = @{}
+  try {
+    $routes = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop |
+      Sort-Object { [int64]$_.RouteMetric + [int64]$_.InterfaceMetric }
+    foreach ($route in $routes) {
+      $index = [int]$route.InterfaceIndex
+      if (-not $metrics.ContainsKey($index)) {
+        $metrics[$index] = [int64]$route.RouteMetric + [int64]$route.InterfaceMetric
+      }
+    }
+  } catch {
+    # NetTCPIP can be unavailable.
+  }
+
+  $exclude = 'tailscale|wireguard|zerotier|vethernet|wsl|docker|hyper-v|vmware|virtualbox|vbox|wintun|tap-windows|clash|mihomo|sing-box|meta|radmin|hamachi|netch|leigod|^uu$|uu\b|virtual|' + $script:M.node_accelerator
+  $candidates = foreach ($nic in $Adapters) {
+    if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+    if ($nic.Name -match $exclude -or $nic.Description -match $exclude) { continue }
+    try {
+      $props = $nic.GetIPProperties()
+      $index = [int]$props.GetIPv4Properties().Index
+      $metric = if ($metrics.ContainsKey($index)) { $metrics[$index] } else { [int64]::MaxValue }
+      $physical = $nic.NetworkInterfaceType -in @('Ethernet', 'Wireless80211', 'GigabitEthernet', 'FastEthernetT', 'FastEthernetFx')
+      $gateway = $props.GatewayAddresses.Count -gt 0 -and @($props.GatewayAddresses | Where-Object {
+        $_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.ToString() -ne '0.0.0.0'
+      }).Count -gt 0
+      foreach ($ua in $props.UnicastAddresses) {
+        if ($ua.Address.AddressFamily -ne 'InterNetwork') { continue }
+        $ip = $ua.Address.ToString()
+        if ($ip -match '^(127|169\.254|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.') { continue }
+        [pscustomobject]@{
+          IP = $ip
+          Metric = $metric
+          Secondary = -not ($physical -and $gateway)
+          OtherSubnet = $ip -notmatch '^192\.168\.'
+        }
+      }
+    } catch {
+      # Ignore an adapter that disappeared or has no IPv4 properties.
+    }
+  }
+  $best = $candidates | Sort-Object Metric, Secondary, OtherSubnet | Select-Object -First 1
+  return [string]$best.IP
+}
+
+function Read-NodeLanIp {
+  param([string]$Detected)
+  $prompt = if ($Detected) { Format-Msg $script:M.node_lan_prompt @($Detected) } else { $script:M.node_lan_missing }
+  while ($true) {
+    $value = (Read-Host $prompt).Trim()
+    if (-not $value -and $Detected) { return $Detected }
+    $address = $null
+    if ($value -match '^\d{1,3}(\.\d{1,3}){3}$' -and [ipaddress]::TryParse($value, [ref]$address)) {
+      return $address.ToString()
+    }
+    Write-WarnLine $script:M.node_lan_missing
+  }
+}
+
+function Get-PortListenerInfo {
+  param([int]$Port)
+  $pids = New-Object System.Collections.Generic.HashSet[int]
+  try {
+    foreach ($conn in (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop)) {
+      if ($conn.OwningProcess -gt 0) { [void]$pids.Add([int]$conn.OwningProcess) }
+    }
+  } catch {
+    try {
+      foreach ($line in (& netstat.exe -ano -p tcp 2>$null)) {
+        if ($line -match (':' + $Port + '\s+\S+\s+LISTENING\s+(\d+)\s*$')) {
+          [void]$pids.Add([int]$Matches[1])
+        }
+      }
+    } catch {
+    }
+  }
+  if ($pids.Count -eq 0) {
+    return @{ OwnNodeOnly = $false; OwnerName = '' }
+  }
+  $allOwnNode = $true
+  $otherOwner = ''
+  $firstOwner = ''
+  foreach ($ownerPid in $pids) {
+    $procName = ''
+    $cmdLine = ''
+    try {
+      $p = Get-Process -Id $ownerPid -ErrorAction Stop
+      $procName = $p.ProcessName
+    } catch {
+    }
+    if ($procName -and -not $firstOwner) { $firstOwner = $procName }
+    try {
+      $cim = Get-CimInstance Win32_Process -Filter ("ProcessId = " + $ownerPid) -ErrorAction Stop
+      if ($cim) {
+        if (-not $procName -and $cim.Name) { $procName = $cim.Name }
+        $cmdLine = [string]$cim.CommandLine
+      }
+    } catch {
+    }
+    $isOwn = ($procName -match '^(?i)node(\.exe)?$') -and ($cmdLine -match 'dist\\remote-node\\index\.mjs')
+    if (-not $isOwn) {
+      $allOwnNode = $false
+      if ($procName -and -not $otherOwner) { $otherOwner = $procName }
+    }
+  }
+  return @{
+    OwnNodeOnly = $allOwnNode
+    OwnerName = if ($otherOwner) { $otherOwner } else { $firstOwner }
+  }
+}
+
+function Read-NodePort {
+  while ($true) {
+    $value = (Read-Host $script:M.node_port_prompt).Trim()
+    if (-not $value) { $value = '18767' }
+    $number = 0
+    if ($value -notmatch '^\d+$' -or -not [int]::TryParse($value, [ref]$number) -or $number -lt 1 -or $number -gt 65535) {
+      Write-WarnLine (Format-Msg $script:M.port_err @($value))
+    } elseif (Test-PortInUse -Port $number) {
+      $listenerInfo = Get-PortListenerInfo -Port $number
+      if ($listenerInfo.OwnNodeOnly) {
+        Write-Step (Format-Msg $script:M.node_port_self @($number))
+        return $number
+      } elseif ($listenerInfo.OwnerName) {
+        Write-WarnLine (Format-Msg $script:M.node_port_conflict_owner @($number, $listenerInfo.OwnerName))
+      } else {
+        Write-WarnLine (Format-Msg $script:M.port_conflict @($number))
+      }
+    } else {
+      return $number
+    }
+  }
+}
+
+function Get-NodePublicIp {
+  param([string]$PresetIp = '')
+  if ($PresetIp) { return $PresetIp.Trim() }
+  foreach ($url in @('https://api.ipify.org', 'https://ifconfig.me/ip')) {
+    try {
+      $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 4
+      $val = ([string]$resp.Content).Trim()
+      if ($val -match '^\d+\.\d+\.\d+\.\d+$') { return $val }
+    } catch {
+    }
+  }
+  return ''
+}
+
+function Find-OpenSslExe {
+  $cmd = Get-Command openssl.exe -ErrorAction SilentlyContinue
+  if (-not $cmd) { $cmd = Get-Command openssl -ErrorAction SilentlyContinue }
+  if ($cmd -and $cmd.Source) { return $cmd.Source }
+  foreach ($cand in @(
+    (Join-Path $env:ProgramFiles 'Git\usr\bin\openssl.exe'),
+    (Join-Path $env:ProgramFiles 'Git\mingw64\bin\openssl.exe'),
+    (Join-Path ${env:ProgramFiles(x86)} 'Git\usr\bin\openssl.exe')
+  )) {
+    if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) { return $cand }
+  }
+  return ''
+}
+
+function New-NodeSelfSignedCert {
+  param([string]$SanIp)
+  $nodeData = Get-NodeDataDir
+  $tlsDir = Join-Path $nodeData 'tls'
+  if (-not (Test-Path -LiteralPath $tlsDir)) {
+    New-Item -ItemType Directory -Path $tlsDir -Force | Out-Null
+  }
+  $certPath = Join-Path $tlsDir 'cert.pem'
+  $keyPath = Join-Path $tlsDir 'key.pem'
+
+  $openssl = Find-OpenSslExe
+  if ($openssl) {
+    $cnfPath = Join-Path $tlsDir 'openssl-node.cnf'
+    try {
+      $cnfLines = @(
+        '[req]',
+        'distinguished_name = req_dn',
+        'x509_extensions = v3_ca',
+        'prompt = no',
+        '',
+        '[req_dn]',
+        'CN = agy-tavern-node',
+        '',
+        '[v3_ca]',
+        "subjectAltName = IP:$SanIp",
+        'basicConstraints = critical,CA:TRUE',
+        'keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign'
+      )
+      $utf8NoBomCnf = New-Object System.Text.UTF8Encoding($false)
+      [System.IO.File]::WriteAllText($cnfPath, ($cnfLines -join "`n") + "`n", $utf8NoBomCnf)
+      & $openssl ecparam -name prime256v1 -genkey -noout -out $keyPath 2>$null
+      if ($LASTEXITCODE -eq 0) {
+        & $openssl req -new -x509 -sha256 -key $keyPath -out $certPath -days 3650 `
+          -config $cnfPath 2>$null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $certPath) -and (Test-Path -LiteralPath $keyPath)) {
+          Write-Ok (Format-Msg $script:M.node_cert_ok @($certPath))
+          return @{ CertPath = $certPath; KeyPath = $keyPath }
+        }
+      }
+    } finally {
+      Remove-Item -LiteralPath $cnfPath -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  try {
+    $cert = New-SelfSignedCertificate -DnsName 'agy-tavern-node' -CertStoreLocation 'Cert:\CurrentUser\My' `
+      -KeyAlgorithm ECDSA_nistP256 -KeyExportPolicy Exportable -HashAlgorithm SHA256 `
+      -NotAfter (Get-Date).AddYears(10) `
+      -TextExtension @("2.5.29.17={text}ipaddress=$SanIp", "2.5.29.19={text}ca=true", "2.5.29.15={text}digitalSignature,keyEncipherment,keyCertSign")
+    if ($cert) {
+      $certBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+      $certB64 = [System.Convert]::ToBase64String($certBytes, [System.Base64FormattingOptions]::InsertLineBreaks)
+      $certPem = "-----BEGIN CERTIFICATE-----`n$certB64`n-----END CERTIFICATE-----`n"
+      $ecdsa = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPrivateKey($cert)
+      $keyBytes = $ecdsa.ExportPkcs8PrivateKey()
+      $keyB64 = [System.Convert]::ToBase64String($keyBytes, [System.Base64FormattingOptions]::InsertLineBreaks)
+      $keyPem = "-----BEGIN PRIVATE KEY-----`n$keyB64`n-----END PRIVATE KEY-----`n"
+      $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+      [System.IO.File]::WriteAllText($certPath, $certPem, $utf8NoBom)
+      [System.IO.File]::WriteAllText($keyPath, $keyPem, $utf8NoBom)
+      Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -Force -ErrorAction SilentlyContinue
+      Write-Ok (Format-Msg $script:M.node_cert_ok @($certPath))
+      return @{ CertPath = $certPath; KeyPath = $keyPath }
+    }
+  } catch {
+  }
+
+  throw $script:M.node_cert_err
+}
+
+function Confirm-NodeOption {
+  param([string]$Prompt, [bool]$DefaultYes = $true)
+  do {
+    $answer = (Read-Host $Prompt).Trim()
+  } until ($answer -in @('', 'y', 'yes', 'n', 'no'))
+  if (-not $answer) { return $DefaultYes }
+  return $answer -in @('y', 'yes')
+}
+
+function Get-NodeStartupPath {
+  return Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\AgyTavernRemoteNode.cmd'
+}
+
+function Get-LegacyNodeStartupPath {
+  return Join-Path $env:APPDATA ('Microsoft\Windows\Start Menu\Programs\Startup\AgyTavernRemoteNode.' + 'vbs')
+}
+
+function Set-NodeStartup {
+  param([string]$CommandLine, [string]$RepoDir, [bool]$Interactive)
+  if (-not $Interactive) { return }
+  $startup = Get-NodeStartupPath
+  $legacy = Get-LegacyNodeStartupPath
+  if (Test-Path -LiteralPath $legacy) {
+    Remove-Item -LiteralPath $legacy -Force -ErrorAction SilentlyContinue
+  }
+  if (Confirm-NodeOption $script:M.node_boot_prompt) {
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($startup))
+    $lines = @(
+      '@echo off'
+      ('cd /d "{0}"' -f $RepoDir.Replace('%', '%%'))
+      ('start "Antigravity Remote Node" /min {0}' -f $CommandLine.Replace('%', '%%'))
+    )
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllLines($startup, $lines, $utf8NoBom)
+  } elseif (Test-Path -LiteralPath $startup) {
+    Remove-Item -LiteralPath $startup -Force
+  }
+}
+
+function Stop-RemoteNode {
+  param([string]$RepoDir)
+  $entry = [regex]::Escape((Join-Path $RepoDir 'dist\remote-node\index.mjs'))
+  # Match the entry argument, never an arbitrary substring of another app's command.
+  $exe = '^\s*(?:"(?:[^"]*\\)?node(?:\.exe)?"|(?:[^\s"]*\\)?node(?:\.exe)?)\s+'
+  $absolute = '(?:"' + $entry + '"|' + $entry + ')(?=\s|$)'
+  $legacy = 'dist\\remote-node\\index\.mjs\s+--host\s+[\d.]+\s+--port\s+\d+(?=\s|$)'
+  foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name = 'node.exe'")) {
+    if ($proc.CommandLine -match ($exe + '(?:' + $absolute + '|' + $legacy + ')')) {
+      Stop-Process -Id $proc.ProcessId -Force
+    }
+  }
+}
+
+function Get-NodeDesktopDir {
+  return [Environment]::GetFolderPath('Desktop')
+}
+
+function Write-NodeLaunchers {
+  param([string]$RepoDir, [string]$CommandLine, [string]$DesktopDir)
+  $common = @(
+    '@echo off'
+    'chcp 65001 >nul'
+    'setlocal DisableDelayedExpansion'
+    ('cd /d "{0}" || exit /b 1' -f $RepoDir.Replace('%', '%%'))
+  )
+  $launch = $common + @(
+    'set "PATH=%LOCALAPPDATA%\agy\bin;%ProgramFiles%\nodejs;%ProgramFiles%\Git\cmd;%PATH%"'
+    "echo $($script:M.bat_node_starting)"
+    $CommandLine.Replace('%', '%%')
+    'if errorlevel 1 pause'
+  )
+  $stop = $common + @(
+    'powershell.exe -NoProfile -File ".\scripts\setup-windows.ps1" -NodeStop -InstallDir "%CD%" -NonInteractive'
+    'if errorlevel 1 pause'
+  )
+  $encoding = New-Object System.Text.UTF8Encoding($false)
+  foreach ($dir in @($RepoDir, $DesktopDir)) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+    [IO.File]::WriteAllLines((Join-Path $dir $script:M.bat_name_node), $launch, $encoding)
+    [IO.File]::WriteAllLines((Join-Path $dir $script:M.bat_stop_node), $stop, $encoding)
+  }
+}
+
+function Start-RemoteNode {
+  param([string]$RepoDir, $Network, [int]$NodePort, [bool]$Interactive)
+  try { Stop-RemoteNode -RepoDir $RepoDir } catch {}
+  $nodeExe = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+  $entry = Join-Path $RepoDir 'dist\remote-node\index.mjs'
+  $arguments = '"{0}" --host {1} --port {2}' -f $entry, $Network.BindHost, $NodePort
+  if ($Network.CertPath -and $Network.KeyPath) {
+    $arguments += ' --tls-cert "{0}" --tls-key "{1}"' -f $Network.CertPath, $Network.KeyPath
+  }
+  $commandLine = '"{0}" {1}' -f $nodeExe, $arguments
+  Write-NodeLaunchers -RepoDir $RepoDir -CommandLine $commandLine -DesktopDir (Get-NodeDesktopDir)
+  Set-NodeStartup -CommandLine $commandLine -RepoDir $RepoDir -Interactive $Interactive
+  $errFile = Join-Path ([System.IO.Path]::GetTempPath()) ('agy-node-stderr-' + [Guid]::NewGuid().ToString('N') + '.log')
+  $child = Start-Process -FilePath $nodeExe -ArgumentList $arguments -WorkingDirectory $RepoDir -WindowStyle Minimized -RedirectStandardError $errFile -PassThru
+  if ($child.WaitForExit(1000)) {
+    $summary = ''
+    if (Test-Path -LiteralPath $errFile -PathType Leaf) {
+      try {
+        $rawLines = [System.IO.File]::ReadAllLines($errFile, [System.Text.Encoding]::UTF8) | Where-Object { $_.Trim() } | Select-Object -First 5
+        $safeLines = foreach ($ln in $rawLines) {
+          if ($ln -match '(?i)secret|agy-node://') { '[REDACTED]' } else { $ln.Trim() }
+        }
+        $summary = ($safeLines -join ' | ').Trim()
+      } catch {
+      } finally {
+        Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+      }
+    }
+    if ($summary) {
+      throw (Format-Msg $script:M.node_failed_detail @($summary))
+    }
+    throw $script:M.node_failed
+  }
+  Write-Ok (Format-Msg $script:M.node_started @($NodePort))
+}
+
+function Show-NodePair {
+  param([string]$Uri, [bool]$Interactive)
+  if (-not $uri) { throw $script:M.node_pair_failed }
+  Write-Host ''
+  Write-Host $uri
+  Write-Host ''
+  $script:NodePairShown = $true
+  if ($Interactive -and [Environment]::UserInteractive -and -not $PSSenderInfo) {
+    try {
+      Set-Clipboard -Value $uri -ErrorAction Stop
+      Write-Ok $script:M.node_pair_copy
+    } catch {
+      # Manual copy remains available.
+    }
+  }
+}
+
+function Wait-NodePairExit {
+  do {
+    $answer = (Read-Host $script:M.node_pair_wait).Trim()
+  } until ($answer -in @('exit', 'quit'))
+}
+
+function Build-RemoteNode {
+  param([string]$InstallDir)
+  Push-Location -LiteralPath $InstallDir
+  try {
+    Write-Step $script:M.npm_installing
+    & npm.cmd install
+    if ($LASTEXITCODE -ne 0) { throw (Format-Msg $script:M.npm_install_err @($LASTEXITCODE)) }
+    Write-Step $script:M.node_build
+    & node.exe scripts/build.mjs --only-remote-node --skip-typecheck
+    if ($LASTEXITCODE -ne 0) { throw (Format-Msg $script:M.build_err @($LASTEXITCODE)) }
+    $distEntry = Join-Path $InstallDir 'dist\remote-node\index.mjs'
+    if (-not (Test-Path -LiteralPath $distEntry -PathType Leaf)) {
+      throw (Format-Msg $script:M.node_build_missing @($distEntry))
+    }
+  } finally {
+    Pop-Location
+  }
+}
+
+function Try-AddNodeFirewallRule {
+  param(
+    [int]$NodePort,
+    [bool]$NonInteractiveFlag = $false
+  )
+  if ($NonInteractiveFlag -or [Console]::IsInputRedirected) { return }
+  if (-not (Confirm-NodeOption (Format-Msg $script:M.node_fw_prompt @($NodePort)))) { return }
+  try {
+    $ruleName = "AgyTavernRemoteNode-$NodePort"
+    & netsh.exe advfirewall firewall delete rule name="$ruleName" 2>$null | Out-Null
+    & netsh.exe advfirewall firewall add rule name="$ruleName" dir=in action=allow protocol=TCP localport=$NodePort 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+      Write-Ok (Format-Msg $script:M.node_fw_ok @($NodePort))
+      return
+    }
+  } catch {
+  }
+  Write-WarnLine (Format-Msg $script:M.node_fw_skip @($NodePort))
+}
+
+function Resolve-NodeNetworkTopology {
+  param(
+    [int]$NodePort = 18767,
+    [string]$NetMode = 'auto',
+    [string]$PublicIp = '',
+    [string]$PublicEndpoint = '',
+    [bool]$NonInteractiveFlag = $false
+  )
+  $vpnIp = Get-NodeVpnIp
+  $lanIp = Get-NodeLanIp
+  $chosen = if ($NetMode) { $NetMode.Trim().ToLowerInvariant() } else { 'auto' }
+
+  if ($chosen -eq 'auto') {
+    $rec = if ($vpnIp) { 'vpn' } else { 'lan' }
+    if ($NonInteractiveFlag -or [Console]::IsInputRedirected) {
+      $chosen = $rec
+    } else {
+      Write-Host ''
+      Write-SafeHost -Text $script:M.node_net_title -Color 'Cyan'
+      if ($vpnIp) { Write-Host (Format-Msg $script:M.node_net_vpn_detected @($vpnIp)) }
+      if ($lanIp) { Write-Host (Format-Msg $script:M.node_net_lan_detected @($lanIp)) }
+      Write-Host $(if ($rec -eq 'vpn') { $script:M.node_net_opt1_rec } else { $script:M.node_net_opt1 })
+      Write-Host $(if ($rec -eq 'lan') { $script:M.node_net_opt2_rec } else { $script:M.node_net_opt2 })
+      Write-Host $script:M.node_net_opt3
+      Write-Host $script:M.node_net_opt4
+      $defIdx = if ($rec -eq 'vpn') { '1' } else { '2' }
+      $pick = (Read-Host (Format-Msg $script:M.node_net_prompt @($defIdx))).Trim()
+      if (-not $pick) { $pick = $defIdx }
+      switch ($pick) {
+        '1' { $chosen = 'vpn' }
+        '2' { $chosen = 'lan' }
+        '3' { $chosen = 'public' }
+        '4' { $chosen = 'proxy' }
+        default { throw (Format-Msg $script:M.node_net_invalid @($pick)) }
+      }
+    }
+  }
+
+  $bindHost = '127.0.0.1'
+  $endpoint = ''
+  $certPath = ''
+  $keyPath = ''
+
+  switch ($chosen) {
+    'vpn' {
+      if (-not $vpnIp) { throw $script:M.node_vpn_missing }
+      $bindHost = $vpnIp
+      $endpoint = if ($PublicEndpoint) { $PublicEndpoint } else { "http://${vpnIp}:${NodePort}" }
+    }
+    'lan' {
+      $bindHost = '0.0.0.0'
+      $targetLan = if ($lanIp) { $lanIp } else { '127.0.0.1' }
+      if (-not $PublicEndpoint -and -not $NonInteractiveFlag -and -not [Console]::IsInputRedirected) {
+        $targetLan = Read-NodeLanIp -Detected $lanIp
+      }
+      $endpoint = if ($PublicEndpoint) { $PublicEndpoint } else { "http://${targetLan}:${NodePort}" }
+    }
+    'public' {
+      $bindHost = '0.0.0.0'
+      $pub = Get-NodePublicIp -PresetIp $PublicIp
+      if (-not $pub -and -not $NonInteractiveFlag -and -not [Console]::IsInputRedirected) {
+        $pub = (Read-Host $script:M.node_pub_ip_prompt).Trim()
+      }
+      if (-not $pub) { $pub = if ($lanIp) { $lanIp } else { '127.0.0.1' } }
+      $tlsInfo = New-NodeSelfSignedCert -SanIp $pub
+      $certPath = $tlsInfo.CertPath
+      $keyPath = $tlsInfo.KeyPath
+      $endpoint = if ($PublicEndpoint) { $PublicEndpoint } else { "https://${pub}:${NodePort}" }
+    }
+    'proxy' {
+      $bindHost = '127.0.0.1'
+      $endpoint = if ($PublicEndpoint) { $PublicEndpoint } else { "http://127.0.0.1:${NodePort}" }
+    }
+    default {
+      throw (Format-Msg $script:M.node_net_invalid @($chosen))
+    }
+  }
+
+  return @{
+    NetMode = $chosen
+    BindHost = $bindHost
+    Endpoint = $endpoint
+    CertPath = $certPath
+    KeyPath = $keyPath
+  }
+}
+
+function Save-NodePairMeta {
+  param(
+    [string]$InstallDir,
+    [string]$BindHost = '127.0.0.1',
+    [int]$NodePort = 18767,
+    [string]$Endpoint = '',
+    [string]$NodeName = '',
+    [string]$CertPath = ''
+  )
+  $entry = Join-Path $InstallDir 'dist\remote-node\index.mjs'
+  if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) { return }
+  $cliArgs = @($entry, '--save-pair-meta', '--host', $BindHost, '--port', [string]$NodePort)
+  if ($Endpoint) { $cliArgs += @('--public-endpoint', $Endpoint) }
+  if ($NodeName) { $cliArgs += @('--node-name', $NodeName) }
+  if ($CertPath) { $cliArgs += @('--tls-cert', $CertPath) }
+  & node.exe @cliArgs *> $null
+}
+
+function Invoke-NodePair {
+  param(
+    [string]$InstallDir,
+    [int]$NodePort = 0,
+    [string]$Endpoint = '',
+    [string]$NodeName = '',
+    [string]$CertPath = ''
+  )
+  $entry = Join-Path $InstallDir 'dist\remote-node\index.mjs'
+  $cliArgs = @($entry, '--print-pairing')
+  if ($NodePort -gt 0) { $cliArgs += @('--port', [string]$NodePort) }
+  if ($Endpoint) { $cliArgs += @('--public-endpoint', $Endpoint) }
+  if ($NodeName) { $cliArgs += @('--node-name', $NodeName) }
+  if ($CertPath) { $cliArgs += @('--tls-cert', $CertPath) }
+  $out = & node.exe @cliArgs 2>$null
+  if ($LASTEXITCODE -eq 0 -and $out) {
+    return ([string]($out | Select-Object -First 1)).Trim()
+  }
+  return ''
+}
+
 function Parse-SetupArgs {
   param([object[]]$RawArgs = @())
   $opts = @{
@@ -1305,6 +2035,11 @@ function Parse-SetupArgs {
     Proxy = ''
     NonInteractive = $false
     Help = $false
+    Pair = $false
+    NodeNetMode = 'auto'
+    NodePublicIp = ''
+    NodeName = ''
+    PublicEndpoint = ''
   }
   $i = 0
   while ($i -lt $RawArgs.Count) {
@@ -1314,6 +2049,11 @@ function Parse-SetupArgs {
       '^(-NonInteractive|--non-interactive|-y)$' { $opts.NonInteractive = $true; $i++ }
       '^(-Update|--update)$' { $opts.Mode = 'update'; $i++ }
       '^(-Uninstall|--uninstall)$' { $opts.Mode = 'uninstall'; $i++ }
+      '^(-NodeMode|--node-mode)$' { $opts.Mode = 'node'; $i++ }
+      '^(-Pair|--pair)$' { $opts.Mode = 'node'; $opts.Pair = $true; $i++ }
+      '^-NodeStop$' { $opts.Mode = 'node-stop'; $i++ }
+      '^(-NodeUpdate|--node-update)$' { $opts.Mode = 'node-update'; $i++ }
+      '^(-NodeUninstall|--node-uninstall)$' { $opts.Mode = 'node-uninstall'; $i++ }
       '^(-RepoUrl|--repo)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
         $opts.RepoUrl = [string]$RawArgs[$i + 1]; $i += 2
@@ -1330,13 +2070,33 @@ function Parse-SetupArgs {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
         $opts.StRoot = [string]$RawArgs[$i + 1]; $i += 2
       }
-      '^(-Port|--port)$' {
+      '^(-Port|--port|-NodePort|--node-port)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
-        $opts.Port = [int]$RawArgs[$i + 1]; $i += 2
+        $value = [string]$RawArgs[$i + 1]
+        if ($tok -match 'Node-?Port' -and ($value -notmatch '^\d+$' -or [double]$value -gt 65535 -or [int]$value -lt 1)) {
+          throw (Format-Msg $script:M.port_err @($value))
+        }
+        $opts.Port = [int]$value; $i += 2
       }
       '^(-Proxy|--proxy)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
         $opts.Proxy = [string]$RawArgs[$i + 1]; $i += 2
+      }
+      '^(-NodeNetMode|--node-net-mode)$' {
+        if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
+        $opts.NodeNetMode = [string]$RawArgs[$i + 1]; $i += 2
+      }
+      '^(-NodePublicIp|--node-public-ip)$' {
+        if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
+        $opts.NodePublicIp = [string]$RawArgs[$i + 1]; $i += 2
+      }
+      '^(-NodeName|--node-name)$' {
+        if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
+        $opts.NodeName = [string]$RawArgs[$i + 1]; $i += 2
+      }
+      '^(-PublicEndpoint|--public-endpoint)$' {
+        if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
+        $opts.PublicEndpoint = [string]$RawArgs[$i + 1]; $i += 2
       }
       default { $i++ }
     }
@@ -1403,6 +2163,7 @@ function Invoke-AgyTavernSetup {
       Write-Host $script:M.menu_opt3
       Write-Host $script:M.menu_opt4
       Write-Host $script:M.menu_opt5
+      Write-Host $script:M.menu_opt6
       Write-Host ''
       $choice = (Read-Host $script:M.menu_prompt).Trim()
       switch ($choice) {
@@ -1410,14 +2171,133 @@ function Invoke-AgyTavernSetup {
         '1' { $selectedMode = 'cli' }
         '2' { $selectedMode = 'external' }
         '3' { $selectedMode = 'desktop' }
-        '4' { $selectedMode = 'update' }
-        '5' { $selectedMode = 'uninstall' }
+        '4' {
+          if (Test-ExistingRemoteNode -InstallDir $InstallDir) {
+            Write-Host ''
+            Write-SafeHost -Text $script:M.node_sub_title -Color 'Cyan'
+            Write-Host $script:M.node_sub_1
+            Write-Host $script:M.node_sub_2
+            Write-Host $script:M.node_sub_3
+            Write-Host $script:M.node_sub_4
+            $subChoice = (Read-Host $script:M.node_sub_prompt).Trim()
+            switch ($subChoice) {
+              ''  { $selectedMode = 'node-update' }
+              '1' { $selectedMode = 'node-update' }
+              '2' { $selectedMode = 'node' }
+              '3' { $opts.Pair = $true; $selectedMode = 'node' }
+              '4' { $selectedMode = 'node-uninstall' }
+              default { throw (Format-Msg $script:M.node_sub_invalid @($subChoice)) }
+            }
+          } else {
+            $selectedMode = 'node'
+          }
+        }
+        '5' { $selectedMode = 'update' }
+        '6' { $selectedMode = 'uninstall' }
         default { throw (Format-Msg $script:M.menu_invalid @($choice)) }
       }
     }
   }
-  if ($selectedMode -notin @('desktop', 'cli', 'external', 'update', 'uninstall')) {
+  if ($selectedMode -notin @('desktop', 'cli', 'external', 'update', 'uninstall', 'node', 'node-update', 'node-stop', 'node-uninstall')) {
     throw (Format-Msg $script:M.mode_err @($selectedMode))
+  }
+
+  $interactive = -not $NonInteractiveFlag -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
+  if ($selectedMode -like 'node*') {
+    $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+  }
+  if ($opts.Pair) {
+    $nodePort = if ($Port -gt 0) { $Port } else { 0 }
+    $uri = Invoke-NodePair -InstallDir $InstallDir -NodePort $nodePort -Endpoint $opts.PublicEndpoint -NodeName $opts.NodeName
+    Show-NodePair -Uri $uri -Interactive $interactive
+    return
+  }
+
+  if ($selectedMode -eq 'node-update') {
+    Ensure-NodeJs
+    Ensure-Git
+    if (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
+      try { & git.exe -C $InstallDir pull --ff-only } catch {}
+    }
+    Build-RemoteNode -InstallDir $InstallDir
+    Write-Ok $script:M.node_update_ok
+    return
+  }
+
+  if ($selectedMode -in @('node-stop', 'node-uninstall')) {
+    Stop-RemoteNode -RepoDir $InstallDir
+    if ($selectedMode -eq 'node-stop') { return }
+    foreach ($startupFile in @((Get-NodeStartupPath), (Get-LegacyNodeStartupPath))) {
+      if (Test-Path -LiteralPath $startupFile) { Remove-Item -LiteralPath $startupFile -Force }
+    }
+    foreach ($dir in @($InstallDir, (Get-NodeDesktopDir))) {
+      if (-not $dir) { continue }
+      foreach ($name in @($script:M.bat_name_node, $script:M.bat_stop_node)) {
+        $p = Join-Path $dir $name
+        if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force }
+      }
+    }
+    Write-Ok $script:M.node_uninst_ok
+    return
+  }
+
+  if ($selectedMode -eq 'node') {
+    Write-Step $script:M.node_title
+    $nodePort = if ($interactive -and -not $opts.Port) {
+      Read-NodePort
+    } elseif ($Port -gt 0) {
+      $Port
+    } else {
+      18767
+    }
+    Ensure-NodeJs
+    Ensure-Git
+    Ensure-AgyCli | Out-Null
+
+    if ($interactive -and (Confirm-NodeOption -Prompt $script:M.node_login_prompt -DefaultYes $false)) {
+      & agy acp --login
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
+      Write-Step (Format-Msg $script:M.repo_updating @($InstallDir))
+      try { & git.exe -C $InstallDir pull --ff-only } catch { Write-WarnLine $script:M.repo_pull_warn }
+    } else {
+      Write-Step (Format-Msg $script:M.repo_cloning @($RepoUrl))
+      & git.exe clone $RepoUrl $InstallDir
+      if ($LASTEXITCODE -ne 0) { throw (Format-Msg $script:M.repo_clone_err @($LASTEXITCODE)) }
+    }
+
+    Build-RemoteNode -InstallDir $InstallDir
+
+    $netInfo = Resolve-NodeNetworkTopology -NodePort $nodePort -NetMode $opts.NodeNetMode -PublicIp $opts.NodePublicIp -PublicEndpoint $opts.PublicEndpoint -NonInteractiveFlag $NonInteractiveFlag
+    Save-NodePairMeta -InstallDir $InstallDir -BindHost $netInfo.BindHost -NodePort $nodePort -Endpoint $netInfo.Endpoint -NodeName $opts.NodeName -CertPath $netInfo.CertPath
+    if ($netInfo.NetMode -in @('vpn', 'lan', 'public')) {
+      Try-AddNodeFirewallRule -NodePort $nodePort -NonInteractiveFlag $NonInteractiveFlag
+    }
+
+    Start-RemoteNode -RepoDir $InstallDir -Network $netInfo -NodePort $nodePort -Interactive $interactive
+    if ($interactive) {
+      $uri = Invoke-NodePair -InstallDir $InstallDir -NodePort $nodePort -Endpoint $netInfo.Endpoint -NodeName $opts.NodeName -CertPath $netInfo.CertPath
+      Write-Host ''
+      if (-not [Console]::IsOutputRedirected) {
+        Write-Host $script:M.node_summary_banner -BackgroundColor DarkCyan -ForegroundColor White
+      } else {
+        Write-Host ('=== ' + $script:M.node_summary_banner.Trim() + ' ===')
+      }
+      Write-Ok $script:M.node_pair_ok
+      Show-NodePair -Uri $uri -Interactive $interactive
+      if ($netInfo.NetMode -eq 'proxy') {
+        Write-Host $script:M.node_pair_proxy_hint
+      } else {
+        Write-Host $script:M.node_pair_hint
+      }
+    }
+    Write-Host $script:M.node_start_bat_hint
+    $quotedDir = "'" + $InstallDir.Replace("'", "''") + "'"
+    $setup = "powershell.exe -File '" + (Join-Path $InstallDir 'scripts\setup-windows.ps1').Replace("'", "''") + "'"
+    Write-Host (Format-Msg $script:M.node_commands @($setup, " -InstallDir $quotedDir"))
+    Write-Host (Format-Msg $script:M.node_boot_hint @((Get-NodeStartupPath)))
+    return
   }
 
   if ($selectedMode -eq 'update') {
@@ -1552,6 +2432,7 @@ function Invoke-AgyTavernSetup {
 if ($env:AGY_TAVERN_SETUP_LOAD_ONLY -ne '1') {
   $entryOpts = Parse-SetupArgs -RawArgs $args
   $entryNonInteractive = [bool]$entryOpts.NonInteractive -or ($env:AGY_TAVERN_NON_INTERACTIVE -eq '1')
+  $script:NodePairShown = $false
   $entryFailed = $false
   try {
     Invoke-AgyTavernSetup -RawArgs $args
@@ -1559,7 +2440,11 @@ if ($env:AGY_TAVERN_SETUP_LOAD_ONLY -ne '1') {
     $entryFailed = $true
     Write-SafeHost -Text ("[agy-setup] " + $_.Exception.Message) -Color 'Red'
   } finally {
-    if (-not $entryOpts.Help) {
+    if ($script:NodePairShown) {
+      if (-not $entryNonInteractive -and -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected) {
+        Wait-NodePairExit
+      }
+    } elseif (-not $entryOpts.Help) {
       Wait-ForExitConfirm -NonInteractiveFlag $entryNonInteractive
     }
   }

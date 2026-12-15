@@ -70,6 +70,155 @@ function pathExistsSafe(target: string): boolean {
   }
 }
 
+/** 判断路径是否为存在的普通文件（用于 Windows PATH 探测，绝不抛错）。 */
+function isRegularFileSafe(target: string): boolean {
+  try {
+    return fs.statSync(target).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Windows 批处理脚本扩展名判定（`.cmd` / `.bat`）。 */
+const WINDOWS_BATCH_EXT_RE = /\.(?:cmd|bat)$/i;
+
+/**
+ * 解析后的 `spawn` 启动规格。
+ *
+ * - 非 Windows 或命中常规 `.exe` / 找不到文件时：`viaCmdShell = false`，保持直接 `spawn`（零 shell 开销）；
+ * - Windows 仅命中 `.cmd` / `.bat` 包装脚本时：`viaCmdShell = true`，通过 `cmd.exe /d /s /c` +
+ *   `windowsVerbatimArguments: true` 与严格字面量转义启动，兼顾兼容性与零命令注入风险。
+ */
+export interface ResolvedAcpSpawnSpec {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+  resolvedPath?: string;
+  viaCmdShell: boolean;
+}
+
+export interface ResolveAcpSpawnOptions {
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  fileExists?: (candidatePath: string) => boolean;
+}
+
+/**
+ * 将单个命令行参数安全转义为 Windows `cmd.exe` 字面量。
+ *
+ * 规则：
+ * - 拒绝 `\0` / `\r` / `\n` 控制字符，防止命令行注入；
+ * - 仅含安全字符集 `[A-Za-z0-9._:/\-]` 时原样返回；
+ * - 其余字符一律加双引号包裹，按 Windows CRT 规则转义双引号及紧邻反斜杠，
+ *   并将 `%` 拆成 `"^%"` 阻断环境变量展开。
+ */
+export function quoteWindowsCmdArg(arg: string): string {
+  if (/[\0\r\n]/.test(arg)) {
+    throw new AcpProtocolError('ACP 启动参数包含非法控制字符', 'ACP_INVALID_ARGS');
+  }
+  if (arg.length === 0) return '""';
+  if (/^[A-Za-z0-9._:/\\-]+$/.test(arg)) return arg;
+  const escaped = arg
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, '$1$1')
+    .replace(/%/g, '"^%"');
+  return `"${escaped}"`;
+}
+
+/**
+ * 跨平台解析 ACP 子进程的 `spawn` 参数（纯函数可注入，便于非 Windows 单测覆盖）。
+ *
+ * Windows 兼容策略（与 `probeLocalAgyAvailable` / `execOfficialQuotaCli` 一致）：
+ * 1. 非 Windows 平台：直接返回原 `{ command, args }`，零额外开销；
+ * 2. Windows 平台：
+ *    - 若 `command` 含路径分隔符：直接检查其是否以 `.cmd` / `.bat` 结尾；
+ *    - 否则按 `PATH` 目录依次探测 `.exe` → `.cmd` → `.bat` → 原名（优先 `.exe`），
+ *      当 `command === 'agy'` 时兜底 `%LOCALAPPDATA%\agy\bin\agy.exe`；
+ *    - 若完全未找到：原样返回 `{ command, args, viaCmdShell: false }`，交由 `spawn` 自然抛出
+ *      `ENOENT`，保持纯远端优雅降级行为不变；
+ *    - 若命中的目标为 `.cmd` / `.bat`：构造 `cmd.exe /d /s /c "<quoted>"` + `windowsVerbatimArguments: true`。
+ */
+export function resolveAcpSpawnSpec(
+  command: string,
+  args: readonly string[],
+  options: ResolveAcpSpawnOptions = {},
+): ResolvedAcpSpawnSpec {
+  const platform = options.platform ?? process.platform;
+  const normalizedArgs = args.map((item) => String(item));
+  if (platform !== 'win32') {
+    return {
+      command,
+      args: normalizedArgs,
+      viaCmdShell: false,
+    };
+  }
+
+  const env = options.env ?? process.env;
+  const fileExists = options.fileExists ?? isRegularFileSafe;
+  const trimmedCmd = command.trim();
+  const hasPathSeparator = trimmedCmd.includes('/') || trimmedCmd.includes('\\');
+
+  let resolvedPath: string | undefined;
+  if (hasPathSeparator) {
+    resolvedPath = trimmedCmd;
+  } else if (trimmedCmd.length > 0) {
+    const hasExplicitExt = /\.[A-Za-z0-9]+$/.test(trimmedCmd);
+    const candidateNames = hasExplicitExt
+      ? [trimmedCmd]
+      : [`${trimmedCmd}.exe`, `${trimmedCmd}.cmd`, `${trimmedCmd}.bat`, trimmedCmd];
+    const rawPath = env.PATH ?? env.Path ?? env.path ?? '';
+    if (typeof rawPath === 'string' && rawPath.length > 0) {
+      outer: for (const rawDir of rawPath.split(';')) {
+        const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+        if (!dir) continue;
+        for (const name of candidateNames) {
+          const fullPath = path.win32.join(dir, name);
+          if (fileExists(fullPath)) {
+            resolvedPath = fullPath;
+            break outer;
+          }
+        }
+      }
+    }
+    if (!resolvedPath && trimmedCmd.toLowerCase() === DEFAULT_ACP_COMMAND) {
+      const localAppData = env.LOCALAPPDATA ?? env.LocalAppData;
+      if (typeof localAppData === 'string' && localAppData.trim().length > 0) {
+        const winDefault = path.win32.join(localAppData.trim(), 'agy', 'bin', 'agy.exe');
+        if (fileExists(winDefault)) {
+          resolvedPath = winDefault;
+        }
+      }
+    }
+  }
+
+  const effectiveBin = resolvedPath ?? trimmedCmd;
+  if (effectiveBin && WINDOWS_BATCH_EXT_RE.test(effectiveBin)) {
+    const comspecRaw = env.ComSpec ?? env.COMSPEC ?? 'cmd.exe';
+    const comspec =
+      typeof comspecRaw === 'string' && comspecRaw.trim().length > 0
+        ? comspecRaw.trim()
+        : 'cmd.exe';
+    const innerCmdLine = [
+      quoteWindowsCmdArg(effectiveBin),
+      ...normalizedArgs.map((item) => quoteWindowsCmdArg(item)),
+    ].join(' ');
+    return {
+      command: comspec,
+      args: ['/d', '/s', '/c', `"${innerCmdLine}"`],
+      windowsVerbatimArguments: true,
+      ...(resolvedPath ? { resolvedPath } : {}),
+      viaCmdShell: true,
+    };
+  }
+
+  return {
+    command: effectiveBin || command,
+    args: normalizedArgs,
+    ...(resolvedPath ? { resolvedPath } : {}),
+    viaCmdShell: false,
+  };
+}
+
 /**
  * 解析缺省 app-data 目录名（唯一真相源）。
  *
@@ -415,13 +564,18 @@ export class AcpClient {
 
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(command, args, {
+      const spawnSpec = resolveAcpSpawnSpec(command, args, { env });
+      child = spawn(spawnSpec.command, spawnSpec.args, {
         cwd: this.options.cwd,
         env,
         windowsHide: this.options.windowsHide !== false,
+        ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
+      if (error instanceof AcpProtocolError) {
+        throw error;
+      }
       throw new AcpProtocolError(
         'ACP 子进程启动失败：' + describeErrorCode(error),
         'ACP_SPAWN_FAILED',
@@ -1178,6 +1332,7 @@ export class AcpClient {
 }
 
 const UPSTREAM_HTTP_STATUS_RE = /\b(400|401|403|404|408|429|500|502|503|504)\b/;
+const AGY_UPDATE_RE = /\b(?:agy_cli_update_required|upgrade\s+required|cli\s+is\s+outdated|outdated\s+client|minimum\s+version|unsupported\s+client\s+version|please\s+update\s+agy|update\s+your\s+cli|agy\s+cli\b.*?outdated)\b/i;
 /**
  * 上游原因码白名单（严格，命中即脱敏输出，未命中一律不透传）。
  *
@@ -1191,23 +1346,30 @@ const UPSTREAM_HTTP_STATUS_RE = /\b(400|401|403|404|408|429|500|502|503|504)\b/;
  * `Authentication required` / `authentication-required`，分词组内统一用
  * `[\s_-]*` 承接，输出时再归一化为下划线形态。
  */
+const PRIORITY_REASONS = [
+  'RESOURCE_EXHAUSTED',
+  'QUOTA_EXHAUSTED',
+  'RATE_LIMIT_EXCEEDED',
+  'BACKGROUND_EXTENSION_BLOCKED',
+  'REMOTE_NODE_AUTH_FAILED',
+  'REMOTE_NODE_RATE_LIMITED',
+  'UNAUTHENTICATED',
+  'AUTHENTICATION[\\s_-]*REQUIRED',
+  'AUTH[\\s_-]*REQUIRED',
+  'LOGIN[\\s_-]*REQUIRED',
+  'TOKEN[\\s_-]*EXPIRED',
+  'INVALID[\\s_-]*GRANT',
+  'ACCOUNT[\\s_-]*SUSPENDED',
+  'ACCOUNT[\\s_-]*DISABLED',
+  'ACCOUNT[\\s_-]*RESTRICTED',
+];
+const PRIORITY_REASON_RE = new RegExp('\\b(' + PRIORITY_REASONS.join('|') + ')\\b', 'i');
 const UPSTREAM_REASON_RE = new RegExp(
   '\\b(' +
     [
-      'RESOURCE_EXHAUSTED',
-      'QUOTA_EXHAUSTED',
-      'RATE_LIMIT_EXCEEDED',
+      ...PRIORITY_REASONS,
       'MODEL_CAPACITY_EXHAUSTED',
-      'UNAUTHENTICATED',
-      'AUTHENTICATION[\\s_-]*REQUIRED',
-      'AUTH[\\s_-]*REQUIRED',
-      'LOGIN[\\s_-]*REQUIRED',
-      'TOKEN[\\s_-]*EXPIRED',
-      'INVALID[\\s_-]*GRANT',
       'FORBIDDEN',
-      'ACCOUNT[\\s_-]*SUSPENDED',
-      'ACCOUNT[\\s_-]*DISABLED',
-      'ACCOUNT[\\s_-]*RESTRICTED',
       'PERMISSION[\\s_-]*DENIED',
       'INVALID[\\s_-]*ARGUMENT',
       'DEADLINE[\\s_-]*EXCEEDED',
@@ -1249,7 +1411,7 @@ export function extractSanitizedUpstreamCode(errorObj: unknown): string {
     }
     if (typeof value === 'object') {
       const rec = value as Record<string, unknown>;
-      for (const key of ['httpStatus', 'statusCode', 'status', 'reason', 'code', 'error', 'details', 'data', 'message']) {
+      for (const key of ['httpStatus', 'statusCode', 'status', 'reason', 'upstreamCode', 'code', 'error', 'details', 'data', 'message']) {
         if (hasOwn(rec, key)) collect(rec[key], depth + 1);
       }
     }
@@ -1257,8 +1419,14 @@ export function extractSanitizedUpstreamCode(errorObj: unknown): string {
   collect(errorObj, 0);
   const haystack = pieces.join(' ');
   const httpMatch = UPSTREAM_HTTP_STATUS_RE.exec(haystack);
-  const reasonMatch = UPSTREAM_REASON_RE.exec(haystack);
   const httpCode = (httpMatch ? httpMatch[1] : '') ?? '';
+  // 逐字段匹配，绝不回传版本号、匹配片段或其间的凭据。明确的登录、封禁、拦截和额度错误优先。
+  const updateRequired = pieces.some((piece) => AGY_UPDATE_RE.test(piece));
+  const priorityMatch = updateRequired ? PRIORITY_REASON_RE.exec(haystack) : null;
+  if (updateRequired && !priorityMatch && httpCode !== '401' && httpCode !== '429') {
+    return 'AGY_CLI_UPDATE_REQUIRED';
+  }
+  const reasonMatch = priorityMatch ?? UPSTREAM_REASON_RE.exec(haystack);
   // 归一化分隔符：`Authentication required` / `authentication-required`
   // 一律收敛为 `AUTHENTICATION_REQUIRED`，绝不把原始正文带出去。
   const reasonCode = reasonMatch
@@ -1284,11 +1452,13 @@ export function extractSanitizedUpstreamCode(errorObj: unknown): string {
 function isUnauthenticatedRpcCode(errorObj: unknown): boolean {
   if (!errorObj || typeof errorObj !== 'object') return false;
   const record = errorObj as Record<string, unknown>;
-  if (Number(record.code) === -32000) return true;
+  const matches = (code: unknown): boolean =>
+    code === -32000 || (typeof code === 'string' && Number(code) === -32000);
+  if (matches(record.code)) return true;
   for (const key of ['data', 'error', 'details']) {
     const nested = record[key];
     if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      if (Number((nested as Record<string, unknown>).code) === -32000) return true;
+      if (matches((nested as Record<string, unknown>).code)) return true;
     }
   }
   return false;

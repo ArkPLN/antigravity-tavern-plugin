@@ -497,7 +497,10 @@ export class AcpPromptLayersStore {
   }
 
   /** 解析某个 chatKey 实际生效的作用域、真实落盘目录与内存缓存键。 */
-  private resolveEffectiveToolScope(chatKey?: string): {
+  private resolveEffectiveToolScope(
+    chatKey?: string,
+    options?: { forExpandedSync?: boolean },
+  ): {
     scope: PromptLayersScope;
     chatKey: string;
     scopeDir: string;
@@ -511,6 +514,22 @@ export class AcpPromptLayersStore {
         scopeDir: resolvePromptLibraryScopeDir(this.workspaceDir, 'chat', key),
         cacheKey: 'chat:' + key,
       };
+    }
+    if (key) {
+      const globalChatCacheKey = 'global-chat:' + key;
+      const chatScopeDir = resolvePromptLibraryScopeDir(this.workspaceDir, 'chat', key);
+      if (
+        options?.forExpandedSync === true ||
+        this.expandedToolPromptsByScope.has(globalChatCacheKey) ||
+        fs.existsSync(chatScopeDir)
+      ) {
+        return {
+          scope: 'chat',
+          chatKey: key,
+          scopeDir: chatScopeDir,
+          cacheKey: globalChatCacheKey,
+        };
+      }
     }
     return {
       scope: 'global',
@@ -629,7 +648,9 @@ export class AcpPromptLayersStore {
       });
     }
     const reqChatKey = this.resolveOptionalChatKey(input.chatKey);
-    const scopeInfo = this.resolveEffectiveToolScope(reqChatKey || undefined);
+    const scopeInfo = this.resolveEffectiveToolScope(reqChatKey || undefined, {
+      forExpandedSync: Boolean(reqChatKey),
+    });
     const effectiveConfig = this.getConfig(reqChatKey || undefined);
     const mode = resolveToolPromptMode(effectiveConfig.toolPromptMode);
     const readPolicy = resolveToolPromptReadPolicy(effectiveConfig.toolPromptReadPolicy);
@@ -826,6 +847,7 @@ export class AcpPromptLayersStore {
           maxBytes: ACP_PROMPT_LAYERS_MAX_BYTES,
         });
       }
+      this.expandedToolPromptsByScope.delete('global-chat:' + chatKey);
       const changedToolIds = this.invalidateChangedToolPromptExpandedCache(
         'chat:' + chatKey,
         previousConfig,
@@ -864,6 +886,35 @@ export class AcpPromptLayersStore {
       previousGlobal,
       normalized,
     );
+    // Propagate global template edits to all per-chat materialized global-chat:* caches and dirs.
+    const globalChatPrefix = 'global-chat:';
+    const activeGlobalChatKeys: string[] = [];
+    for (const cacheKey of Array.from(this.expandedToolPromptsByScope.keys())) {
+      if (!cacheKey.startsWith(globalChatPrefix)) continue;
+      const key = cacheKey.slice(globalChatPrefix.length);
+      if (!key || this.chatOverrides.has(key)) continue;
+      activeGlobalChatKeys.push(key);
+    }
+    for (const key of activeGlobalChatKeys) {
+      const chatChangedIds = this.invalidateChangedToolPromptExpandedCache(
+        globalChatPrefix + key,
+        previousGlobal,
+        normalized,
+      );
+      if (!this.expandedToolPromptsByScope.has(globalChatPrefix + key)) {
+        try {
+          clearWorkspaceToolPromptScope(this.workspaceDir, 'chat', key);
+        } catch {
+          this.log('warn', 'global-chat tool prompt library cleanup failed');
+        }
+      } else {
+        try {
+          this.syncToolPromptFiles(key, undefined, chatChangedIds);
+        } catch {
+          this.log('warn', 'global-chat tool prompt library sync failed');
+        }
+      }
+    }
     try {
       this.syncToolPromptFiles(undefined, undefined, changedToolIds);
     } catch {
@@ -958,6 +1009,7 @@ export class AcpPromptLayersStore {
       });
     }
     this.expandedToolPromptsByScope.delete('chat:' + key);
+    this.expandedToolPromptsByScope.delete('global-chat:' + key);
     try {
       clearWorkspaceToolPromptScope(this.workspaceDir, 'chat', key);
     } catch {

@@ -7554,3 +7554,775 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+
+
+/* ---------------- 会话保鲜：定期自动换新设置面板与独立洗白开关 ---------------- */
+#agy-console-modal .agy-console-card-divider {
+  height: 1px;
+  margin: 12px 0;
+  background: rgba(148, 163, 184, 0.16);
+}
+
+#agy-console-modal .agy-console-option-row.is-disabled {
+  opacity: 0.56;
+}
+
+#agy-console-modal .agy-console-auto-refresh-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-auto-refresh-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+
+#agy-console-modal .agy-console-auto-refresh-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-auto-refresh-item.is-off .agy-console-auto-refresh-label,
+#agy-console-modal .agy-console-auto-refresh-item.is-off .agy-console-auto-refresh-unit {
+  color: #64748b;
+}
+
+#agy-console-modal .agy-console-auto-refresh-label {
+  font-size: 13px;
+  color: #e2e8f0;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-auto-refresh-sep {
+  width: 1px;
+  height: 18px;
+  background: rgba(148, 163, 184, 0.2);
+  flex: 0 0 auto;
+}
+
+#agy-console-modal .agy-console-auto-refresh-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#agy-console-modal .agy-console-auto-refresh-input {
+  width: 58px;
+  height: 28px;
+  padding: 2px 6px;
+  box-sizing: border-box;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f8fafc;
+  font-size: 13px;
+  text-align: center;
+  margin: 0;
+}
+
+#agy-console-modal .agy-console-auto-refresh-input-ctx {
+  width: 66px;
+}
+
+#agy-console-modal .agy-console-auto-refresh-input:disabled {
+  background: rgba(148, 163, 184, 0.08);
+  border-color: rgba(148, 163, 184, 0.14);
+  color: #64748b;
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+#agy-console-modal .agy-console-auto-refresh-unit {
+  font-size: 12px;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-auto-refresh-save {
+  margin-inline-start: auto;
+  height: 28px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-auto-refresh-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#agy-console-modal .agy-console-auto-refresh-progress {
+  margin: 0;
+  font-size: 12px;
+}
+
+#agy-console-modal .agy-console-auto-refresh-error {
+  margin: 0;
+  font-size: 12px;
+  color: #f87171;
+  line-height: 1.45;
+}
+
+#agy-console-modal .agy-console-auto-refresh-warning {
+  margin: 0;
+  font-size: 12px;
+  color: #fbbf24;
+  line-height: 1.45;
+}
+
+#agy-console-modal .agy-console-auto-refresh-ok {
+  font-size: 12px;
+  color: #4ade80;
+}
+
+
+/* ---------------- 运行节点管理与多节点用量筛选 ---------------- */
+
+#agy-console-modal .agy-console-card-actions .agy-console-nodes-open {
+  margin-inline-start: auto;
+  height: 32px;
+  min-height: 32px;
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-nodes-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+#agy-console-modal .agy-console-node-active-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(59, 130, 246, 0.34);
+  background: rgba(59, 130, 246, 0.14);
+  color: #bfdbfe;
+  font-size: 11px;
+  font-weight: 500;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-remote-login-hint {
+  margin: 6px 0 0;
+  color: #94a3b8;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+#agy-console-modal .agy-console-node-empty-guidance {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, 0.32);
+  background: rgba(251, 191, 36, 0.1);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+#agy-console-modal .agy-console-nodes-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+#agy-console-modal .agy-console-nodes-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+#agy-console-modal .agy-console-nodes-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #f3f4f6;
+}
+
+#agy-console-modal .agy-console-nodes-add {
+  margin-inline-start: auto;
+}
+
+#agy-console-modal .agy-console-nodes-notice {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+#agy-console-modal .agy-console-nodes-notice.is-ok {
+  border: 1px solid rgba(74, 222, 128, 0.32);
+  background: rgba(74, 222, 128, 0.1);
+  color: #bbf7d0;
+}
+
+#agy-console-modal .agy-console-nodes-notice.is-error {
+  border: 1px solid rgba(248, 113, 113, 0.38);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+
+#agy-console-modal .agy-console-nodes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#agy-console-modal .agy-console-node-card.is-active {
+  border-color: rgba(59, 130, 246, 0.45);
+}
+
+#agy-console-modal .agy-console-node-card.is-unavailable {
+  opacity: 0.78;
+}
+
+#agy-console-modal .agy-console-node-title-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-node-type-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+#agy-console-modal .agy-console-node-type-tag.is-local {
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+
+#agy-console-modal .agy-console-node-type-tag.is-remote {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+}
+
+#agy-console-modal .agy-console-node-status-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+#agy-console-modal .agy-console-node-status-pill.is-active {
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.4);
+}
+
+#agy-console-modal .agy-console-node-status-pill.is-online {
+  background: rgba(74, 222, 128, 0.14);
+  color: #86efac;
+  border: 1px solid rgba(74, 222, 128, 0.3);
+}
+
+#agy-console-modal .agy-console-node-status-pill.is-idle {
+  background: rgba(148, 163, 184, 0.12);
+  color: #94a3b8;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+#agy-console-modal .agy-console-node-status-pill.is-unavailable {
+  background: rgba(100, 116, 139, 0.16);
+  color: #94a3b8;
+  border: 1px solid rgba(100, 116, 139, 0.28);
+}
+
+#agy-console-modal .agy-console-node-status-pill.is-error {
+  background: rgba(248, 113, 113, 0.14);
+  color: #fca5a5;
+  border: 1px solid rgba(248, 113, 113, 0.32);
+}
+
+#agy-console-modal .agy-console-node-endpoint {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: #94a3b8;
+  word-break: break-all;
+}
+
+#agy-console-modal .agy-console-node-test-line {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#agy-console-modal .agy-console-node-test-line.is-ok {
+  color: #86efac;
+}
+
+#agy-console-modal .agy-console-node-test-line.is-error {
+  color: #fca5a5;
+}
+
+#agy-console-modal .agy-console-node-delete {
+  margin-inline-start: auto;
+}
+
+#agy-console-modal .agy-console-nodes-footer {
+  margin-top: 2px;
+}
+
+#agy-console-modal .agy-console-node-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#agy-console-modal .agy-console-node-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#agy-console-modal .agy-console-node-public-http-warn {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#agy-console-modal .agy-console-node-public-http-text {
+  margin: 0;
+  color: #fecaca;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+#agy-console-modal .agy-console-node-public-http-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #fee2e2;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+#agy-console-modal .agy-console-node-dialog-test {
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+#agy-console-modal .agy-console-node-dialog-test.is-ok {
+  border: 1px solid rgba(74, 222, 128, 0.32);
+  background: rgba(74, 222, 128, 0.1);
+  color: #bbf7d0;
+}
+
+#agy-console-modal .agy-console-node-dialog-test.is-error {
+  border: 1px solid rgba(248, 113, 113, 0.38);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+
+#agy-console-modal .agy-console-node-dialog-test-btn {
+  margin-inline-end: auto;
+}
+
+#agy-console-modal .agy-console-summary-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-console-node-scope-filter {
+  max-width: 210px;
+}
+
+#agy-console-modal .agy-console-chat-node-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: 6px;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+  font-size: 10px;
+  line-height: 1;
+  vertical-align: middle;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* O4: One-Click Pairing + Embedded CA Badge + Remote Login Guidance */
+#agy-console-modal .agy-console-node-pairing-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+#agy-console-modal .agy-console-node-pairing-error {
+  font-size: 12px;
+  line-height: 1.4;
+  color: #f87171;
+}
+
+#agy-console-modal .agy-console-node-ca-badge[hidden] {
+  display: none;
+}
+
+#agy-console-modal .agy-console-node-pairing-error[hidden],
+#agy-console-modal .agy-console-node-dialog [hidden] {
+  display: none;
+}
+
+#agy-console-modal .agy-console-node-email {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-node-note {
+  max-width: 100%;
+  height: auto;
+  min-height: 20px;
+  border-radius: 999px;
+  background: rgba(45, 212, 191, 0.15);
+  color: #99f6e4;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-node-ca-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-self: flex-start;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+#agy-console-modal .agy-console-node-ca-clear-btn {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+#agy-console-modal .agy-console-node-login-guide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+#agy-console-modal .agy-console-node-login-cmd {
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  color: #f3f4f6;
+  background: rgba(0, 0, 0, 0.28);
+}
+
+#agy-console-modal .agy-console-copy-cmd-btn {
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+#agy-console-modal .agy-console-copy-cmd-feedback {
+  font-size: 12px;
+  color: #6ee7b7;
+}
+
+#agy-console-modal .agy-console-btn.is-warn-outline {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fcd34d;
+}
+
+#agy-console-modal .agy-dot-notify {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #3b82f6;
+  display: inline-block;
+}
+
+#agy-console-modal .agy-dot-notify.is-warn {
+  background: #f59e0b;
+}
+
+/* -------- 高级设置二级页头与分组胶囊栏 -------- */
+
+#agy-console-modal .agy-adv-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+#agy-console-modal .agy-adv-header-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+#agy-console-modal .agy-adv-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+#agy-console-modal .agy-adv-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: #12161d;
+}
+
+#agy-console-modal .agy-adv-nav-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+#agy-console-modal .agy-adv-nav-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* -------- 更新条目样式 -------- */
+
+#agy-console-modal .agy-update-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #161b23;
+}
+
+#agy-console-modal .agy-update-row-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+#agy-console-modal .agy-update-row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f3f4f6;
+}
+
+#agy-console-modal .agy-update-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.07);
+  color: #94a3b8;
+}
+
+#agy-console-modal .agy-update-tag.is-new {
+  background: rgba(59, 130, 246, 0.18);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.35);
+}
+
+#agy-console-modal .agy-update-tag.is-ok {
+  background: rgba(74, 222, 128, 0.14);
+  color: #86efac;
+  border: 1px solid rgba(74, 222, 128, 0.3);
+}
+
+#agy-console-modal .agy-update-tag.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}
+
+#agy-console-modal .agy-update-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  color: #94a3b8;
+  font-variant-numeric: tabular-nums;
+}
+
+#agy-console-modal .agy-update-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  overflow: hidden;
+}
+
+#agy-console-modal .agy-update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #3b82f6;
+  transition: width 0.35s ease;
+}
+
+#agy-console-modal .agy-update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.11);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+#agy-console-modal .agy-update-banner.is-error {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+
+#agy-console-modal .agy-update-banner.is-ok {
+  border-color: rgba(74, 222, 128, 0.35);
+  background: rgba(74, 222, 128, 0.1);
+  color: #bbf7d0;
+}
+
+#agy-console-modal .agy-console-node-version-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 11.5px;
+}
+
+#agy-console-modal .agy-adv-nav-pills.agy-console-segmented {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+#agy-console-modal .agy-adv-nav .agy-console-segment {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+#agy-console-modal .agy-adv-nav .is-active .agy-console-nodes-count-badge {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
+
+#agy-console-modal .agy-adv-nav-actions .agy-console-btn {
+  min-height: 28px;
+  height: 28px;
+}
+
+#agy-console-modal .agy-update-meta,
+#agy-console-modal .agy-update-banner {
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-update-row .agy-console-hint {
+  flex-basis: 100%;
+  color: #fcd34d;
+}
