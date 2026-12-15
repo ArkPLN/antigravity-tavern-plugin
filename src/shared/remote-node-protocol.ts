@@ -147,6 +147,7 @@ export interface SystemUpdateStatusResponse {
   updateMode: UpdateMode;
   platform: RuntimePlatform;
   canRestart: boolean;
+  canRestartService?: boolean;
   manualCommand?: string;
   updateInProgress: boolean;
   agyUpgradeInProgress: boolean;

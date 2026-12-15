@@ -737,6 +737,7 @@ export interface AcpModeControllerOptions {
    * 但绝不允许控制器凭空谎报。状态载荷始终显式下发该 boolean。
    */
   canCreateConversation?: () => boolean;
+  canRestartService?: () => boolean;
   /** 日志出口（缺省静默）。 */
   logger?: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
   /** 上游对话链路明确命中登录失效（401 / -32000）时的联动回调（可选）。 */
@@ -851,6 +852,7 @@ export class AcpModeController {
   private readonly resolveBridgeSecretId: () => string;
   /** 对外暴露的 `/v1` 端口提供者（缺省恒 `0` = 沿用 ST 端口）。 */
   private readonly resolveV1Port: (fallbackPort: number) => number;
+  private readonly canRestartService: () => boolean;
   private readonly canCreateConversation: () => boolean;
   private readonly logger: (level: 'debug' | 'info' | 'warn' | 'error', message: string) => void;
   /** 独立 SSE 客户端池（与 Safe Mode 的池物理隔离）。 */
@@ -871,6 +873,7 @@ export class AcpModeController {
         : () => '';
     this.resolveV1Port =
       typeof options.resolveV1Port === 'function' ? options.resolveV1Port : () => 0;
+    this.canRestartService = options.canRestartService ?? (() => false);
     this.canCreateConversation =
       typeof options.canCreateConversation === 'function'
         ? options.canCreateConversation
@@ -3136,6 +3139,7 @@ export class AcpModeController {
   buildHelloPayload(): Record<string, unknown> {
     const snapshot = this.safeSnapshot('');
     return {
+      canRestartService: this.canRestartService(),
       engineMode: 'acp',
       enabled: true,
       acpConnected: snapshot.acpConnected,
@@ -3531,6 +3535,7 @@ export function createAcpModeController(
     /** 对外暴露的 `/v1` 端口提供者（生产注入 resolveEffectiveV1Port）。 */
     resolveV1Port?: (fallbackPort: number) => number;
     canCreateConversation?: () => boolean;
+    canRestartService?: () => boolean;
     /** 复用外部持有的账本实例（生产由 index.ts 注入同一份）。 */
     usageLedger?: AcpUsageLedger;
     /** 复用外部持有的内存诊断日志实例（生产由 index.ts 注入同一份）。 */
@@ -3667,6 +3672,7 @@ export function createAcpModeController(
       ? { resolveBridgeSecretId: options.resolveBridgeSecretId }
       : {}),
     ...(options.resolveV1Port ? { resolveV1Port: options.resolveV1Port } : {}),
+    ...(options.canRestartService ? { canRestartService: options.canRestartService } : {}),
     ...(options.canCreateConversation
       ? { canCreateConversation: options.canCreateConversation }
       : {}),

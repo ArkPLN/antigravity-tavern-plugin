@@ -256,13 +256,13 @@ export const CONSOLE_QUOTA_REACHED_TEXT = '已到达重置时间';
 export const CONSOLE_RESTART_TEXT = '重启服务';
 /** 「重启服务」第 1 击后的原地确认文案前缀（后缀为剩余秒数）。 */
 export const CONSOLE_RESTART_ARMED_TEXT = '确认重启？';
-/** 无本机 Launcher 时的禁用原因文案。 */
+/** 运行环境不支持重启时的禁用原因文案。 */
 export const CONSOLE_RESTART_UNSUPPORTED_TEXT =
-  '未检测到本机 Launcher，暂不支持在此重启';
+  '当前运行环境不支持在此重启服务';
 /** 重启进行中的提示文案。 */
 export const CONSOLE_RESTART_BUSY_TEXT = '正在重启服务…';
 /** 重启完成后（SSE 重连收到新 HELLO）的恢复提示。 */
-export const CONSOLE_RESTART_READY_TEXT = '服务已重启就绪';
+export const CONSOLE_RESTART_READY_TEXT = '服务已重启，已恢复连接。';
 
 /** 「清空本地统计」按钮文案。 */
 export const CONSOLE_CLEAR_USAGE_TEXT = '清空本地统计';
@@ -2531,7 +2531,7 @@ export function createConsoleModal(
   };
 
   let controlSubView: 'main' | 'advanced' = 'main';
-  let advancedGroup: 'nodes' | 'service' | 'engine' = 'nodes';
+  let advancedGroup: 'nodes' | 'engine' = 'nodes';
   let nodesLoaded = false;
   let nodesLoading = false;
   let activeNodeId =
@@ -2940,20 +2940,13 @@ export function createConsoleModal(
   let debugEnabled = false;
   /** Debug 开关请求飞行中（期间禁用，绝不重复提交）。 */
   let debugToggling = false;
-  /** 「重启服务」原地二次确认截止时间戳。 */
-  let restartArmedUntil = 0;
   /** 「清空本地统计」原地二次确认截止时间戳。 */
   let clearArmedUntil = 0;
-  /** 服务重启进行中（收到新 HELLO 后复位）。 */
+  /** 局域网设置触发的重启（收到新 HELLO 后复位）。 */
   let restarting = false;
-  /** 重启完成提示（收到新 HELLO 后展示）。 */
-  let restartReady = false;
-
   let confirmTimer: ReturnType<typeof setTimeout> | null = null;
   let restartWatchdog: ReturnType<typeof setTimeout> | null = null;
 
-  /** 控制中心两个原地二次确认按钮的实时引用（渲染后才会存在）。 */
-  let restartButton: HTMLButtonElement | null = null;
   let clearButton: HTMLButtonElement | null = null;
   let quotaRefreshButton: HTMLButtonElement | null = null;
   /**
@@ -4367,7 +4360,7 @@ export function createConsoleModal(
     nodesBtn.addEventListener('click', () => {
       if (disposed) return;
       controlSubView = 'advanced';
-      advancedGroup = hasAnyOutdatedAgy() ? 'service' : 'nodes';
+      advancedGroup = 'nodes';
       clearUpgradeArm();
       clearNodeRestartArm();
       if (!statusLoaded && client?.getSystemUpdateStatus) void runUpdateAction(LOCAL_NODE_ID, 'status');
@@ -4439,7 +4432,7 @@ export function createConsoleModal(
       clearTimeout(confirmTimer);
       confirmTimer = null;
     }
-    if (disposed || (restartArmedUntil === 0 && clearArmedUntil === 0)) return;
+    if (disposed || clearArmedUntil === 0) return;
     confirmTimer = setTimeout(() => {
       confirmTimer = null;
       paintConfirmButtons();
@@ -4448,37 +4441,13 @@ export function createConsoleModal(
 
   const syncConfirmWindows = (): void => {
     const current = now();
-    if (restartArmedUntil > 0 && current >= restartArmedUntil) restartArmedUntil = 0;
     if (clearArmedUntil > 0 && current >= clearArmedUntil) clearArmedUntil = 0;
   };
 
-  /** 只更新两个确认按钮的文案 / 禁用态，绝不重建整个 Tab（避免闪烁与丢焦点）。 */
+  /** 只更新清空统计按钮的文案 / 禁用态，绝不重建整个 Tab（避免闪烁与丢焦点）。 */
   const paintConfirmButtons = (): void => {
     syncConfirmWindows();
     const current = now();
-    if (restartButton) {
-      if (restarting) {
-        restartButton.textContent = CONSOLE_RESTART_BUSY_TEXT;
-        restartButton.disabled = true;
-        restartButton.dataset.armed = 'false';
-      } else if (!canRestartService) {
-        restartButton.textContent = CONSOLE_RESTART_TEXT;
-        restartButton.disabled = true;
-        restartButton.title = CONSOLE_RESTART_UNSUPPORTED_TEXT;
-        restartButton.dataset.armed = 'false';
-      } else if (restartArmedUntil > current) {
-        const remain = Math.max(1, Math.ceil((restartArmedUntil - current) / 1000));
-        restartButton.textContent = CONSOLE_RESTART_ARMED_TEXT + '(' + remain + 's)';
-        restartButton.disabled = false;
-        restartButton.title = CONSOLE_RESTART_ARMED_TEXT;
-        restartButton.dataset.armed = 'true';
-      } else {
-        restartButton.textContent = CONSOLE_RESTART_TEXT;
-        restartButton.disabled = false;
-        restartButton.title = CONSOLE_RESTART_TEXT;
-        restartButton.dataset.armed = 'false';
-      }
-    }
     if (clearButton) {
       if (clearArmedUntil > current) {
         const remain = Math.max(1, Math.ceil((clearArmedUntil - current) / 1000));
@@ -5632,49 +5601,6 @@ export function createConsoleModal(
     return card;
   };
 
-  const runRestart = async (): Promise<void> => {
-    restarting = true;
-    restartReady = false;
-    render();
-    if (restartWatchdog !== null) {
-      clearTimeout(restartWatchdog);
-      restartWatchdog = null;
-    }
-    let failed = false;
-    try {
-      const result = options.onRestartService
-        ? await options.onRestartService()
-        : client
-          ? await client.restartService()
-          : ({ ok: false, message: '无法连接 Bridge 服务' } as RestartServiceResponse);
-      if (disposed) return;
-      if (result && (result as RestartServiceResponse).ok === false) {
-        failed = true;
-        toast(
-          (result as RestartServiceResponse).message || '重启服务失败，请稍后重试',
-        );
-      }
-    } catch {
-      failed = true;
-      if (!disposed) toast('重启服务失败，请稍后重试');
-    }
-    if (disposed) return;
-    if (failed) {
-      restarting = false;
-      render();
-      return;
-    }
-    // 重启进行中：等待 SSE 断线重连收到新 HELLO 后由 notifyServiceRestarted 收尾。
-    restartWatchdog = setTimeout(() => {
-      restartWatchdog = null;
-      if (disposed || !restarting) return;
-      restarting = false;
-      toast('服务重连超时，请稍后手动刷新页面');
-      render();
-    }, 45_000);
-    render();
-  };
-
   const loadLanAccessStatus = async (): Promise<void> => {
     if (disposed || lanAccessLoading) return;
     const fetcher =
@@ -5766,7 +5692,6 @@ export function createConsoleModal(
     };
     if (result.restarting === true) {
       restarting = true;
-      restartReady = false;
       if (restartWatchdog !== null) {
         clearTimeout(restartWatchdog);
         restartWatchdog = null;
@@ -5788,7 +5713,7 @@ export function createConsoleModal(
     const row = createNode(doc, 'div', 'agy-console-option-row');
     const textWrap = createNode(doc, 'div', 'agy-console-option-text');
     const enabled = lanAccess?.enabled === true;
-    const supported = canRestartService && (lanAccess === null || lanAccess.supported === true);
+    const supported = lanAccess?.supported === true;
     const loopbackClient = lanAccess?.loopbackClient !== false;
     const statusSuffix = enabled
       ? lanAccess?.hasPassword
@@ -6066,37 +5991,6 @@ export function createConsoleModal(
   const renderServiceCard = (): HTMLElement => {
     const { card, content } = sectionCard('服务管理');
     content.append(renderLanAccessBlock());
-    const button = createButton(
-      doc,
-      'agy-console-btn agy-console-restart',
-      CONSOLE_RESTART_TEXT,
-    );
-    button.dataset.agyAction = 'restart-service';
-    button.dataset.armed = 'false';
-    restartButton = button;
-    if (!canRestartService) {
-      content.append(
-        createNode(doc, 'p', 'agy-console-hint', CONSOLE_RESTART_UNSUPPORTED_TEXT),
-      );
-    }
-    if (restartReady) {
-      content.append(createNode(doc, 'p', 'agy-console-ok', CONSOLE_RESTART_READY_TEXT));
-    }
-    button.addEventListener('click', () => {
-      if (restarting || !canRestartService) return;
-      const current = now();
-      if (restartArmedUntil <= current) {
-        // 第 1 击：只做原地武装，绝不下发任何请求。
-        restartArmedUntil = current + CONSOLE_CONFIRM_WINDOW_MS;
-        paintConfirmButtons();
-        return;
-      }
-      // 第 2 击（仍在窗口内）：立即执行重启。
-      restartArmedUntil = 0;
-      paintConfirmButtons();
-      void runRestart();
-    });
-    content.append(button);
     return card;
   };
 
@@ -7852,6 +7746,8 @@ export function createConsoleModal(
   const versions = new Map<string, VersionInfo>();
   const pending = new Map<string, UpdateAction>();
   const notices = new Map<string, { text: string; error: boolean; command?: string }>();
+  let localRestartEpoch = 0;
+  let onLocalReconnect: (() => void) | undefined;
   const cancelRecovery = new Map<string, () => void>();
   let statusLoaded = false;
   let updateEpoch = 0;
@@ -7925,6 +7821,7 @@ export function createConsoleModal(
       let finished = false;
       let retry: ReturnType<typeof setTimeout>;
       const finish = (ok: boolean, health?: AcpNodeTestResponse) => {
+        if (finished) return;
         finished = true;
         clearTimeout(retry);
         clearTimeout(deadline);
@@ -7945,7 +7842,7 @@ export function createConsoleModal(
               const ready = target.previousBootId && currentBootId
                 ? currentBootId !== target.previousBootId
                 : true;
-              if (ready) return finish(true, 'reachable' in health ? health : undefined);
+              if (ready) return finish(true, 'reachable' in health ? health : { ...health, reachable: true });
             } else {
               const version = health.pluginVersion || ('nodeVersion' in health ? health.nodeVersion : undefined);
               const matches = target.newCommit
@@ -7967,9 +7864,12 @@ export function createConsoleModal(
     if (action === 'update' && readOnly(id)) return;
     if (publicHttp(id)) return;
     const local = id === LOCAL_NODE_ID;
-    if (action === 'node-restart' && local) return;
+    if (action === 'node-restart' && local && (!canRestartService || restarting)) return;
     const epoch = updateEpoch;
-    const current = () => epoch === updateEpoch && opened && !disposed;
+    const manualLocal = local && action === 'node-restart';
+    const restartEpoch = manualLocal ? ++localRestartEpoch : localRestartEpoch;
+    const current = () => epoch === updateEpoch && opened && !disposed &&
+      (!manualLocal || restartEpoch === localRestartEpoch);
     pending.set(id, action);
     notices.delete(id);
     if (action !== 'status') {
@@ -7984,7 +7884,12 @@ export function createConsoleModal(
         if (!current() || !response) return;
         if (!response.ok) throw response;
         versions.set(id, { ...versions.get(id), ...response });
-        if (action === 'status') statusLoaded = true;
+        if (action === 'status') {
+          statusLoaded = true;
+          if ('canRestartService' in response && typeof response.canRestartService === 'boolean') {
+            canRestartService = response.canRestartService;
+          }
+        }
         return;
       }
       if (action === 'upgrade') {
@@ -7994,6 +7899,42 @@ export function createConsoleModal(
         versions.set(id, { ...versions.get(id), agyVersion: result.newVersion,
           agyOutdated: false, agyCliUpdateRequired: false });
         notices.set(id, { text: result.message || 'agy 已升级至 ' + result.newVersion, error: false });
+        return;
+      }
+      if (manualLocal) {
+        let reconnected = false;
+        onLocalReconnect = () => {
+          reconnected = true;
+          cancelRecovery.get(id)?.();
+        };
+        const result = options.onRestartService
+          ? await options.onRestartService()
+          : await client?.restartService();
+        if (!current()) return;
+        if (result?.ok === false || (!options.onRestartService && !result)) {
+          throw new Error(result?.message || '重启服务失败，请稍后重试。');
+        }
+        const recovery = reconnected ? undefined : await waitForRestart(id, {
+          manualRestart: true, previousBootId: result?.previousBootId,
+        });
+        if (!current()) return;
+        if (!reconnected && !recovery?.ok) throw new Error('服务重连超时，请稍后手动刷新页面。');
+        // HELLO 可先于探测到达。健康接口未提供 agy 版本时，只补读一次本机状态。
+        const syncHealth = async () => {
+          const health = recovery?.health ?? await client?.fetchHealthInfo?.();
+          if (!current() || !health?.ok) return;
+          syncNodeVersions(id, { ...health, reachable: true });
+          redrawUpdates();
+          if (health.agyVersion) return;
+          const status = await client?.getSystemUpdateStatus?.();
+          if (!current() || !status?.ok || pending.has(id)) return;
+          versions.set(id, { ...versions.get(id), agyVersion: status.agyVersion,
+            agyOutdated: status.agyOutdated, agyCliUpdateRequired: status.agyCliUpdateRequired });
+          redrawUpdates();
+        };
+        void syncHealth().catch(() => {});
+        notices.set(id, { text: CONSOLE_RESTART_READY_TEXT, error: false });
+        toast(CONSOLE_RESTART_READY_TEXT);
         return;
       }
       if (action === 'node-restart') {
@@ -8060,6 +8001,7 @@ export function createConsoleModal(
       notices.set(id, { text, error: true, command: failure?.details?.manualCommand });
     } finally {
       if (current()) {
+        if (manualLocal) onLocalReconnect = undefined;
         pending.delete(id);
         redrawUpdates();
       }
@@ -8074,9 +8016,9 @@ export function createConsoleModal(
     (version ? 'v' + version.replace(/^v/, '') : '待检查') + (commit ? ' (' + commit.slice(0, 7) + ')' : '');
   const agyTag = (id: string) => tag('agy ' + (versions.get(id)?.agyVersion || '待检查') +
     (outdated(id) ? ' · 过旧' : ''), outdated(id) ? 'is-warn' : '');
-  const statusTag = (id: string, compact = false) => {
+  const statusTag = (id: string) => {
     const info = versions.get(id);
-    if (info?.updateAvailable) return tag(compact ? '有新版本' : '可更新 → ' + versionText(info.latestVersion), 'is-new');
+    if (info?.updateAvailable) return tag('可更新 → ' + versionText(info.latestVersion), 'is-new');
     return info?.updateAvailable === false ? tag('已是最新', 'is-ok') : tag('尚未检查');
   };
   const copyCommand = (id: string, label: string, command?: string) => {
@@ -8091,17 +8033,17 @@ export function createConsoleModal(
     });
     return button;
   };
-  const appendUpdateFeedback = (parent: HTMLElement, id: string, progressParent = parent) => {
+  const appendUpdateFeedback = (parent: HTMLElement, id: string) => {
     const action = pending.get(id);
     if (action === 'update' || action === 'restart' || action === 'upgrade' || action === 'node-restart') {
       const step = action === 'restart' ? '等待服务重启并验证版本…'
-        : action === 'node-restart' ? '正在重启远端节点并等待恢复…'
+        : action === 'node-restart' ? (id === LOCAL_NODE_ID ? CONSOLE_RESTART_BUSY_TEXT : '正在重启远端节点并等待恢复…')
         : action === 'upgrade' ? '正在备份、升级并自检 agy…' : '正在检查版本并安装更新…';
       const track = createNode(doc, 'div', 'agy-update-progress-track');
       const fill = createNode(doc, 'div', 'agy-update-progress-fill');
       fill.style.width = action === 'restart' ? '85%' : action === 'node-restart' ? '75%' : '35%';
       track.append(fill);
-      progressParent.append(createNode(doc, 'div', 'agy-console-muted', step), track);
+      parent.append(createNode(doc, 'div', 'agy-console-muted', step), track);
     }
     const notice = notices.get(id);
     if (!notice) return;
@@ -8111,39 +8053,21 @@ export function createConsoleModal(
     parent.append(banner);
   };
 
-  const checkButton = (all: boolean) => {
-    const ids = all ? knownIds() : [LOCAL_NODE_ID];
+  const checkButton = () => {
+    const ids = knownIds();
     const checking = ids.some(id => pending.get(id) === 'check');
-    const button = createButton(doc, 'agy-console-btn', checking ? '检查中…' : all ? '检查版本' : '检查更新');
-    button.dataset.agyAction = all ? 'check-node-versions' : 'check-system-update';
+    const button = createButton(doc, 'agy-console-btn', checking ? '检查中…' : '检查版本');
+    button.dataset.agyAction = 'check-node-versions';
     button.disabled = ids.some(id => pending.has(id)) ||
-      (!client?.checkSystemUpdate && !(all && remoteNodes.length && client?.checkRemoteNodeUpdate));
+      (!client?.checkSystemUpdate && !(remoteNodes.length && client?.checkRemoteNodeUpdate));
     button.addEventListener('click', () => {
       for (const id of ids) void runUpdateAction(id, 'check');
     });
     return button;
   };
-  const updateButton = (id: string, service = false) => {
+  const updateButton = (id: string) => {
     const local = id === LOCAL_NODE_ID;
     const available = versions.get(id)?.updateAvailable;
-    if (service) {
-      if (available === true) {
-        const button = createButton(doc, 'agy-console-btn is-primary', '一键更新插件');
-        button.dataset.agyAction = 'update-plugin';
-        button.dataset.nodeId = id;
-        button.disabled = pending.has(id) || readOnly(id) || publicHttp(id) || !client?.triggerSystemUpdate;
-        button.addEventListener('click', () => void runUpdateAction(id, 'update'));
-        return button;
-      }
-      const checking = pending.get(id) === 'check';
-      const label = checking ? '检查中…' : available === false ? '重新检查' : '检查更新';
-      const button = createButton(doc, 'agy-console-btn', label);
-      button.dataset.agyAction = 'check-plugin-update';
-      button.dataset.nodeId = id;
-      button.disabled = pending.has(id) || !client?.checkSystemUpdate;
-      button.addEventListener('click', () => void runUpdateAction(id, 'check'));
-      return button;
-    }
     const label = local ? '更新插件' : '更新节点';
     const button = createButton(doc, 'agy-console-btn' + (available ? ' is-primary' : ''), label);
     button.dataset.agyAction = local ? 'update-plugin' : 'update-node';
@@ -8216,16 +8140,27 @@ export function createConsoleModal(
       previous.paint();
     }
   };
+  const leaveNodeView = () => {
+    clearNodeRestartArm();
+    localRestartEpoch++;
+    onLocalReconnect = undefined;
+    if (pending.get(LOCAL_NODE_ID) === 'node-restart') {
+      cancelRecovery.get(LOCAL_NODE_ID)?.();
+      pending.delete(LOCAL_NODE_ID);
+    }
+  };
   const restartNodeButton = (id: string) => {
     const button = createButton(doc, 'agy-console-btn', '');
-    button.dataset.agyAction = 'restart-node';
+    const local = id === LOCAL_NODE_ID;
+    button.dataset.agyAction = local ? 'restart-service' : 'restart-node';
+    if (local && !canRestartService) button.title = CONSOLE_RESTART_UNSUPPORTED_TEXT;
     button.dataset.nodeId = id;
-    button.disabled = pending.has(id) || publicHttp(id) || !client?.restartRemoteNode;
+    button.disabled = pending.has(id) || (local ? !canRestartService || restarting : publicHttp(id) || !client?.restartRemoteNode);
     const paint = () => {
       const seconds = nodeRestartArm?.id === id ? Math.ceil((nodeRestartArm.until - now()) / 1000) : 0;
       button.dataset.armed = String(seconds > 0);
       button.textContent = pending.get(id) === 'node-restart' ? '重启中…' : seconds > 0
-        ? '确认重启？(' + seconds + 's)' : '重启节点';
+        ? CONSOLE_RESTART_ARMED_TEXT + '(' + seconds + 's)' : local ? CONSOLE_RESTART_TEXT : '重启节点';
     };
     if (nodeRestartArm?.id === id) nodeRestartArm.paint = paint;
     paint();
@@ -8267,37 +8202,6 @@ export function createConsoleModal(
     appendUpdateFeedback(parent, id);
   };
 
-  const renderUpdateCard = () => {
-    const id = LOCAL_NODE_ID;
-    const info = versions.get(id);
-    const card = createNode(doc, 'section', 'agy-console-card');
-    const head = createNode(doc, 'div', 'agy-console-card-head agy-console-card-head-between');
-    const title = createNode(doc, 'div', 'agy-console-node-title-group');
-    title.append(createNode(doc, 'span', 'agy-console-card-title', '版本与在线更新'), statusTag(id, true));
-    head.append(title, checkButton(false));
-    const content = createNode(doc, 'div', 'agy-console-card-body');
-    const row = (label: string, badge: HTMLElement, description: HTMLElement, action: HTMLElement) => {
-      const item = createNode(doc, 'div', 'agy-update-row');
-      const details = createNode(doc, 'div', 'agy-update-row-info');
-      const heading = createNode(doc, 'div', 'agy-update-row-title', label);
-      heading.append(badge);
-      details.append(heading, description);
-      item.append(details, action);
-      content.append(item);
-      return item;
-    };
-    const meta = '当前 ' + versionText(info?.currentVersion, info?.currentCommit) +
-      (info?.updateAvailable ? ' → 最新 ' + versionText(info.latestVersion, info.latestCommit) : '');
-    const plugin = row('本机酒馆插件', tag(environment(id)), createNode(doc, 'div', 'agy-update-meta', meta),
-      readOnly(id) ? copyCommand(id, '复制宿主机更新命令') : updateButton(id, true));
-    if (readOnly(id)) plugin.append(createNode(doc, 'p', 'agy-console-hint', '当前目录只读，请在宿主机执行更新命令。'));
-    const cli = row('本机官方 agy CLI', agyTag(id), createNode(doc, 'div', 'agy-console-muted',
-      '自动备份原版本，自检失败自动回滚。成功后热重载 ACP 子进程，无需重启酒馆。'), upgradeButton(id));
-    appendUpdateFeedback(content, id, pending.get(id) === 'upgrade' ? cli : plugin);
-    card.append(head, content);
-    return card;
-  };
-
   const renderAdvancedView = (): void => {
     const header = createNode(doc, 'div', 'agy-adv-header');
     const heading = createNode(doc, 'div', 'agy-adv-header-left');
@@ -8307,7 +8211,7 @@ export function createConsoleModal(
       controlSubView = 'main';
       clearNodeDeleteArm();
       clearUpgradeArm();
-      clearNodeRestartArm();
+      leaveNodeView();
       render({ resetScroll: true });
     });
     heading.append(back, createNode(doc, 'span', 'agy-adv-title', CONSOLE_NODES_TITLE));
@@ -8315,7 +8219,7 @@ export function createConsoleModal(
     const nav = createNode(doc, 'div', 'agy-adv-nav');
     const pills = createNode(doc, 'div', 'agy-console-segmented agy-adv-nav-pills');
     for (const [group, label] of [
-      ['nodes', '运行节点'], ['service', '服务与更新'], ['engine', '引擎与兼容'],
+      ['nodes', '运行节点'], ['engine', '引擎与服务'],
     ] as const) {
       const active = group === advancedGroup;
       const button = createButton(doc, 'agy-console-segment' + (active ? ' is-active' : ''), label);
@@ -8323,14 +8227,12 @@ export function createConsoleModal(
       button.setAttribute('aria-pressed', String(active));
       if (group === 'nodes') {
         button.append(createNode(doc, 'span', 'agy-console-nodes-count-badge', String(knownIds().length)));
-        if (!active) appendUpdateDot(button, false, remoteNodes.some(n => versions.get(n.id)?.updateAvailable));
-      } else if (group === 'service' && !active) {
-        appendUpdateDot(button, outdated(LOCAL_NODE_ID), versions.get(LOCAL_NODE_ID)?.updateAvailable);
+        appendUpdateDot(button, hasAnyOutdatedAgy(), knownIds().some(id => versions.get(id)?.updateAvailable));
       }
       button.addEventListener('click', () => {
         clearNodeDeleteArm();
         clearUpgradeArm();
-        clearNodeRestartArm();
+        leaveNodeView();
         advancedGroup = group;
         render({ resetScroll: true });
       });
@@ -8339,19 +8241,14 @@ export function createConsoleModal(
     nav.append(pills);
     body.append(header, nav);
     if (advancedGroup === 'engine') {
-      body.append(renderEngineModeCard(), renderPrefillCompatCard());
-      return;
-    }
-    if (advancedGroup === 'service') {
-      body.append(renderUpdateCard(), renderServiceCard());
-      paintConfirmButtons();
+      body.append(renderServiceCard(), renderPrefillCompatCard(), renderEngineModeCard());
       return;
     }
     const actions = createNode(doc, 'div', 'agy-adv-nav-actions');
     const addBtn = createButton(doc, 'agy-console-btn is-primary agy-console-nodes-add', CONSOLE_NODES_ADD_TEXT);
     addBtn.dataset.agyAction = 'nodes-add';
     addBtn.addEventListener('click', () => openNodeDialog('add'));
-    actions.append(checkButton(true), addBtn);
+    actions.append(checkButton(), addBtn);
     nav.append(actions);
     const wrap = createNode(doc, 'div', 'agy-console-nodes-view');
     wrap.dataset.agyNodesView = 'true';
@@ -8461,7 +8358,8 @@ export function createConsoleModal(
       void handleActivateNode(LOCAL_NODE_ID, '本地节点');
     });
 
-    localActions.append(localTestBtn, localSwitchBtn, updateButton(LOCAL_NODE_ID), upgradeButton(LOCAL_NODE_ID));
+    localActions.append(localTestBtn, localSwitchBtn, updateButton(LOCAL_NODE_ID),
+      upgradeButton(LOCAL_NODE_ID), restartNodeButton(LOCAL_NODE_ID));
     localBody.append(localActions);
     localCard.append(localHead, localBody);
     list.append(localCard);
@@ -8595,7 +8493,6 @@ export function createConsoleModal(
   };
 
   const renderControlTab = (): void => {
-    restartButton = null;
     clearButton = null;
     keepAliveTextareaNode = null;
     keepAliveIntervalNode = null;
@@ -12787,7 +12684,6 @@ export function createConsoleModal(
     if (disposed) return;
     const prevScrollTop =
       Number((body as unknown as { scrollTop?: number }).scrollTop) || 0;
-    restartButton = null;
     clearButton = null;
     quotaRefreshButton = null;
     quotaRefreshButtons = [];
@@ -13066,7 +12962,7 @@ export function createConsoleModal(
     opened = false;
     updateEpoch++;
     clearUpgradeArm();
-    clearNodeRestartArm();
+    leaveNodeView();
     for (const cancel of cancelRecovery.values()) cancel();
     pending.clear();
     notices.clear();
@@ -13084,7 +12980,6 @@ export function createConsoleModal(
     dockTab.classList.add('agy-hidden');
     dockTab.dataset.open = 'false';
     doc.removeEventListener('keydown', onDocumentKeyDown);
-    restartArmedUntil = 0;
     clearArmedUntil = 0;
     lanWizardMode = 'closed';
     lanPasswordDraft = '';
@@ -13149,7 +13044,7 @@ export function createConsoleModal(
     modeConfirmExpanded = false;
     if (next !== 'control') {
       clearUpgradeArm();
-      clearNodeRestartArm();
+      leaveNodeView();
       controlSubView = 'main';
       clearNodeDeleteArm();
     }
@@ -13389,11 +13284,11 @@ export function createConsoleModal(
     },
     notifyServiceRestarted: () => {
       if (disposed) return;
+      onLocalReconnect?.();
       // 方案 A：仅在用户主动触发过「重启服务」（restarting === true）后收到重连 HELLO 才提示，
       // 普通首次加载、休眠唤醒、网络闪断重连一律静默，绝不误弹「服务已重启就绪」。
       if (!restarting) return;
       restarting = false;
-      restartReady = true;
       modeConfirmExpanded = false;
       if (restartWatchdog !== null) {
         clearTimeout(restartWatchdog);
@@ -13421,7 +13316,7 @@ export function createConsoleModal(
       clearPromptToolDeleteArm();
       clearNodeDeleteArm();
       clearUpgradeArm();
-      clearNodeRestartArm();
+      leaveNodeView();
       nodeDialog = null;
       promptDialog = null;
       promptToolDialog = null;

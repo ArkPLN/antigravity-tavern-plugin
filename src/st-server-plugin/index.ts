@@ -288,6 +288,13 @@ let localAgyProbeOverride: (() => boolean) | null = null;
 /** 最近一次成功重启的触发时间（3 秒防重复触发节流）。 */
 let lastRestartTriggeredAt = 0;
 
+function serviceManager(dir: string) {
+  if (canRestartLocalService(dir)) return 'launcher';
+  if (process.env.AGY_TAVERN_DOCKER === '1') return 'docker';
+  if (process.platform === 'linux' && process.env.INVOCATION_ID) return 'systemd';
+  return null;
+}
+
 /** 重启触发的去重窗口（毫秒）。 */
 const RESTART_SERVICE_THROTTLE_MS = 3_000;
 
@@ -639,6 +646,7 @@ function ensureAcpController(): boolean {
     const acpAppDataDir = readAcpRuntimeConfig(pluginDataDirRef).acpAppDataDir ?? '';
     acpController = createAcpModeController(pluginDataDirRef, {
       logger: (level, message) => bridgeLog('acp[' + level + '] ' + message),
+      canRestartService: () => !!serviceManager(pluginDataDirRef),
       resolveBridgeSecretId: () => bridgeSecretId,
       // 建档能力始终以安全模式既有判定为准，绝不让 ACP 模式谎报能力。
       canCreateConversation: () =>
@@ -1381,7 +1389,7 @@ function resolveLauncherPort(pluginDataDir: string): number {
 }
 
 /**
- * 判定当前环境是否支持「一键重启服务」（双模式通用）。
+ * 判定本机 Launcher 是否可重启酒馆。局域网访问配置仅使用此判定。
  *
  * 必要条件：
  * 1. 本机 Launcher sidecar 端口可用（`resolveLauncherPort() > 0`），且
@@ -2322,6 +2330,7 @@ export class LeaderAwareBridgeCoordinator extends BridgeCoordinator {
             : {};
         return originalAllocateEvent(type, {
           ...base,
+          ...(type === 'HELLO' ? { canRestartService: !!serviceManager(pluginDataDirRef) } : {}),
           leaderClientId: this.activeLeaderClientId,
           leaderVisible: this.isLeaderVisible(),
           leaderEpoch: this.syncLeaderEpoch(),
@@ -4087,6 +4096,7 @@ function sendUpdateError(res: BridgeResponseLike, err: unknown): void {
 
 export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): Promise<void> {
   const pluginDataDir = resolvePluginDataDir();
+  const bootId = crypto.randomUUID();
   const tavernDataDir = resolveTavernDataDir(pluginDataDir);
   // 独立 ST / Docker 首次启动：三处都无密钥时自动生成 64 位强随机密钥并原子落盘
   // （写盘失败只回内存密钥）。显式环境变量 / 单测禁用了自动生成的场景恒回空串，
@@ -4426,8 +4436,8 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         engineMode: activeMode,
         lockedByEnv: normalizeEngineMode(process.env.AGY_TAVERN_ENGINE_MODE) !== '',
         acpAvailable: !isAcpDisabledByEnv(),
-        // 只读字段：前端据此决定是否展示「重启服务」按钮（双模式通用）。
-        canRestartService: canRestartLocalService(pluginDataDir),
+        // 只读字段：前端据此决定是否启用「重启服务」按钮（双模式通用）。
+        canRestartService: !!serviceManager(pluginDataDir),
       });
     }),
   );
@@ -4524,9 +4534,11 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     '/health',
     guard(async (_req, res) => {
       const { currentVersion, currentCommit } = localUpdateOptions();
+      setNoStore(res);
       sendJson(res, 200, {
         ok: true,
         plugin: info.id,
+        bootId,
         version: PLUGIN_VERSION,
         engineMode: activeMode,
         ...coordinator!.getSnapshot(),
@@ -4576,6 +4588,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     acpController?.engine.setVersionStatus({ ...versions, pluginCommit: currentCommit });
     return {
       ok: true, currentVersion, currentCommit, ...versions, canRestart, ...getUpdateState(),
+      canRestartService: !!serviceManager(pluginDataDir),
       platform: normalizeRuntimePlatform(),
       agyCliUpdateRequired: acpController?.engine.isAgyCliUpdateRequired(nodeId) ?? false,
       ...(manualCommand ? { manualCommand } : {}),
@@ -6198,22 +6211,33 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     '/ui/restart-service',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
-      if (!canRestartLocalService(pluginDataDir)) {
+      const manager = serviceManager(pluginDataDir);
+      if (isBusy() || acpController?.getNodeRouter()?.isAnyTargetBusy()) {
+        sendJson(res, 409, { ok: false, error: 'busy', message: '本轮正在生成，请稍后重试。' });
+        return;
+      }
+      if (!manager) {
         // 降级：如实 409，绝不假性放行后静默失败。
         sendJson(res, 409, {
           ok: false,
           error: 'launcher_unavailable',
-          message: '当前未检测到本机 Launcher，暂不支持在此重启服务。',
+          message: '当前运行环境暂不支持在此重启服务。',
         });
         return;
       }
       const now = Date.now();
+      const reply = { ok: true, restarting: true, previousBootId: bootId };
       if (now - lastRestartTriggeredAt < RESTART_SERVICE_THROTTLE_MS) {
         // 3 秒节流：重复点击直接如实回执，绝不再触发第二次 SIGTERM。
-        sendJson(res, 200, { ok: true, restarting: true });
+        sendJson(res, 200, reply);
         return;
       }
       lastRestartTriggeredAt = now;
+      if (manager !== 'launcher') {
+        sendJson(res, 200, reply);
+        schedulePluginRestart(manager === 'docker', req);
+        return;
+      }
       const port =
         launcherPortOverride !== null
           ? launcherPortOverride
@@ -6223,7 +6247,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       if (Number.isFinite(localPort) && localPort > 0) extra.port = localPort;
       // 1) 先把回包写完；2) 再在响应收尾之后异步触发重启。
       try {
-        sendJson(res, 200, { ok: true, restarting: true });
+        sendJson(res, 200, reply);
       } catch {
         // 回包失败时不再触发重启，避免浏览器毫无反馈地被杀连接。
         return;

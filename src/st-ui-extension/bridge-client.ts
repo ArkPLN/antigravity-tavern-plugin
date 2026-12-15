@@ -1092,6 +1092,7 @@ export interface ModelsUpdatedEvent {
 
 /** `POST /ui/restart-service` 响应体。 */
 export interface RestartServiceResponse {
+  previousBootId?: string;
   ok: boolean;
   restarting?: boolean;
   error?: string;
@@ -1147,6 +1148,9 @@ export type BridgeRuntimeEnv = 'docker' | 'linux' | 'windows' | 'macos' | 'unkno
 
 /** 后端健康信息（`GET /health`）的前端归一化视图。 */
 export interface BridgeHealthInfo {
+  bootId?: string;
+  agyVersion?: string;
+  agyOutdated?: boolean;
   commit?: string;
   /** 服务端是否明确回报健康（`ok === true`）。 */
   ok: boolean;
@@ -1260,6 +1264,9 @@ export function normalizeBridgeHealthInfo(value: unknown): BridgeHealthInfo {
     // 严格布尔：只有服务端**明确**下发 true 才算健康。
     ok: raw.ok === true,
     pluginVersion,
+    ...(typeof raw.bootId === 'string' ? { bootId: raw.bootId } : {}),
+    ...(typeof raw.agyVersion === 'string' ? { agyVersion: raw.agyVersion } : {}),
+    ...(typeof raw.agyOutdated === 'boolean' ? { agyOutdated: raw.agyOutdated } : {}),
     ...(typeof commit === 'string' ? { commit } : {}),
     runtimeEnv: normalizeBridgeRuntimeEnv(raw.runtimeEnv),
     paused: raw.paused === true,
@@ -1320,12 +1327,7 @@ export interface EngineModeResponse {
   lockedByEnv?: boolean;
   /** ACP 子进程当前是否可用（不可用时禁止切到 ACP）。 */
   acpAvailable?: boolean;
-  /**
-   * 本机是否检测到可用的 Launcher（决定「重启服务」入口是否可用）。
-   *
-   * 远程 / 手机浏览器等无本机 Launcher 的场景恒为 false：前端据此禁用按钮并
-   * 给出可读原因，绝不让用户点了没反应。
-   */
+  /** 酒馆是否支持托管重启。 */
   canRestartService?: boolean;
 }
 
@@ -1362,7 +1364,7 @@ export interface EngineModeInfo {
   engineMode: BridgeEngineMode;
   lockedByEnv: boolean;
   acpAvailable: boolean;
-  /** 本机是否检测到可用的 Launcher（缺失一律按不可用收口）。 */
+  /** 酒馆是否支持托管重启（缺失一律按不可用收口）。 */
   canRestartService: boolean;
 }
 
@@ -3190,7 +3192,7 @@ export interface StatusUpdatePayload extends AcpVersionStatus, BridgeLayerStatus
    * null 表示当前没有可用的上下文快照（胶囊回落为「上下文 --」）。
    */
   contextUsage?: AcpContextUsage | null;
-  /** 本机是否检测到可用的 Launcher（决定「重启服务」是否可用）。 */
+  /** 酒馆是否支持托管重启（决定「重启服务」是否可用）。 */
   canRestartService?: boolean;
   /**
    * 是否已预约「下一轮立刻保活」（⚡ 立刻保活按钮的实时预约态）。
@@ -6518,7 +6520,7 @@ export class BridgeClient {
   /**
    * 重启 Bridge 服务（`POST /ui/restart-service`）。
    *
-   * 只有本机 Launcher 可用（`canRestartService === true`）且人类完成二次
+   * 只有服务支持重启（`canRestartService === true`）且人类完成二次
    * 确认时才会被调用；失败一律静默收口为可读文案，绝不抛错。
    */
   async restartService(): Promise<RestartServiceResponse> {
@@ -6532,6 +6534,7 @@ export class BridgeClient {
       return {
         ok: response?.ok === true,
         restarting: response?.restarting === true,
+        ...(typeof response?.previousBootId === 'string' ? { previousBootId: response.previousBootId } : {}),
         ...(message ? { message } : {}),
       };
     } catch (error) {
