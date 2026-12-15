@@ -114,14 +114,54 @@ Updates preserve all character cards, chat history, port settings, and login ses
 
 ---
 
-## Remote ACP Node (Multi-Node Deployment)
+## Feature Guide (Collapsed by Version)
+
+<details>
+<summary><strong>v0.0.4: Remote ACP Nodes, Full-Platform WebUI One-Click Updates & 2-Group Advanced Settings</strong></summary>
+
+### Control Center & 2-Group Advanced Settings
+
+- **Slimmed Control Center**: The main view focuses on 4 high-frequency cards (Runtime & Session Status, Account Login, Session Freshness Policy, Usage Guide).
+- **Advanced Settings (2 Groups)**:
+  - **Running Nodes (`运行节点`, default)**: Unified hub to add, test, switch, check versions, update the local plugin or remote nodes, upgrade `agy` CLI, and restart the Tavern service (Launcher / NAS Docker / Linux `systemd`) or remote nodes.
+  - **Engine & Service (`引擎与服务`)**: Ordered top-to-bottom as **Service Management** (LAN access toggle for Launcher-managed installs) → **Incremental Engine Compatibility** (assistant prefill compatibility) → **Engine Mode**.
+
+### Full-Platform WebUI One-Click Updates
+
+- **Strictly Manual**: Zero background polling or silent auto-updates. Clicking **Update Plugin / Update Node** executes immediately (with same-commit short-circuiting); **Upgrade `agy`**, **Restart Node**, and **Restart Service** require a **5-second second-click confirmation** and block during active generation (HTTP 409).
+- **Local Plugin**: Linux / Windows Git installs build in an isolated worktree with lockfile-aware `npm ci` and automatic rollback on failure; **NAS Docker (Plan B)** builds inside the container and atomically publishes to writable bind-mounted plugin volumes with **zero `/var/run/docker.sock`**.
+- **Remote Nodes**: Linux `systemd`, silent windowless Windows `node.exe` respawn, and Docker `/data/runtime-dist/` Plan B hot updates.
+- **In-Place Safe `agy` CLI Upgrade**: Downloads from the fixed `antigravity.google` official installer, backs up the existing binary, verifies `--version`, auto-rolls back on any failure, and hot-reloads idle ACP child processes without restarting SillyTavern.
+- **Security Guards**: Public plaintext `http://` nodes are hard-blocked from remote updates, `agy` upgrades, restarts, and web login (HTTP 403). No custom repo URL, branch, script URL, or shell arguments are accepted from the WebUI.
+
+### Remote ACP Node (Multi-Node Deployment)
 
 Advanced users can decouple the SillyTavern host (frontend, chat saves, prompt orchestration) from one or more self-hosted remote `agy` runtimes (`agy-tavern-node`) on Linux, Windows, or Docker:
 
 - **Strictly Manual Switching**: Every node switch is explicitly triggered by the user — zero account pooling, zero 429 auto-failover, and zero load balancing.
 - **Private Internal Protocol Only**: `agy-tavern-node` exposes only `/node/v1/*` with constant-time 256-bit Bearer authentication and per-IP rate limiting — never `/v1/chat/completions` or any public OpenAI proxy.
 - **One-Click Deployment & Pairing**: Choose option `4` in any platform installer to deploy a remote node with adaptive networking (Mesh VPN / LAN / built-in ECDSA P-256 self-signed HTTPS / reverse proxy) and paste the generated `agy-node://v1/...` pairing URI in **Advanced Settings → Running Nodes → Add Remote Node**.
-- **WebUI Maintenance**: Check versions, update nodes, upgrade remote `agy` CLI, and restart nodes directly from the WebUI (public plaintext `http://` remote updates and web logins are hard-blocked).
+- **Per-Node Usage Filtering**: Filter token usage statistics by active node, individual node, or all nodes combined.
+
+</details>
+
+<details>
+<summary><strong>v0.0.3: Read-Only Tool Prompt Library (.md / SKILL.md / Native Skill) & Read Policy</strong></summary>
+
+- **Three Progressive Modes**: Standard `.md` (lowest overhead, per-chat isolated), `SKILL.md` (YAML Frontmatter for stronger adherence), and Native Skill (`.agents/skills/` inside the isolated plugin workspace, preserving the `24,000 B` `AGENTS.md` budget).
+- **Read Policy Toggle**: Switch between **Mandatory Read** (default: read once per session, never re-read) and **On-Demand Read**.
+- **Read-Only Import & Silent Macro Expansion**: Import directly from the active SillyTavern preset, upload preset JSON, or create custom entries without ever modifying original presets; SillyTavern macros (`{{char}}`, `{{user}}`, etc.) are expanded in memory and synced incrementally by hash before sending.
+
+</details>
+
+<details>
+<summary><strong>v0.0.2: Dark-Blue Control Panel, Status Bar Capsule & 3-Layer Prompt Orchestration</strong></summary>
+
+- **Status Bar Capsule**: Shows live ACP status, one-click model & reasoning-effort switcher, context % and implicit prefix cache hit rate %, official 5h/weekly quotas (`G5h` / `G周`), elapsed time since last turn, and one-click Fresh Session.
+- **5-Tab Control Panel**: Token Usage, Call Details (with prompt & diff inspector), Control Center, Prompt Orchestration, and Diagnostic Logs (zero prompt/chat content logged), with automatic last-tab memory.
+- **3-Layer Prompt Orchestration**: Manage `AGENTS.md` (top priority, 24 KB cap), `systemPrompt` (session-level), and Tail Reminder (per-turn / every N turns / manual without breaking prefix cache) in both Visual and Raw modes, globally or per individual chat.
+
+</details>
 
 ---
 
