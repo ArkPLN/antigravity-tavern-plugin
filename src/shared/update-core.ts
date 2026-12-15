@@ -89,12 +89,20 @@ export class UpdateError extends Error {
  */
 export const AGY_DISABLE_AUTO_UPDATE_ENV_KEY = 'AGY_CLI_DISABLE_AUTO_UPDATE';
 export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
+export const UPDATE_CHECK_GIT_TIMEOUT_MS = 10_000;
+export const UPDATE_CHECK_HTTP_TIMEOUT_MS = 8_000;
 
 async function run(d: UpdateDeps, file: string, args: string[], cwd = d.cwd, timeout = 120_000) {
   const env = { ...(d.env ?? process.env) };
   delete env.AGY_PLUGIN_UPDATE_REPO_URL;
   env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
-  if (file === 'git') env.GIT_TERMINAL_PROMPT = '0';
+  if (file === 'git') {
+    env.GIT_TERMINAL_PROMPT = '0';
+    if (!env.GIT_HTTP_LOW_SPEED_LIMIT) env.GIT_HTTP_LOW_SPEED_LIMIT = '1000';
+    if (!env.GIT_HTTP_LOW_SPEED_TIME) {
+      env.GIT_HTTP_LOW_SPEED_TIME = String(Math.max(5, Math.min(20, Math.floor(timeout / 1000) - 2)));
+    }
+  }
   const result = await (d.execFileFn ?? execute)(file, args, {
     cwd, env, timeout, windowsHide: true, encoding: 'utf8',
   });
@@ -269,16 +277,22 @@ async function proxyAgent(proxy: URL, host: string, signal: AbortSignal) {
     });
     req.end();
   });
+  const onAbort = () => socket.destroy();
+  if (signal.aborted) socket.destroy();
+  else {
+    signal.addEventListener('abort', onAbort, { once: true });
+    socket.once('close', () => signal.removeEventListener('abort', onAbort));
+  }
   const agent = new https.Agent({ keepAlive: false });
   agent.createConnection = () => tls.connect({ socket, servername: host, rejectUnauthorized: true });
   return agent;
 }
 
-async function download(d: UpdateDeps, initial: string) {
+async function download(d: UpdateDeps, initial: string, timeoutMs = 30_000) {
   if (d.downloadText) return d.downloadText(initial);
   const env = d.env ?? process.env;
   const proxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy;
-  const signal = AbortSignal.timeout(30_000);
+  const signal = AbortSignal.timeout(timeoutMs);
   let url = new URL(initial);
   const origin = url.hostname;
   for (let redirects = 0; redirects <= 4; redirects++) {
@@ -325,7 +339,7 @@ function packageVersion(json: string) {
 
 async function upstream(o: UpdateOptions) {
   if (!o.repoRoot) throw new Error('缺少仓库目录');
-  const git = (...args: string[]) => run(o, 'git', args, o.repoRoot);
+  const git = (...args: string[]) => run(o, 'git', args, o.repoRoot, UPDATE_CHECK_GIT_TIMEOUT_MS);
   await git('fetch', '--quiet');
   for (const ref of ['@{u}', 'origin/main', 'origin/master']) {
     const latestCommit = commit(await git('rev-parse', '--short', ref).catch(() => ''));
@@ -341,17 +355,17 @@ async function upstream(o: UpdateOptions) {
 async function remoteHead(o: UpdateOptions) {
   const repo = await resolveTrustedRepoUrl(o);
   const slug = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/?$/i.exec(repo)?.[1]?.replace(/\.git$/, '');
-  const output = await run(o, 'git', ['ls-remote', repo, 'HEAD']).catch(() => '');
+  const output = await run(o, 'git', ['ls-remote', repo, 'HEAD'], o.cwd, UPDATE_CHECK_GIT_TIMEOUT_MS).catch(() => '');
   let sha = commit(output.split(/\s/)[0]);
   let latestVersion = '';
   if (slug && !slug.split('/').some(part => part === '..' || part === '.')) {
     if (!sha) {
-      const data = await download(o, 'https://api.github.com/repos/' + slug + '/commits/HEAD');
+      const data = await download(o, 'https://api.github.com/repos/' + slug + '/commits/HEAD', UPDATE_CHECK_HTTP_TIMEOUT_MS);
       sha = commit(JSON.parse(data).sha);
     }
     if (sha) {
       const raw = 'https://raw.githubusercontent.com/' + slug + '/' + sha + '/package.json';
-      latestVersion = packageVersion(await download(o, raw));
+      latestVersion = packageVersion(await download(o, raw, UPDATE_CHECK_HTTP_TIMEOUT_MS));
     }
   }
   if (!sha) throw new Error('无法获取远端提交');
@@ -364,14 +378,15 @@ export async function checkRemoteRepoLatest(o: UpdateOptions): Promise<RemoteNod
   const currentVersion = version(o.currentVersion ?? PLUGIN_VERSION);
   const currentCommit = commit(o.currentCommit ?? PLUGIN_COMMIT);
   try {
+    const agyVersionPromise = probeAgyVersion(o);
     const latest = updateMode === 'git' ? await upstream(o) : await remoteHead(o);
     const { latestCommit, latestVersion } = latest;
     const differentCommit = !!currentCommit && !!latestCommit
       && !currentCommit.startsWith(latestCommit) && !latestCommit.startsWith(currentCommit);
     // A checkout already at upstream may still be serving an older bundle.
     const staleRuntime = differentCommit && updateMode === 'git' && 'behindCount' in latest &&
-      latest.behindCount === 0 && latestCommit === await run(o, 'git', ['rev-parse', '--short', 'HEAD'], o.repoRoot);
-    const agyVersion = await probeAgyVersion(o);
+      latest.behindCount === 0 && latestCommit === await run(o, 'git', ['rev-parse', '--short', 'HEAD'], o.repoRoot, UPDATE_CHECK_GIT_TIMEOUT_MS);
+    const agyVersion = await agyVersionPromise;
     return {
       ok: true, currentVersion, currentCommit, ...latest, updateMode,
       updateAvailable: staleRuntime || compareSemver(latestVersion, currentVersion) > 0 ||
@@ -576,7 +591,7 @@ async function dockerUpdate(o: UpdateOptions, target: Target) {
   const repo = await resolveTrustedRepoUrl(o);
   const currentCommit = commit(o.currentCommit ?? PLUGIN_COMMIT);
   if (currentCommit) {
-    const headOut = await run(o, 'git', ['ls-remote', repo, 'HEAD']).catch(() => '');
+    const headOut = await run(o, 'git', ['ls-remote', repo, 'HEAD'], o.cwd, UPDATE_CHECK_GIT_TIMEOUT_MS).catch(() => '');
     const headSha = commit(headOut.split(/\s/)[0]);
     if (headSha && (headSha.startsWith(currentCommit) || currentCommit.startsWith(headSha))) {
       const currentVersion = version(o.currentVersion ?? PLUGIN_VERSION);

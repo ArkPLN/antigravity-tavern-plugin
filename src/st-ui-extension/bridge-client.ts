@@ -6880,11 +6880,11 @@ export class BridgeClient {
     return () => subscriptions.forEach(unsubscribe => unsubscribe());
   }
 
-  private updateRequest<T>(path: string, method: 'GET' | 'POST' = 'POST'): Promise<T> {
+  private updateRequest<T>(path: string, method: 'GET' | 'POST' = 'POST', timeoutMs?: number): Promise<T> {
     return requestJson<T>(
       '/ui/acp/' + path,
       method === 'GET' ? { method } : { method, body: '{}' },
-      { structuredUpdateError: true, timeoutMs: method === 'GET' ? 10_000 : 300_000 },
+      { structuredUpdateError: true, timeoutMs: timeoutMs ?? (method === 'GET' ? 10_000 : 300_000) },
     );
   }
 
@@ -6893,7 +6893,7 @@ export class BridgeClient {
   }
 
   checkSystemUpdate(): Promise<RemoteNodeUpdateCheckResponse> {
-    return this.updateRequest('system/check-update');
+    return this.updateRequest('system/check-update', 'POST', 35_000);
   }
 
   triggerSystemUpdate(): Promise<RemoteNodeUpdateResponse> {
@@ -6905,7 +6905,7 @@ export class BridgeClient {
   }
 
   checkRemoteNodeUpdate(nodeId: string): Promise<RemoteNodeUpdateCheckResponse> {
-    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/check-update`);
+    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/check-update`, 'POST', 35_000);
   }
 
   triggerRemoteNodeUpdate(nodeId: string): Promise<RemoteNodeUpdateResponse> {
@@ -6917,7 +6917,7 @@ export class BridgeClient {
   }
 
   restartRemoteNode(nodeId: string): Promise<RemoteNodeRestartResponse> {
-    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/restart`);
+    return this.updateRequest(`nodes/${encodeURIComponent(nodeId)}/restart`, 'POST', 20_000);
   }
 
   /** 读取运行节点列表与活跃节点状态（`GET /ui/acp/nodes`，绝不含明文密钥）。 */
