@@ -84,6 +84,12 @@ export const OFFICIAL_QUOTA_MAX_BUFFER_BYTES = 256 * 1024;
 export const OFFICIAL_QUOTA_MAX_STDERR_BYTES = 8 * 1024;
 /** 注入官方 CLI 子进程的合规标记键名（与 ACP 驱动完全一致）。 */
 export const OFFICIAL_QUOTA_CHILD_ENV_KEY = 'AGY_TAVERN_ACP_CHILD';
+/**
+ * 禁用官方 `agy` CLI 后台自更新的环境变量键与值。
+ * 严格区分大小写：官方仅识别小写 `'true'`（`'1'` / `'TRUE'` 均无效）。
+ */
+export const AGY_DISABLE_AUTO_UPDATE_ENV_KEY = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
 
 /**
  * 官方额度查询的**脱敏**账号资格错误码（供后端与前端文案映射共用）。
@@ -556,6 +562,7 @@ export function buildOfficialQuotaExecOptions(
   const env: NodeJS.ProcessEnv = {
     ...(baseEnv && typeof baseEnv === 'object' ? baseEnv : {}),
     [OFFICIAL_QUOTA_CHILD_ENV_KEY]: '1',
+    [AGY_DISABLE_AUTO_UPDATE_ENV_KEY]: AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
   };
   return {
     timeout,

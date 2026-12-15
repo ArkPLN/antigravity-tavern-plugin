@@ -85,11 +85,18 @@ function normalizeTimeout(value: unknown, fallback: number): number {
   return Math.trunc(parsed);
 }
 
+/**
+ * 禁用官方 `agy` CLI 后台自更新的环境变量键与值。
+ * 严格区分大小写：官方仅识别小写 `'true'`（`'1'` / `'TRUE'` 均无效）。
+ */
+export const AGY_DISABLE_AUTO_UPDATE_ENV_KEY = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
+
 /** 子进程执行器签名（仅供单测注入，默认走 `node:child_process`）。 */
 export type AgyModelsExecRunner = (
   file: string,
   args: string[],
-  options: { timeout: number; windowsHide: boolean; shell?: boolean },
+  options: { timeout: number; windowsHide: boolean; env?: NodeJS.ProcessEnv; shell?: boolean },
   callback: (error: Error | null, stdout: string, stderr: string) => void,
 ) => void;
 
@@ -136,6 +143,10 @@ function runAgyModelsOnce(
         {
           timeout: timeoutMs,
           windowsHide: true,
+          env: {
+            ...process.env,
+            [AGY_DISABLE_AUTO_UPDATE_ENV_KEY]: AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
+          },
           ...(needsShell(bin) ? { shell: true } : {}),
         },
         (error: Error | null, stdout: string) => {

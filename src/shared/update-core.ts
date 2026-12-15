@@ -83,9 +83,17 @@ export class UpdateError extends Error {
   }
 }
 
+/**
+ * 禁用官方 `agy` CLI 后台自更新的环境变量键与值。
+ * 严格区分大小写：官方仅识别小写 `'true'`（`'1'` / `'TRUE'` 均无效）。
+ */
+export const AGY_DISABLE_AUTO_UPDATE_ENV_KEY = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
+
 async function run(d: UpdateDeps, file: string, args: string[], cwd = d.cwd, timeout = 120_000) {
   const env = { ...(d.env ?? process.env) };
   delete env.AGY_PLUGIN_UPDATE_REPO_URL;
+  env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
   if (file === 'git') env.GIT_TERMINAL_PROMPT = '0';
   const result = await (d.execFileFn ?? execute)(file, args, {
     cwd, env, timeout, windowsHide: true, encoding: 'utf8',

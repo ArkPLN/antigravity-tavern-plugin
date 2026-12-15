@@ -261,6 +261,15 @@ export function resolveDefaultAcpAppDataDirName(homeDir?: string): string {
 /** 透传给子进程的隔离标记（宿主据此识别子进程来源）。 */
 export const ACP_CHILD_ENV_FLAG = 'AGY_TAVERN_ACP_CHILD';
 
+/**
+ * 禁用官方 `agy` CLI 后台自更新的环境变量键与值。
+ *
+ * 实测约束：官方 `agy`（auto_updater.go）严格区分大小写，仅小写 `'true'` 生效
+ * （`'1'` 与 `'TRUE'` 均无效，仍会脱离父进程拉起后台自更新子进程并在 Windows 弹黑框）。
+ */
+export const AGY_DISABLE_AUTO_UPDATE_ENV_KEY = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
+
 /** 每次握手声明的客户端名与版本。 */
 export const ACP_CLIENT_INFO = {
   name: 'antigravity-tavern-acp',
@@ -553,6 +562,8 @@ export class AcpClient {
     for (const [key, value] of Object.entries(process.env)) {
       if (typeof value === 'string') env[key] = value;
     }
+    // 默认禁用官方后台自更新（仅小写 'true' 生效）；允许 this.options.env 显式覆盖。
+    env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
     for (const [key, value] of Object.entries(this.options.env ?? {})) {
       if (value === undefined) {
         delete env[key];

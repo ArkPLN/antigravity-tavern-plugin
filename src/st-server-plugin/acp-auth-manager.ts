@@ -45,6 +45,13 @@ import type {
 export const ACP_AUTH_COMMAND = 'agy';
 
 /**
+ * 禁用官方 `agy` CLI 后台自更新的环境变量键与值。
+ * 严格区分大小写：官方仅识别小写 `'true'`（`'1'` / `'TRUE'` 均无效）。
+ */
+export const AGY_DISABLE_AUTO_UPDATE_ENV_KEY = 'AGY_CLI_DISABLE_AUTO_UPDATE';
+export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
+
+/**
  * 官方网页登录的静态参数表（Object.freeze：运行时亦不可篡改）。
  *
  * 红线：绝不把它与任何外部输入拼接，杜绝命令注入。
@@ -916,6 +923,7 @@ export function buildAcpAccountProbeEnv(
     ...(baseEnv && typeof baseEnv === 'object' ? baseEnv : {}),
     TERM: ACP_ACCOUNT_PROBE_TERM,
     [ACP_ACCOUNT_PROBE_CHILD_ENV_KEY]: '1',
+    [AGY_DISABLE_AUTO_UPDATE_ENV_KEY]: AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
   };
   const executable = String(extra.executable ?? '').trim();
   if (executable) env[ACP_ACCOUNT_PROBE_EXE_ENV_KEY] = executable;
@@ -1431,6 +1439,7 @@ export function buildLoginEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.
   const env: NodeJS.ProcessEnv = {
     ...(baseEnv && typeof baseEnv === 'object' ? baseEnv : {}),
     [ACP_AUTH_CHILD_ENV_KEY]: '1',
+    [AGY_DISABLE_AUTO_UPDATE_ENV_KEY]: AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
     BROWSER: 'true',
   };
   return env;
