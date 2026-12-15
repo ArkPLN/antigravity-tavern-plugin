@@ -270,7 +270,116 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 ---
 
-## 控制台、在线更新与提示词编排（v0.0.2 ~ v0.0.4）
+## 功能详解（按版本折叠）
+
+<details>
+<summary><strong>v0.0.4：异地多运行节点、全平台网页一键更新与控制中心 2 分组重构</strong></summary>
+
+### 控制中心与高级设置
+
+控制中心主视图精简为 4 张常用卡片，依次是「运行状态与会话」「账号登录」「会话保鲜策略」「使用说明」。在「账号登录」中点击 **「高级设置」**，即可切换 2 个分组。
+
+- **运行节点**（默认）可添加、测试或切换节点，统一检查版本、更新本机插件或远端节点、升级各节点的 `agy`，以及重启酒馆服务或远端节点。
+- **引擎与服务**依次提供「服务管理」「增量引擎兼容」「引擎模式」。局域网访问开关仅适用于本机 Launcher 托管的酒馆，其他环境会显示配置提示。
+
+### 网页一键更新
+
+打开「高级设置 → 运行节点」，点击「检查版本」查看本机与远端版本。在「本地节点」可更新插件，或点击「重启服务」重启由 Launcher、NAS Docker 或 Linux systemd 托管的酒馆。其他外部酒馆的重启按钮不可用。在远端节点卡片点击「重启节点」只重启该节点。
+
+「更新插件」和「更新节点」单击即执行。「升级 agy」「重启节点」「重启服务」需在 **5 秒内再次点击确认**。检查和更新均由你手动发起，没有后台定时轮询或静默升级。仅在等待重启时限时探测服务是否恢复。
+
+| 更新目标 | 更新过程与生效方式 |
+| :--- | :--- |
+| 本机插件（Linux / Windows 裸机） | 可写的 Git 安装会检查工作区，存在未提交改动时停止。仅允许快进更新，构建成功后由 Launcher 或 systemd 重启服务。无法自动重启时，请按提示重启酒馆并刷新网页。 |
+| 本机插件（NAS Docker 方案 B） | 免 SSH 热更。容器在临时目录构建并校验产物，再写入可写挂载的 `server-plugin` 和 `ui-extension` 目录，无需挂载 `/var/run/docker.sock`。Docker 按 `restart: unless-stopped` 重启酒馆后，刷新网页即可。 |
+| 远端运行节点 | Linux 由 systemd 重启，Windows 裸机直接以无窗口方式启动 `node.exe`。Docker 节点采用方案 B，将新版本原子写入 `/data/runtime-dist/`，容器重启时优先加载。 |
+
+接入已有 SillyTavern 且未由 Launcher 托管时，网页只提供手动更新命令。在插件仓库目录执行复制的命令，将 `<SillyTavern>` 替换为实际酒馆根目录，完成后重启酒馆。如果旧版因安装器生成的启动脚本报 `UPDATE_DIRTY`，可先用原安装脚本更新一次，无需删除启动文件。
+
+旧版 Docker 只读挂载或旧节点镜像暂不支持网页热更。请按页面提示在宿主机执行一次迁移，酒馆使用 `bash agy-bridge/docker-setup.sh update`，独立节点使用 `bash ~/.agy-tavern-node-docker/docker-setup.sh node-update`。
+
+**官方 `agy` CLI 原地升级**适用于本机和远端节点。若服务端要求升级（`AGY_CLI_UPDATE_REQUIRED`），或当前节点的版本低于建议基线，可直接在「账号登录」点击「一键升级 agy」。升级器先备份当前程序，再从固定的 `antigravity.google` 官方地址获取对应平台的安装脚本。安装后立即运行 `agy --version` 自检，安装或自检失败会自动回滚。成功后只热重载空闲的 `agy acp` 子进程，无需重启酒馆或节点主进程。
+
+**更新保护**：目标正在生成回复或已有更新任务时，服务返回 HTTP 409，请等任务结束后重试。公网明文 `http://` 节点的更新与升级请求会被拦截（HTTP 403），请改用 HTTPS 或私网连接。后端仅使用预设可信源，不接受网页传入的仓库地址、分支、脚本地址、命令或 shell 参数，防止命令注入。
+
+### 异地部署与多运行节点（Remote ACP Node）
+
+高阶用户可将「本地酒馆宿主机（前端 / 存档 / 提示词编排）」与「远端 `agy` 运行端（VPS）」解耦，在控制台按需**手动指定并切换**使用本机或自建远端 VPS 上的 `agy` 运行端；未配置远端节点时，默认单节点体验零变化。
+
+#### 定位与安全红线
+
+- **严格纯手动切换，绝不做号池或自动故障切换**：所有节点切换必须由用户在控制台显式手动点击触发；严禁任何 `429` 自动故障切换（auto-failover）、多节点轮询负载均衡或跨节点剩余额度池聚合，官方 `/usage` 查询仅针对当前活跃节点单次按需执行。
+- **仅暴露私有内部协议，绝不充当 OpenAI 代理**：远端轻量服务 `agy-tavern-node`（`dist/remote-node/index.mjs`）仅提供插件私有 `/node/v1/*` 协议，**绝不暴露 `/v1/chat/completions` 或任何 OpenAI 兼容端点**；节点程序默认仅监听 `127.0.0.1:18767`，安装脚本按所选组网方式设置监听地址，所有接口强制常量时间校验 256-bit `nodeSecret`（`0o600` 落盘，含单 IP 防爆破限流），本地酒馆仍牢牢执行 `HumanIntentGate` 人类意图门禁。
+- **支持本机无 `agy` 的纯远端形态**：若本机未安装或未登录 `agy` CLI，`local` 节点会自动标记为不可用，可直接在控制台添加并显式启用远端节点作为运行端。
+- **远端工作区最小范围同步**：启用远端节点发送消息时，仅将当前活跃对话生效的 `AGENTS.md` 与已启用的工具读取提示词文件同步至您自建远端节点的 `<nodeDataDir>/clients/<clientInstanceId>/acp-workspace/`（绝不上传其他对话的独立提示词文件）；切换对话时会自动清理远端不再属于当前对话的旧文件，也可直接清理或卸载远端节点数据目录彻底清除。
+
+#### 一键部署远端节点 + 粘贴配对串（Linux / Windows / Docker）
+
+三端安装脚本的主菜单均可选 **`4`** 进入「**部署为远端运行节点（不装酒馆）**」选项，部署完成后会在当前终端输出一行 `agy-node://v1/...` 一键配对串（**绝不写入任何日志文件**）：
+
+- **Linux（VPS / 服务器 / WSL2）**：
+  ```bash
+  # 交互部署（保留终端输入，自动清理临时脚本），也可在主菜单选 4：
+  s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o "$s" && bash "$s" --mode node; rm -f "$s"
+  cd ~/antigravity-tavern-plugin  # 默认安装目录
+  bash scripts/setup-linux.sh --mode node --pair       # 随时重新打印配对串
+  bash scripts/setup-linux.sh --mode node --update     # 原地更新并重启 agy-tavern-node.service
+  bash scripts/setup-linux.sh --mode node --uninstall  # 卸载节点并移除安装目录，保留节点数据
+  ```
+- **Windows（PowerShell）**：主菜单选 `4`「**部署为远端运行节点（不装酒馆）**」，或使用 `-NodeMode` / `-Pair` / `-NodeUpdate` / `-NodeUninstall`；安装后自动后台启动，可用桌面的 `停止远端节点.bat` 和 `启动远端节点.bat` 管理节点。
+- **Docker / NAS（独立 `agy-tavern-node` 容器，绝不触碰已有 `sillytavern` 容器）**：
+  ```bash
+  s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" node-enable; rm -f "$s"  # 启动独立 agy-tavern-node 容器
+  bash ~/.agy-tavern-node-docker/docker-setup.sh node-pair       # 按需输出 agy-node://v1/... 配对串
+  bash ~/.agy-tavern-node-docker/docker-setup.sh node-update     # 更新并重启节点容器
+  bash ~/.agy-tavern-node-docker/docker-setup.sh node-uninstall  # 删除节点容器和镜像，保留数据。追加 --purge 会删除数据和登录态
+  ```
+
+**部署时的选择**
+
+- 默认端口为 `18767`。可通过 Linux `--port`、Windows `-NodePort` 或 Docker `--node-port` 指定。交互部署时若端口已占用，请换一个空闲端口。
+- 开机自启需要确认。回车同意，输入 `n` 仅本次启动。Linux 和 Docker 非交互部署默认不开启自启。Linux 无可用的 systemd 用户服务时使用 `nohup`，停止命令和 PID 文件路径见安装输出。
+- Linux 可用 `systemctl --user stop agy-tavern-node.service` 停止，改用 `restart` 重启或 `disable` 取消自启。Docker 可用 `docker stop agy-tavern-node` 和 `docker start agy-tavern-node` 暂停和恢复。
+- 终端登录默认回车跳过，配对后直接在酒馆控制台点击「网页登录」更方便；如有安全顾虑想在终端登录再输入 `y`，用鼠标选中授权链接后右键复制或按 `Ctrl+Shift+C`，按 `Ctrl+C` 会中断登录。配对串含节点密钥，请勿转发或写入日志。
+
+#### 智能绑网与 4 种自适应接入拓扑
+
+Linux / Docker 交互部署优先推荐 VPN。未发现 VPN 时，识别到云主机或仅有 `10.x` 内网地址且能探测到公网出口时推荐 `3`，其他情况推荐 `2`。Linux 检测到活跃的 ufw 或 firewalld 时，选择 `2` 或 `3` 后会询问是否放行端口。云主机还需在安全组或 VPC 防火墙放行相应 TCP 端口。
+
+非交互部署可通过 `--node-net-mode` / `-NodeNetMode` 指定以下组网方式。
+
+1. **Mesh VPN / 虚拟网卡（`vpn`，推荐）**：检测到 Tailscale（`100.64.0.0/10`）或 WireGuard / ZeroTier / TUN 时，仅绑定 VPN 内网 IP，零公网暴露且免证书；Linux `systemd` 自动配置 `After=network-online.target tailscaled.service`。
+2. **局域网直连（`lan`）**：家庭 NAS / PVE / 局域网主机自动识别主网卡 IP 并生成局域网配对串。
+3. **公网 VPS 内置自签 HTTPS（`public`，零域名 / 零 Nginx）**：自动生成带 `SAN=IP:<公网IP>` 的 ECDSA P-256 自签证书（`key.pem` 权限 `0600`），并直接将公钥证书内嵌进 `agy-node://v1/...` 配对串；本地酒馆保持 `rejectUnauthorized: true` 严格校验证书，无需关闭 TLS 校验。
+4. **已有反向代理 / SSH 隧道（`proxy`）**：仅绑定 `127.0.0.1`；在本地 Web UI 粘贴配对串后，将 `endpoint` 改为您的 `https://<域名>` 或本地 SSH 转发端口即可（Nginx 需配置 `proxy_buffering off;`）。
+
+#### 本地控制台一键配对、远端登录与用量筛选
+
+1. 打开酒馆 **`控制台 → 控制中心 → 账号登录 → 高级设置 → 运行节点 → + 添加远端节点`**，将终端输出的 `agy-node://v1/...` 粘贴进 **「粘贴一键配对串」** 输入框，系统会自动填充名称、地址、密钥与内置 HTTPS 证书并立即测试连通性。
+2. 手动切换到远端节点后，如尚未登录，在酒馆控制台点击 **「网页登录」** 并按提示完成授权。公网明文 HTTP 不支持网页登录，请使用 HTTPS、VPN 或 SSH 隧道。
+3. **节点管理与切换**：打开 **`控制台 → 控制中心 → 账号登录 → 高级设置 → 运行节点`**，可新增、编辑、测试连接、手动切换、重启或删除（5 秒原地二次确认）运行节点。切换节点后，下一轮对话会自动在目标节点无损重建上下文（首轮前缀缓存会重算一次，随后恢复增量缓存）。
+4. **多节点用量筛选**：配置任意远端节点后，**`用量统计 → Token 用量`** 卡片标题旁会出现节点范围下拉框，支持在 **`当前节点`** / 单个节点 / **`全部节点合计`** 之间切换并自动持久化记忆。
+
+</details>
+
+<details>
+<summary><strong>v0.0.3：工具读取提示词库（标准 .md / SKILL.md / 原生 Skill）与读取策略</strong></summary>
+
+### 工具读取提示词库与原生 Skill
+
+适合承载大型静态规则、文风细则、TRPG/世界观设定与排版规范，平时不占用常规对话上下文，支持逐条启停：
+
+- **三档递进模式**：
+  1. **标准 `.md`（默认）**：在 `AGENTS.md` 末尾生成静态目录，引导模型通过只读 `read_file` 读取独立 `.md` 文件；单对话隔离、即改即生效、代价最低。
+  2. **`SKILL.md` 格式封装**：以标准 YAML Frontmatter（`name` / `description`）封装落盘为 `SKILL.md`，进一步提升模型遵从度，同时保留单对话隔离与宏展开。
+  3. **原生 Skill 模式**：原生 Skill 正文独立存放在插件隔离工作区的 `.agents/skills/` 目录中，不占用 `AGENTS.md`；启用条目时仅会在 `AGENTS.md` 末尾追加一段约 435–627 B 的固定只读例外说明，并计入 `24,000 B` 总上限（切换后对已有会话点「换新会话」生效）。
+- **强制读取 / 按需读取切换**：默认 **「强制读取」**（会话首次未读时必先读完全文，已读不重读）；切为 **「按需读取」** 则仅在剧情相关时触发读取。
+- **只读导入与宏展开**：支持一键读取酒馆当前活跃预设、上传预设 JSON 勾选导入及手动新建，全程绝不修改酒馆原预设；发消息前在内存中静默展开 `{{char}}` / `{{user}}` 等酒馆宏并按哈希增量同步，内容无变化时零网络请求、零写盘。
+
+</details>
+
+<details>
+<summary><strong>v0.0.2：深色亮蓝控制台、底部状态栏胶囊与三层提示词编排</strong></summary>
 
 ![酒馆底部 ACP 状态栏胶囊](./docs/images/statusbar.png)
 
@@ -304,36 +413,6 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 | **提示词编排** | 仅 ACP 模式生效：三层提示词可视化编辑 + Raw 原文双模式、单对话独立定制，以及 **v0.0.3 新增**的工具提示词库（支持 `SKILL.md` / 原生 Skill 模式） |
 | **诊断日志** | 查看并一键复制桥接与 ACP 运行诊断日志（绝不记录任何提示词或对话正文） |
 
-### 控制中心与高级设置
-
-控制中心主视图精简为 4 张常用卡片，依次是「运行状态与会话」「账号登录」「会话保鲜策略」「使用说明」。在「账号登录」中点击 **「高级设置」**，即可切换 2 个分组。
-
-- **运行节点**（默认）可添加、测试或切换节点，统一检查版本、更新本机插件或远端节点、升级各节点的 `agy`，以及重启酒馆服务或远端节点。
-- **引擎与服务**依次提供「服务管理」「增量引擎兼容」「引擎模式」。局域网访问开关仅适用于本机 Launcher 托管的酒馆，其他环境会显示配置提示。
-
-### 网页一键更新
-
-打开「高级设置 → 运行节点」，点击「检查版本」查看本机与远端版本。在「本地节点」可更新插件，或点击「重启服务」重启由 Launcher、NAS Docker 或 Linux systemd 托管的酒馆。其他外部酒馆的重启按钮不可用。在远端节点卡片点击「重启节点」只重启该节点。
-
-「更新插件」和「更新节点」单击即执行。「升级 agy」「重启节点」「重启服务」需在 **5 秒内再次点击确认**。检查和更新均由你手动发起，没有后台定时轮询或静默升级。仅在等待重启时限时探测服务是否恢复。
-
-| 更新目标 | 更新过程与生效方式 |
-| :--- | :--- |
-| 本机插件（Linux / Windows 裸机） | 可写的 Git 安装会检查工作区，存在未提交改动时停止。仅允许快进更新，构建成功后由 Launcher 或 systemd 重启服务。无法自动重启时，请按提示重启酒馆并刷新网页。 |
-| 本机插件（NAS Docker 方案 B） | 免 SSH 热更。容器在临时目录构建并校验产物，再写入可写挂载的 `server-plugin` 和 `ui-extension` 目录，无需挂载 `/var/run/docker.sock`。Docker 按 `restart: unless-stopped` 重启酒馆后，刷新网页即可。 |
-| 远端运行节点 | Linux 由 systemd 重启，Windows 裸机直接以无窗口方式启动 `node.exe`。Docker 节点采用方案 B，将新版本原子写入 `/data/runtime-dist/`，容器重启时优先加载。 |
-
-接入已有 SillyTavern 且未由 Launcher 托管时，网页只提供手动更新命令。在插件仓库目录执行复制的命令，将 `<SillyTavern>` 替换为实际酒馆根目录，完成后重启酒馆。如果旧版因安装器生成的启动脚本报 `UPDATE_DIRTY`，可先用原安装脚本更新一次，无需删除启动文件。
-
-旧版 Docker 只读挂载或旧节点镜像暂不支持网页热更。请按页面提示在宿主机执行一次迁移，酒馆使用 `bash agy-bridge/docker-setup.sh update`，独立节点使用 `bash ~/.agy-tavern-node-docker/docker-setup.sh node-update`。
-
-**官方 `agy` CLI 原地升级**适用于本机和远端节点。若服务端要求升级（`AGY_CLI_UPDATE_REQUIRED`），或当前节点的版本低于建议基线，可直接在「账号登录」点击「一键升级 agy」。升级器先备份当前程序，再从固定的 `antigravity.google` 官方地址获取对应平台的安装脚本。安装后立即运行 `agy --version` 自检，安装或自检失败会自动回滚。成功后只热重载空闲的 `agy acp` 子进程，无需重启酒馆或节点主进程。
-
-**更新保护**：目标正在生成回复或已有更新任务时，服务返回 HTTP 409，请等任务结束后重试。公网明文 `http://` 节点的更新与升级请求会被拦截（HTTP 403），请改用 HTTPS 或私网连接。后端仅使用预设可信源，不接受网页传入的仓库地址、分支、脚本地址、命令或 shell 参数，防止命令注入。
-
-<details>
-<summary>展开查看：三层提示词编排、单对话定制与工具提示词库（v0.0.3）详解</summary>
-
 ### 三层提示词各司其职
 
 | 层级 | 注入位置与特点 | 适用场景与缓存影响 |
@@ -346,17 +425,6 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 - **全局默认 + 单对话独立定制**：通过「提示词编排」顶栏的会话下拉菜单，可维护一套 **「全局默认（全部对话共用）」**，也可为酒馆里的任意单个角色存档单独定制三层提示词（支持 **从全局复制并定制 / 从空白开始定制 / 恢复跟随全局**）。切换对话发消息时自动热切换生效，各对话的「下轮触发」预约互不干扰。
 - **提示词编辑器 / Raw 双视图**：编辑器支持按条目启停、排序、增删改与一键头部引用；`Raw` 视图采用 `<prompt name="...">...</prompt>` 与 `<tail-refs>...</tail-refs>` 闭合标签语法，实时检测未识别游离内容，未保存切换或丢弃游离内容均有防误删确认。
-
-### 工具读取提示词库与原生 Skill（v0.0.3 新增）
-
-适合承载大型静态规则、文风细则、TRPG/世界观设定与排版规范，平时不占用常规对话上下文，支持逐条启停：
-
-- **三档递进模式**：
-  1. **标准 `.md`（默认）**：在 `AGENTS.md` 末尾生成静态目录，引导模型通过只读 `read_file` 读取独立 `.md` 文件；单对话隔离、即改即生效、代价最低。
-  2. **`SKILL.md` 格式封装**：以标准 YAML Frontmatter（`name` / `description`）封装落盘为 `SKILL.md`，进一步提升模型遵从度，同时保留单对话隔离与宏展开。
-  3. **原生 Skill 模式**：原生 Skill 正文独立存放在插件隔离工作区的 `.agents/skills/` 目录中，不占用 `AGENTS.md`；启用条目时仅会在 `AGENTS.md` 末尾追加一段约 435–627 B 的固定只读例外说明，并计入 `24,000 B` 总上限（切换后对已有会话点「换新会话」生效）。
-- **强制读取 / 按需读取切换**：默认 **「强制读取」**（会话首次未读时必先读完全文，已读不重读）；切为 **「按需读取」** 则仅在剧情相关时触发读取。
-- **只读导入与宏展开**：支持一键读取酒馆当前活跃预设、上传预设 JSON 勾选导入及手动新建，全程绝不修改酒馆原预设；发消息前在内存中静默展开 `{{char}}` / `{{user}}` 等酒馆宏并按哈希增量同步，内容无变化时零网络请求、零写盘。
 
 </details>
 
@@ -404,69 +472,6 @@ agy plugin validate .   # 官方插件清单与 hooks 校验
 ```
 
 </details>
-
----
-
-## 异地部署与多运行节点（Remote ACP Node）
-
-高阶用户可将「本地酒馆宿主机（前端 / 存档 / 提示词编排）」与「远端 `agy` 运行端（VPS）」解耦，在控制台按需**手动指定并切换**使用本机或自建远端 VPS 上的 `agy` 运行端；未配置远端节点时，默认单节点体验零变化。
-
-### 定位与安全红线
-
-- **严格纯手动切换，绝不做号池或自动故障切换**：所有节点切换必须由用户在控制台显式手动点击触发；严禁任何 `429` 自动故障切换（auto-failover）、多节点轮询负载均衡或跨节点剩余额度池聚合，官方 `/usage` 查询仅针对当前活跃节点单次按需执行。
-- **仅暴露私有内部协议，绝不充当 OpenAI 代理**：远端轻量服务 `agy-tavern-node`（`dist/remote-node/index.mjs`）仅提供插件私有 `/node/v1/*` 协议，**绝不暴露 `/v1/chat/completions` 或任何 OpenAI 兼容端点**；节点程序默认仅监听 `127.0.0.1:18767`，安装脚本按所选组网方式设置监听地址，所有接口强制常量时间校验 256-bit `nodeSecret`（`0o600` 落盘，含单 IP 防爆破限流），本地酒馆仍牢牢执行 `HumanIntentGate` 人类意图门禁。
-- **支持本机无 `agy` 的纯远端形态**：若本机未安装或未登录 `agy` CLI，`local` 节点会自动标记为不可用，可直接在控制台添加并显式启用远端节点作为运行端。
-- **远端工作区最小范围同步**：启用远端节点发送消息时，仅将当前活跃对话生效的 `AGENTS.md` 与已启用的工具读取提示词文件同步至您自建远端节点的 `<nodeDataDir>/clients/<clientInstanceId>/acp-workspace/`（绝不上传其他对话的独立提示词文件）；切换对话时会自动清理远端不再属于当前对话的旧文件，也可直接清理或卸载远端节点数据目录彻底清除。
-
-### 一键部署远端节点 + 粘贴配对串（Linux / Windows / Docker）
-
-三端安装脚本的主菜单均可选 **`4`** 进入「**部署为远端运行节点（不装酒馆）**」选项，部署完成后会在当前终端输出一行 `agy-node://v1/...` 一键配对串（**绝不写入任何日志文件**）：
-
-- **Linux（VPS / 服务器 / WSL2）**：
-  ```bash
-  # 交互部署（保留终端输入，自动清理临时脚本），也可在主菜单选 4：
-  s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o "$s" && bash "$s" --mode node; rm -f "$s"
-  cd ~/antigravity-tavern-plugin  # 默认安装目录
-  bash scripts/setup-linux.sh --mode node --pair       # 随时重新打印配对串
-  bash scripts/setup-linux.sh --mode node --update     # 原地更新并重启 agy-tavern-node.service
-  bash scripts/setup-linux.sh --mode node --uninstall  # 卸载节点并移除安装目录，保留节点数据
-  ```
-- **Windows（PowerShell）**：主菜单选 `4`「**部署为远端运行节点（不装酒馆）**」，或使用 `-NodeMode` / `-Pair` / `-NodeUpdate` / `-NodeUninstall`；安装后自动后台启动，可用桌面的 `停止远端节点.bat` 和 `启动远端节点.bat` 管理节点。
-- **Docker / NAS（独立 `agy-tavern-node` 容器，绝不触碰已有 `sillytavern` 容器）**：
-  ```bash
-  s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" node-enable; rm -f "$s"  # 启动独立 agy-tavern-node 容器
-  bash ~/.agy-tavern-node-docker/docker-setup.sh node-pair       # 按需输出 agy-node://v1/... 配对串
-  bash ~/.agy-tavern-node-docker/docker-setup.sh node-update     # 更新并重启节点容器
-  bash ~/.agy-tavern-node-docker/docker-setup.sh node-uninstall  # 删除节点容器和镜像，保留数据。追加 --purge 会删除数据和登录态
-  ```
-
-**部署时的选择**
-
-- 默认端口为 `18767`。可通过 Linux `--port`、Windows `-NodePort` 或 Docker `--node-port` 指定。交互部署时若端口已占用，请换一个空闲端口。
-- 开机自启需要确认。回车同意，输入 `n` 仅本次启动。Linux 和 Docker 非交互部署默认不开启自启。Linux 无可用的 systemd 用户服务时使用 `nohup`，停止命令和 PID 文件路径见安装输出。
-- Linux 可用 `systemctl --user stop agy-tavern-node.service` 停止，改用 `restart` 重启或 `disable` 取消自启。Docker 可用 `docker stop agy-tavern-node` 和 `docker start agy-tavern-node` 暂停和恢复。
-- 终端登录默认回车跳过，配对后直接在酒馆控制台点击「网页登录」更方便；如有安全顾虑想在终端登录再输入 `y`，用鼠标选中授权链接后右键复制或按 `Ctrl+Shift+C`，按 `Ctrl+C` 会中断登录。配对串含节点密钥，请勿转发或写入日志。
-
-### 智能绑网与 4 种自适应接入拓扑
-
-Linux / Docker 交互部署优先推荐 VPN。未发现 VPN 时，识别到云主机或仅有 `10.x` 内网地址且能探测到公网出口时推荐 `3`，其他情况推荐 `2`。Linux 检测到活跃的 ufw 或 firewalld 时，选择 `2` 或 `3` 后会询问是否放行端口。云主机还需在安全组或 VPC 防火墙放行相应 TCP 端口。
-
-非交互部署可通过 `--node-net-mode` / `-NodeNetMode` 指定以下组网方式。
-
-1. **Mesh VPN / 虚拟网卡（`vpn`，推荐）**：检测到 Tailscale（`100.64.0.0/10`）或 WireGuard / ZeroTier / TUN 时，仅绑定 VPN 内网 IP，零公网暴露且免证书；Linux `systemd` 自动配置 `After=network-online.target tailscaled.service`。
-2. **局域网直连（`lan`）**：家庭 NAS / PVE / 局域网主机自动识别主网卡 IP 并生成局域网配对串。
-3. **公网 VPS 内置自签 HTTPS（`public`，零域名 / 零 Nginx）**：自动生成带 `SAN=IP:<公网IP>` 的 ECDSA P-256 自签证书（`key.pem` 权限 `0600`），并直接将公钥证书内嵌进 `agy-node://v1/...` 配对串；本地酒馆保持 `rejectUnauthorized: true` 严格校验证书，无需关闭 TLS 校验。
-4. **已有反向代理 / SSH 隧道（`proxy`）**：仅绑定 `127.0.0.1`；在本地 Web UI 粘贴配对串后，将 `endpoint` 改为您的 `https://<域名>` 或本地 SSH 转发端口即可（Nginx 需配置 `proxy_buffering off;`）。
-
-### 本地控制台一键配对与远端登录
-
-1. 打开酒馆 **`控制台 → 控制中心 → 账号登录 → 高级设置 → 运行节点 → + 添加远端节点`**，将终端输出的 `agy-node://v1/...` 粘贴进 **「粘贴一键配对串」** 输入框，系统会自动填充名称、地址、密钥与内置 HTTPS 证书并立即测试连通性。
-2. 手动切换到远端节点后，如尚未登录，在酒馆控制台点击 **「网页登录」** 并按提示完成授权。公网明文 HTTP 不支持网页登录，请使用 HTTPS、VPN 或 SSH 隧道。
-
-### 本地控制台使用
-
-- **节点管理与切换**：打开 **`控制台 → 控制中心 → 账号登录 → 高级设置 → 运行节点`**，可新增、编辑、测试连接、手动切换或删除（5 秒原地二次确认）运行节点。切换节点后，下一轮对话会自动在目标节点无损重建上下文（首轮前缀缓存会重算一次，随后恢复增量缓存）。
-- **多节点用量筛选**：配置任意远端节点后，**`用量统计 → Token 用量`** 卡片标题旁会出现节点范围下拉框，支持在 **`当前节点`** / 单个节点 / **`全部节点合计`** 之间切换并自动持久化记忆。
 
 ---
 
