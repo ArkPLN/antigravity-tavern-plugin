@@ -31,3 +31,11 @@ docs/HANDOFF_*.md
 docs/ISSUES_TRACKER.md
 docs/PROGRESS.md
 docs/phase0-findings.md
+
+# Installer-generated launchers
+/启动酒馆.bat
+/启动酒馆-浏览器模式.bat
+/启动远端节点.bat
+/停止远端节点.bat
+/start-tavern.sh
+/.agy-node-data-path

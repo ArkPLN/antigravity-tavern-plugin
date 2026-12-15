@@ -141,7 +141,7 @@ export function probeLocalAgyAvailable(options: ProbeLocalAgyOptions = {}): bool
       }
     }
 
-    if (platform === 'win32') {
+    if (platform === 'win32' && commandBase.toLowerCase() === 'agy') {
       const localAppData = env.LOCALAPPDATA ?? env.LocalAppData;
       if (typeof localAppData === 'string' && localAppData.trim().length > 0) {
         const winDefault = path.join(localAppData.trim(), 'agy', 'bin', 'agy.exe');
@@ -911,6 +911,7 @@ export class AcpNodeRegistry {
 export interface AcpNodeRouterOptions {
   registry: AcpNodeRegistry;
   localManager?: AcpManagerLike | null;
+  createLocalManager?: () => AcpManagerLike;
   /** 可选数据目录（缺省回落 `registry.getDataDir()`），供远端客户端按 `nodeId` 持久化 `acp-sessions.json`。 */
   dataDir?: string;
   workspaceDir?: string;
@@ -946,10 +947,12 @@ export interface AcpPinnedTurnHandle {
 export class AcpNodeRouter implements AcpManagerLike {
   readonly registry: AcpNodeRegistry;
 
-  private readonly localManager: AcpManagerLike | null;
+  private readonly createLocalManager?: () => AcpManagerLike;
+  private localManager: AcpManagerLike | null;
   private readonly dataDir?: string;
   private readonly workspaceDir?: string;
   private readonly resolvePromptLibraryScopes?: (chatKey?: string) => readonly string[];
+  private readonly defaultModelId: string;
   private selectedModel: string;
   private customSystemPromptAppend = '';
   private toolGuardrailMode: NarrativeToolGuardrailMode = 'none';
@@ -964,6 +967,7 @@ export class AcpNodeRouter implements AcpManagerLike {
 
   constructor(options: AcpNodeRouterOptions) {
     this.registry = options.registry;
+    this.createLocalManager = options.createLocalManager;
     this.localManager = options.localManager ?? null;
     this.dataDir =
       typeof options.dataDir === 'string' && options.dataDir.trim().length > 0
@@ -972,6 +976,7 @@ export class AcpNodeRouter implements AcpManagerLike {
     this.workspaceDir = options.workspaceDir;
     this.resolvePromptLibraryScopes = options.resolvePromptLibraryScopes;
     this.selectedModel = normalizeAcpModelId(options.defaultModelId) || DEFAULT_ACP_MODEL_ID;
+    this.defaultModelId = this.selectedModel;
     this.logger = options.logger;
     this.createRemoteClientFn = options.createRemoteClient;
     this.isBusyCallback = options.isBusy;
@@ -1018,7 +1023,7 @@ export class AcpNodeRouter implements AcpManagerLike {
       ...(this.resolvePromptLibraryScopes
         ? { resolvePromptLibraryScopes: this.resolvePromptLibraryScopes }
         : {}),
-      defaultModelId: this.selectedModel,
+      defaultModelId: this.defaultModelId,
       customSystemPromptAppend: this.customSystemPromptAppend,
       toolGuardrailMode: this.toolGuardrailMode,
       ...(this.logger ? { logger: this.logger } : {}),
@@ -1072,8 +1077,11 @@ export class AcpNodeRouter implements AcpManagerLike {
     if (active.type === 'remote') {
       return this.getRemoteClientForNode(active.id);
     }
-    if (!this.registry.isLocalAgyAvailable() || !this.localManager) {
-      return null;
+    if (!this.registry.isLocalAgyAvailable()) return null;
+    if (!this.localManager && this.createLocalManager) {
+      this.localManager = this.createLocalManager();
+      this.setCustomSystemPromptAppend(this.customSystemPromptAppend);
+      this.setToolGuardrailMode(this.toolGuardrailMode);
     }
     return this.localManager;
   }
@@ -1586,11 +1594,9 @@ export class AcpNodeRouter implements AcpManagerLike {
     if (activeRemote) {
       return activeRemote.reconnect();
     }
-    if (!this.registry.isLocalAgyAvailable() || !this.localManager) {
-      return false;
-    }
-    if (typeof this.localManager.reconnect === 'function') {
-      await this.localManager.reconnect();
+    const local = this.resolveActiveTarget();
+    if (typeof local?.reconnect === 'function') {
+      await local.reconnect();
       return true;
     }
     return false;

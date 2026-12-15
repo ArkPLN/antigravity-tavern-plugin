@@ -171,12 +171,14 @@ function normalizeSessionRecord(raw: unknown): AcpSessionRecord | null {
 export function readAcpSessionStoreSync(sessionsFile: string): {
   version: number;
   selectedModel: string;
+  selectedModelsByNode: Record<string, string>;
   sessionsByNode: Record<string, Record<string, AcpSessionRecord>>;
   corrupted: boolean;
 } {
   const empty = {
     version: 1,
     selectedModel: '',
+    selectedModelsByNode: {} as Record<string, string>,
     sessionsByNode: {} as Record<string, Record<string, AcpSessionRecord>>,
     corrupted: false,
   };
@@ -241,7 +243,19 @@ export function readAcpSessionStoreSync(sessionsFile: string): {
     }
   }
 
-  return { version, selectedModel, sessionsByNode, corrupted: false };
+  const selectedModelsByNode: Record<string, string> = Object.create(null);
+  const selections = store.selectedModelsByNode;
+  if (selections && typeof selections === 'object' && !Array.isArray(selections)) {
+    for (const [id, value] of Object.entries(selections)) {
+      const model = normalizeAcpModelId(value);
+      if (model) selectedModelsByNode[normalizeAcpSessionNodeId(id)] = model;
+    }
+  } else if (selectedModel) {
+    // Legacy stores had one selection shared by all existing buckets.
+    selectedModelsByNode[DEFAULT_ACP_SESSION_NODE_ID] = selectedModel;
+    for (const id of Object.keys(sessionsByNode)) selectedModelsByNode[id] = selectedModel;
+  }
+  return { version, selectedModel, selectedModelsByNode, sessionsByNode, corrupted: false };
 }
 
 /**
@@ -300,15 +314,16 @@ export function writeAcpSessionNodeBucketSync(
       ? ACP_SESSIONS_STORE_VERSION
       : 1;
 
-  const selectedModel =
-    normalizeAcpModelId(options.selectedModel) ||
-    existing.selectedModel ||
-    DEFAULT_ACP_MODEL_ID;
+  const selectedModelsByNode = existing.selectedModelsByNode;
+  selectedModelsByNode[nodeId] = normalizeAcpModelId(options.selectedModel) ||
+    selectedModelsByNode[nodeId] || DEFAULT_ACP_MODEL_ID;
+  const selectedModel = selectedModelsByNode[DEFAULT_ACP_SESSION_NODE_ID] || DEFAULT_ACP_MODEL_ID;
 
   const data: AcpSessionStoreData = {
     version: effectiveVersion,
     updatedAt: Date.now(),
     selectedModel,
+    selectedModelsByNode,
     sessions: { ...sortedByNode[DEFAULT_ACP_SESSION_NODE_ID] },
     sessionsByNode: sortedByNode,
   };
@@ -402,7 +417,7 @@ export class AcpSessionManager {
       this.log('warn', '会话记录文件损坏，已按空记录启动');
       return;
     }
-    if (store.selectedModel) this.selectedModel = store.selectedModel;
+    this.selectedModel = store.selectedModelsByNode[this.nodeId] || this.selectedModel;
     const ownBucket = store.sessionsByNode[this.nodeId];
     if (!ownBucket) return;
     for (const [key, record] of Object.entries(ownBucket)) {

@@ -572,6 +572,7 @@ export class AcpPromptLayersStore {
     chatKey?: string,
     expandedOverrides?: Map<string, string> | Record<string, string>,
     forceOverwriteIds?: ReadonlySet<string>,
+    materializeSharedSkills = true,
   ): SyncWorkspaceToolPromptsResult {
     const scopeInfo = this.resolveEffectiveToolScope(chatKey);
     const config = this.getConfig(chatKey);
@@ -596,10 +597,14 @@ export class AcpPromptLayersStore {
       }
     }
 
+    // Saves can clean scoped files, but only a locked turn owns .agents/skills.
+    if (!materializeSharedSkills && mode === 'native_skill') {
+      return syncWorkspaceToolPrompts(this.workspaceDir, scopeInfo.scope, [], scopeInfo.chatKey || undefined);
+    }
     const preserveExistingIds = new Set<string>();
     const itemsToWrite = enabledItems.map((item) => {
       const cached = scopeCache?.get(item.id);
-      if (cached === undefined && !forceOverwriteIds?.has(item.id)) {
+      if (mode !== 'native_skill' && cached === undefined && !forceOverwriteIds?.has(item.id)) {
         // 服务端重启后内存展开缓存为空：若磁盘上已存在该文件（上次宏展开落盘），
         // 保留磁盘内容不盲目用未展开模板覆写；若文件缺失、模板或模式变更则强制写入。
         preserveExistingIds.add(item.id);
@@ -620,7 +625,7 @@ export class AcpPromptLayersStore {
       {
         mode,
         readPolicy,
-        cleanNativeSkills: true,
+        cleanNativeSkills: materializeSharedSkills,
         ...(preserveExistingIds.size > 0 ? { preserveExistingIds } : {}),
       },
     );
@@ -631,7 +636,7 @@ export class AcpPromptLayersStore {
    *
    * 红线：
    * - 只接受当前生效作用域配置中已存在且 `enabled === true` 的 `id`（非白名单 ID 立即拒绝）；
-   * - 只原子更新 `<workspaceDir>/prompt-library/<scopeDir>/<id>.md`；
+   * - 普通模式只写作用域目录，原生 Skill 只缓存展开结果，拿到回合锁再写共享目录；
    * - 绝不触碰 `AGENTS.md`，绝不修改 `acp-prompt-layers.json` 原始模板。
    */
   syncToolPromptsExpanded(input: ToolPromptSyncRequest): {
@@ -690,7 +695,12 @@ export class AcpPromptLayersStore {
     let updatedCount = 0;
     for (const entry of validated) {
       const meta = enabledById.get(entry.id);
+      const changed = scopeCache.get(entry.id) !== entry.content;
       scopeCache.set(entry.id, entry.content);
+      if (mode === 'native_skill') {
+        if (changed) updatedCount++;
+        continue;
+      }
       const written = writeWorkspaceToolPromptFile(
         this.workspaceDir,
         scopeInfo.scope,
@@ -854,7 +864,7 @@ export class AcpPromptLayersStore {
         normalized,
       );
       try {
-        this.syncToolPromptFiles(chatKey, undefined, changedToolIds);
+        this.syncToolPromptFiles(chatKey, undefined, changedToolIds, false);
       } catch {
         this.log('warn', 'chat tool prompt library sync failed');
       }
@@ -909,14 +919,14 @@ export class AcpPromptLayersStore {
         }
       } else {
         try {
-          this.syncToolPromptFiles(key, undefined, chatChangedIds);
+          this.syncToolPromptFiles(key, undefined, chatChangedIds, false);
         } catch {
           this.log('warn', 'global-chat tool prompt library sync failed');
         }
       }
     }
     try {
-      this.syncToolPromptFiles(undefined, undefined, changedToolIds);
+      this.syncToolPromptFiles(undefined, undefined, changedToolIds, false);
     } catch {
       this.log('warn', 'global tool prompt library sync failed');
     }

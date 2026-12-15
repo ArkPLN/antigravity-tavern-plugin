@@ -1043,10 +1043,40 @@ EOF
   ok "external 模式导出完成"
 }
 
+# Both uninstall routes must snapshot the unit before it disappears.
+capture_preserved_data() {
+  local unit="$HOME/.config/systemd/user/agy-tavern-node.service"
+  if [ -f "$unit" ] && [ ! -r "$unit" ]; then return 1; fi
+  preserved_node_data="$(read_node_unit_data_dir 2>/dev/null || true)"
+  if [ -n "$preserved_node_data" ] && [[ "$preserved_node_data" != /* ]]; then
+    preserved_node_data="$INSTALL_DIR/$preserved_node_data"
+  fi
+  installed_node_data=""
+  if [ -f "$INSTALL_DIR/.agy-node-data-path" ]; then
+    installed_node_data="$(cat "$INSTALL_DIR/.agy-node-data-path")" || return 1
+  fi
+  if [ -n "$preserved_node_data" ] && [ -d "$INSTALL_DIR" ] && [ ! -e "$INSTALL_DIR/.agy-node-data-path" ]; then
+    (set -C; printf '%s\n' "$preserved_node_data" > "$INSTALL_DIR/.agy-node-data-path") || return 1
+  fi
+}
+
+contains_preserved_data() {
+  local target="$1" data=""
+  for data in "${preserved_node_data:-}" "${installed_node_data:-}" "${AGY_REMOTE_NODE_DATA_DIR:-}" "$HOME/.agy-tavern-node" \
+              "${preserved_managed_data:-}" "${preserved_cli_data:-}"; do
+    if [ -n "$data" ] && is_same_or_subpath "$target" "$data"; then return 0; fi
+  done
+  return 1
+}
+
 remove_path_if_present() {
   local target="$1"
   [ -n "$target" ] || return 1
   if [ -e "$target" ] || [ -L "$target" ]; then
+    if contains_preserved_data "$target"; then
+      warn "已保留包含用户数据的目录：$target"
+      return 1
+    fi
     rm -rf "$target"
     ok "已移除：$target"
     return 0
@@ -1055,6 +1085,9 @@ remove_path_if_present() {
 }
 
 mode_uninstall() {
+  local preserved_node_data="" installed_node_data=""
+  local preserved_managed_data="$MANAGED_PLUGIN_DATA" preserved_cli_data="$CLI_PLUGIN_DATA"
+  capture_preserved_data || die "无法读取或保存节点数据路径，已取消卸载。"
   step "卸载 Antigravity Tavern Plugin"
   local removed_any=0
   local was_running=0
@@ -1132,6 +1165,8 @@ mode_uninstall() {
 
   if [ "$has_managed_st" -eq 1 ] && [ "$keep_managed_st" -eq 0 ]; then
     stop_standalone_st_systemd
+    preserved_managed_data=""
+    preserved_cli_data=""
     if remove_path_if_present "$MANAGED_PLUGIN_DATA"; then removed_any=1; fi
     if remove_path_if_present "$CLI_PLUGIN_DATA"; then removed_any=1; fi
   else
@@ -1149,7 +1184,11 @@ mode_uninstall() {
       case "$PWD" in
         "$INSTALL_DIR"|"$INSTALL_DIR"/*) cd "$HOME" || true ;;
       esac
-      if remove_path_if_present "$INSTALL_DIR"; then removed_any=1; fi
+      if contains_preserved_data "$INSTALL_DIR"; then
+        warn "已保留包含用户数据的安装目录：$INSTALL_DIR"
+      elif remove_path_if_present "$INSTALL_DIR"; then
+        removed_any=1
+      fi
     else
       warn "跳过删除目录（未识别为本插件仓库目录）：$INSTALL_DIR"
     fi
@@ -1672,14 +1711,6 @@ is_same_or_subpath() {
 read_node_unit_data_dir() {
   local unit_file="$HOME/.config/systemd/user/agy-tavern-node.service"
   [ -f "$unit_file" ] || return 1
-  local env_val=""
-  env_val="$(sed -n 's/^Environment=AGY_REMOTE_NODE_DATA_DIR=//p' "$unit_file" | head -n 1 || true)"
-  env_val="${env_val#\"}"
-  env_val="${env_val%\"}"
-  if [ -n "$env_val" ]; then
-    printf '%s' "$env_val"
-    return 0
-  fi
   local exec_line=""
   exec_line="$(sed -n 's/^ExecStart=//p' "$unit_file" | head -n 1 || true)"
   if [ -n "$exec_line" ]; then
@@ -1691,6 +1722,14 @@ read_node_unit_data_dir() {
       printf '%s' "$val"
       return 0
     fi
+  fi
+  local env_val=""
+  env_val="$(sed -n 's/^Environment="\{0,1\}AGY_REMOTE_NODE_DATA_DIR=//p' "$unit_file" | head -n 1 || true)"
+  env_val="${env_val#\"}"
+  env_val="${env_val%\"}"
+  if [ -n "$env_val" ]; then
+    printf '%s' "$env_val"
+    return 0
   fi
   return 1
 }
@@ -2298,6 +2337,9 @@ mode_node_install() {
   cfg_path="$(resolve_node_config_path)"
   save_node_pair_meta "$node_port"
   write_node_systemd_unit "$node_port"
+  local data_marker="$INSTALL_DIR/.agy-node-data-path"
+  [ ! -L "$data_marker" ] || die "节点数据路径记录不能是符号链接。"
+  resolve_node_data_dir > "$data_marker"
 
   configure_node_firewall "$node_port"
   start_node_service "$node_port"
@@ -2373,6 +2415,9 @@ is_install_dir_shared_with_tavern() {
 }
 
 mode_node_uninstall() {
+  local preserved_node_data="" installed_node_data=""
+  local preserved_managed_data="$MANAGED_PLUGIN_DATA" preserved_cli_data="$CLI_PLUGIN_DATA"
+  capture_preserved_data || die "无法读取或保存节点数据路径，已取消卸载。"
   step "卸载 Remote ACP Node（agy-tavern-node）"
   local removed_any=0
   local node_data_dir=""
@@ -2398,19 +2443,17 @@ mode_node_uninstall() {
   if [ -d "$INSTALL_DIR" ]; then
     if [ -f "$INSTALL_DIR/plugin.json" ] || [ -f "$INSTALL_DIR/scripts/setup-linux.sh" ]; then
       local preserve_reason=""
-      if is_same_or_subpath "$INSTALL_DIR" "$node_data_dir"; then
-        preserve_reason="节点数据目录（$node_data_dir）位于或等同于安装目录内"
-      elif [ -n "${MANAGED_PLUGIN_DATA:-}" ] && is_same_or_subpath "$INSTALL_DIR" "$MANAGED_PLUGIN_DATA"; then
-        preserve_reason="SillyTavern 托管数据目录（$MANAGED_PLUGIN_DATA）位于安装目录内"
-      elif [ -n "${CLI_PLUGIN_DATA:-}" ] && is_same_or_subpath "$INSTALL_DIR" "$CLI_PLUGIN_DATA"; then
-        preserve_reason="SillyTavern 插件数据目录（$CLI_PLUGIN_DATA）位于安装目录内"
+      if contains_preserved_data "$INSTALL_DIR"; then
+        preserve_reason="安装目录包含节点或酒馆数据"
       elif is_install_dir_shared_with_tavern "$INSTALL_DIR"; then
         preserve_reason="当前安装目录与 SillyTavern 服务共用（检测到 start-tavern.sh 或酒馆 systemd 服务）"
       fi
 
       if [ -n "$preserve_reason" ]; then
-        if remove_path_if_present "$INSTALL_DIR/dist/remote-node"; then removed_any=1; fi
-        warn "已保留安装目录 $INSTALL_DIR（原因：${preserve_reason}），仅移除了远端节点构建产物以保护节点数据与共用酒馆文件。"
+        if ! contains_preserved_data "$INSTALL_DIR/dist/remote-node" && remove_path_if_present "$INSTALL_DIR/dist/remote-node"; then
+          removed_any=1
+        fi
+        warn "已保留安装目录 $INSTALL_DIR（原因：${preserve_reason}）。"
       else
         case "$PWD" in
           "$INSTALL_DIR"|"$INSTALL_DIR"/*) cd "$HOME" || true ;;

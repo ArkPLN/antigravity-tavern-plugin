@@ -216,6 +216,7 @@ export interface AcpSessionRecord {
 
 /** <dataDir>/acp-sessions.json 的磁盘结构（兼容 v1 与 v2 按节点隔离）。 */
 export interface AcpSessionStoreData {
+  selectedModelsByNode?: Record<string, string>;
   version: number;
   updatedAt: number;
   /** 全局默认模型（新建会话与无绑定会话时的回落值）。 */
@@ -320,6 +321,7 @@ export interface AcpEnsureSessionResult {
 
 /** promptStream 入参。 */
 export interface AcpPromptStreamOptions extends AcpStreamCallbacks {
+  expectedSessionId?: string;
   chatKey: string;
   text: string;
   /** 本轮期望模型（缺省沿用绑定模型 / 全局模型）。 */

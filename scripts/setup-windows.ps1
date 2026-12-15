@@ -479,8 +479,14 @@ function Ensure-AgyCli {
   }
 
   Write-Step $script:M.agy_installing
-  $installScript = Invoke-RestMethod -Uri 'https://antigravity.google/cli/install.ps1'
-  Invoke-Expression $installScript
+  $installer = Join-Path ([IO.Path]::GetTempPath()) ('agy-install-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://antigravity.google/cli/install.ps1' -OutFile $installer
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
+    if ($LASTEXITCODE -ne 0) { throw $script:M.agy_after_err }
+  } finally {
+    Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue
+  }
   Refresh-SessionPath
 
   $agyBin = Find-AgyExecutable
@@ -743,10 +749,51 @@ function Ensure-ExternalEnableServerPlugins {
   Write-Ok (Format-Msg $script:M.ext_cfg_updated @($bakPath))
 }
 
+function Get-PreservedNodePaths {
+  param([string]$RepoDir)
+  Get-NodeDataDir
+  Join-Path $env:USERPROFILE '.agy-tavern-node'
+  if (-not $RepoDir) { return }
+  $marker = Join-Path $RepoDir '.agy-node-data-path'
+  if (Test-Path -LiteralPath $marker -PathType Leaf) {
+    [IO.File]::ReadAllText($marker).Trim()
+  }
+  # Older installers only inherited the data directory from the parent environment.
+  if ((Test-Path -LiteralPath (Join-Path $RepoDir 'plugin.json') -PathType Leaf) -and
+      -not (Test-Path -LiteralPath $marker)) {
+    Get-ChildItem -LiteralPath $RepoDir -File -Recurse -Force -Filter ('node-config' + '.json') |
+      ForEach-Object { $_.DirectoryName }
+  }
+  foreach ($file in @((Get-NodeStartupPath), (Join-Path $RepoDir $script:M.bat_name_node))) {
+    if (Test-Path -LiteralPath $file -PathType Leaf) {
+      $line = [IO.File]::ReadAllText($file).Replace('%%', '%')
+      if ($line -match '--data-dir(?:=|\s+)("[^"]+"|\S+)') {
+        $raw = $Matches[1].Trim('"')
+        if ([IO.Path]::IsPathRooted($raw)) { $raw } else { Join-Path $RepoDir $raw }
+      }
+    }
+  }
+}
+
+function Test-ContainsPreservedData {
+  param([string]$TargetPath, [string[]]$Paths)
+  $parent = [IO.Path]::GetFullPath($TargetPath).TrimEnd('\') + '\'
+  foreach ($item in $Paths) {
+    if (-not $item) { continue }
+    $child = [IO.Path]::GetFullPath($item).TrimEnd('\') + '\'
+    if ($child.StartsWith($parent, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+  }
+  return $false
+}
+
 function Remove-PathIfPresent {
   param([string]$TargetPath)
   if ([string]::IsNullOrWhiteSpace($TargetPath)) { return $false }
   if (-not (Test-Path -LiteralPath $TargetPath)) { return $false }
+  if (Test-ContainsPreservedData $TargetPath $preservedPaths) {
+    Write-WarnLine "Keeping directory containing user data: $TargetPath"
+    return $false
+  }
   Remove-Item -LiteralPath $TargetPath -Recurse -Force
   Write-Ok (Format-Msg $script:M.uninst_removed @($TargetPath))
   return $true
@@ -797,6 +844,7 @@ function Invoke-AgyTavernUninstall {
   Write-Step $script:M.uninst_start
   $removedAny = $false
 
+  $preservedPaths = @(Get-PreservedNodePaths $InstallDir)
   # 0. Stop any running Remote ACP Node and clean up its launchers & startup entries (keeps .agy-tavern-node data).
   try {
     Stop-RemoteNode -RepoDir $InstallDir
@@ -865,6 +913,7 @@ function Invoke-AgyTavernUninstall {
     if (Remove-PathIfPresent -TargetPath $managedRoot) { $removedAny = $true }
     if (Remove-PathIfPresent -TargetPath $cliRoot) { $removedAny = $true }
   } else {
+    $preservedPaths += @($managedRoot, $cliRoot)
     foreach ($dataDir in @($managedRoot, $cliRoot)) {
       $mSrv = Join-Path $dataDir 'sillytavern\plugins\agy-tavern-bridge'
       $mUi = Join-Path $dataDir 'tavern-data\default-user\extensions\agy-tavern-bridge-ui'
@@ -877,7 +926,9 @@ function Invoke-AgyTavernUninstall {
   if ($InstallDir -and (Test-Path -LiteralPath $InstallDir -PathType Container)) {
     $hasManifest = Test-Path -LiteralPath (Join-Path $InstallDir 'plugin.json') -PathType Leaf
     $hasScript = Test-Path -LiteralPath (Join-Path $InstallDir 'scripts\setup-windows.ps1') -PathType Leaf
-    if ($hasManifest -or $hasScript) {
+    if (Test-ContainsPreservedData $InstallDir $preservedPaths) {
+      Write-WarnLine "Keeping directory containing user data: $InstallDir"
+    } elseif ($hasManifest -or $hasScript) {
       $fullInstall = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
       $fullCwd = [System.IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
       if ($fullCwd.ToLowerInvariant().StartsWith($fullInstall.ToLowerInvariant())) {
@@ -1138,11 +1189,7 @@ function Invoke-AgyTavernUpdate {
     if (-not $repoDir) { $repoDir = $candidateDir }
     Ensure-NodeJs
     Ensure-Git
-    if (Test-Path -LiteralPath (Join-Path $repoDir '.git')) {
-      try { & git.exe -C $repoDir pull --ff-only } catch {}
-    }
-    Build-RemoteNode -InstallDir $repoDir
-    Write-Ok $script:M.node_update_ok
+    Update-RemoteNode -RepoDir $repoDir
     return
   }
   Write-Host ''
@@ -1809,6 +1856,13 @@ function Start-RemoteNode {
   if ($Network.CertPath -and $Network.KeyPath) {
     $arguments += ' --tls-cert "{0}" --tls-key "{1}"' -f $Network.CertPath, $Network.KeyPath
   }
+  $nodeDataPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Get-NodeDataDir))
+  $marker = Join-Path $RepoDir '.agy-node-data-path'
+  if ((Test-Path -LiteralPath $marker) -and ((Get-Item -LiteralPath $marker -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Invalid node data marker.'
+  }
+  if ($env:AGY_REMOTE_NODE_DATA_DIR) { [IO.File]::WriteAllText($marker, $nodeDataPath) }
+  $arguments += ' --data-dir "{0}"' -f $nodeDataPath.TrimEnd('\')
   $commandLine = '"{0}" {1}' -f $nodeExe, $arguments
   Write-NodeLaunchers -RepoDir $RepoDir -CommandLine $commandLine -DesktopDir (Get-NodeDesktopDir)
   Set-NodeStartup -CommandLine $commandLine -RepoDir $RepoDir -Interactive $Interactive
@@ -1857,6 +1911,99 @@ function Wait-NodePairExit {
   do {
     $answer = (Read-Host $script:M.node_pair_wait).Trim()
   } until ($answer -in @('exit', 'quit'))
+}
+
+function Get-RunningRemoteNode {
+  param([string]$RepoDir)
+  $entry = [regex]::Escape((Join-Path $RepoDir 'dist\remote-node\index.mjs'))
+  $pattern = '^\s*(?:"(?:[^"]*\\)?node(?:\.exe)?"|(?:[^\s"]*\\)?node(?:\.exe)?)\s+((?:"' + $entry + '"|' + $entry + ')(?:\s+.*)?)$'
+  foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name = 'node.exe'")) {
+    if ($proc.CommandLine -match $pattern) {
+      $arguments = $Matches[1]
+      if ($arguments -notmatch '--(print-|save-)' -and $arguments -match '\s--port[= ](\d+)(?:\s|$)') {
+        [pscustomobject]@{ Id = $proc.ProcessId; Created = $proc.CreationDate; Arguments = $arguments; Port = [int]$Matches[1] }
+      }
+    } elseif ($proc.CommandLine -match '\s"?dist\\remote-node\\index\.mjs"?\s+--host') {
+      Write-WarnLine 'Relative node entry detected. Verify its installation and restart it manually.'
+    }
+  }
+}
+
+function Test-UpdatedNodeHealth {
+  param($Child, $Previous, [string]$ExpectedCommit, [string]$RepoDir)
+  $nodeData = Get-NodeDataDir
+  if ($Previous.Arguments -match '--data-dir(?:=|\s+)("[^"]+"|\S+)') {
+    $nodeData = $Matches[1].Trim('"')
+    if (-not [IO.Path]::IsPathRooted($nodeData)) { $nodeData = Join-Path $RepoDir $nodeData }
+  }
+  $port = $Previous.Port
+  for ($attempt = 0; $attempt -lt 10; $attempt++) {
+    if ($Child.WaitForExit(500)) { return $false }
+    try {
+      $listener = Get-NetTCPConnection -LocalPort $port -State Listen -OwningProcess $Child.Id -ErrorAction Stop | Select-Object -First 1
+      if (-not $listener) { continue }
+      # Limit authenticated probes to a child-owned loopback listener.
+      if ($listener.LocalAddress -notin @('127.0.0.1', '0.0.0.0') -or $Previous.Arguments -match '--tls-cert') { return $false }
+      $token = $env:AGY_REMOTE_NODE_SECRET
+      if (-not $token) {
+        $configFile = Join-Path $nodeData ('node-config' + '.json')
+        $token = ([IO.File]::ReadAllText($configFile) | ConvertFrom-Json).secret
+      }
+      if (-not $token) { return $false }
+      $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$port/node/v1/health")
+      $request.Proxy = $null
+      $request.AllowAutoRedirect = $false
+      $request.Timeout = 2000
+      $request.Headers['Authorization'] = 'Bearer ' + $token
+      $response = $request.GetResponse()
+      try {
+        $reader = New-Object IO.StreamReader($response.GetResponseStream())
+        $health = $reader.ReadToEnd() | ConvertFrom-Json
+        return ($health.ok -and $ExpectedCommit -and $health.commit -eq $ExpectedCommit)
+      } finally { $response.Close() }
+    } catch { continue }
+  }
+  return $false
+}
+
+function Start-UpdatedNodeProcess {
+  param([Diagnostics.ProcessStartInfo]$StartInfo)
+  return [Diagnostics.Process]::Start($StartInfo)
+}
+
+function Update-RemoteNode {
+  param([string]$RepoDir)
+  $RepoDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepoDir)
+  $running = @(Get-RunningRemoteNode $RepoDir)
+  if (-not (Test-Path -LiteralPath (Join-Path $RepoDir '.git'))) { throw 'Node update requires a Git checkout.' }
+  & git.exe -C $RepoDir pull --ff-only
+  if ($LASTEXITCODE -ne 0) { throw 'Git pull failed. Node update cancelled.' }
+  $expected = & git.exe -C $RepoDir rev-parse --short HEAD
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the node revision.' }
+  Build-RemoteNode -InstallDir $RepoDir
+  $manual = 'Node built but restart could not be verified. Check the version in Tavern and restart manually if needed.'
+  $unverified = $false
+  foreach ($previous in $running) {
+    try {
+      $current = Get-RunningRemoteNode $RepoDir | Where-Object { $_.Id -eq $previous.Id -and $_.Created -eq $previous.Created }
+      if (-not $current) { throw 'Node process changed.' }
+      $start = New-Object System.Diagnostics.ProcessStartInfo
+      $start.FileName = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+      $start.WorkingDirectory = $RepoDir
+      $start.Arguments = $previous.Arguments
+      $start.UseShellExecute = $false
+      $start.CreateNoWindow = $true
+      $old = Get-Process -Id $previous.Id -ErrorAction Stop
+      Stop-Process -InputObject $old -Force -ErrorAction Stop
+      if (-not $old.WaitForExit(5000)) { throw 'Node stop timed out.' }
+      $child = Start-UpdatedNodeProcess $start
+      if (-not (Test-UpdatedNodeHealth $child $previous $expected $RepoDir)) {
+        $unverified = $true
+      }
+    } catch { throw $manual }
+  }
+  if ($unverified) { Write-WarnLine $manual; return }
+  Write-Ok $script:M.node_update_ok
 }
 
 function Build-RemoteNode {
@@ -2216,15 +2363,17 @@ function Invoke-AgyTavernSetup {
   if ($selectedMode -eq 'node-update') {
     Ensure-NodeJs
     Ensure-Git
-    if (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
-      try { & git.exe -C $InstallDir pull --ff-only } catch {}
-    }
-    Build-RemoteNode -InstallDir $InstallDir
-    Write-Ok $script:M.node_update_ok
+    Update-RemoteNode -RepoDir $InstallDir
     return
   }
 
   if ($selectedMode -in @('node-stop', 'node-uninstall')) {
+    if ($selectedMode -eq 'node-uninstall') {
+      $preservedPaths = @(Get-PreservedNodePaths $InstallDir)
+      if (Test-ContainsPreservedData $InstallDir $preservedPaths) {
+        Write-WarnLine "Keeping directory containing node data: $InstallDir"
+      }
+    }
     Stop-RemoteNode -RepoDir $InstallDir
     if ($selectedMode -eq 'node-stop') { return }
     foreach ($startupFile in @((Get-NodeStartupPath), (Get-LegacyNodeStartupPath))) {

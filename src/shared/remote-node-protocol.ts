@@ -191,6 +191,7 @@ export interface RemoteWorkspaceSyncResponse {
 }
 
 export interface RemoteEnsureSessionRequest {
+  expectedSessionId?: string;
   chatKey: string;
   sessionId?: string;
   modelId?: string;
@@ -209,6 +210,7 @@ export interface RemoteEnsureSessionResponse {
 }
 
 export interface RemoteTurnPromptRequest {
+  expectedSessionId?: string;
   turnId: string;
   sessionId: string;
   text: string;

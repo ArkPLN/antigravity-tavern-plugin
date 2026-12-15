@@ -380,6 +380,9 @@ export function explainAcpErrorCode(rawCode: string): string {
   if (upper.includes('REMOTE_NODE_UNREACHABLE')) {
     return '无法连接到远端运行端（502 REMOTE_NODE_UNREACHABLE）；请检查远端服务是否运行、host:port 地址是否正确，以及 Tailscale / 私网 / 防火墙连通性。';
   }
+  if (upper.includes('REMOTE_NODE_SESSION_LOST')) {
+    return '远端会话恢复失败，本轮已中止，请重新发送。';
+  }
   if (upper.includes('REMOTE_NODE_SESSION_BUSY')) {
     return '远端运行端当前会话仍有上一轮正在取消收尾（409 REMOTE_NODE_SESSION_BUSY）；请稍等 1~3 秒后重试。';
   }
@@ -566,7 +569,7 @@ export function classifyAcpError(error: unknown): AcpErrorClassification {
   const upper = updateRequired ? AGY_UPDATE_CODE : (errorCode + ' ' + rawCode).toUpperCase();
   const { httpStatus, errorType } = inferHttpAndType(upper);
   const explanation = explainAcpErrorCode(errorCode);
-  const userMessage = '请求失败（错误码：' + errorCode + '）';
+  const userMessage = errorCode === 'REMOTE_NODE_SESSION_LOST' ? explanation : '请求失败（错误码：' + errorCode + '）';
 
   return {
     errorCode,

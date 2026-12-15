@@ -549,6 +549,7 @@ export class RemoteAcpNodeClient {
   private readonly workspaceDir?: string;
   private readonly sessionsFile: string;
   private selectedModel: string;
+  private modelRequestSequence = 0;
   private customSystemPromptAppend: string;
   private toolGuardrailMode: NarrativeToolGuardrailMode;
   private readonly requestTimeoutMs: number;
@@ -619,6 +620,7 @@ export class RemoteAcpNodeClient {
     if (!this.sessionsFile) return;
     const store = readAcpSessionStoreSync(this.sessionsFile);
     if (store.corrupted) return;
+    this.selectedModel = store.selectedModelsByNode[this.nodeId] || this.selectedModel;
     const bucket = store.sessionsByNode[this.nodeId];
     if (!bucket) return;
     for (const [key, record] of Object.entries(bucket)) {
@@ -1106,7 +1108,7 @@ export class RemoteAcpNodeClient {
   async ensureSession(
     chatKey: string,
     requestedModel?: string,
-    options?: { switchModel?: boolean; title?: string; forceNew?: boolean },
+    options?: { switchModel?: boolean; title?: string; forceNew?: boolean; expectedSessionId?: string },
   ): Promise<AcpEnsureSessionResult> {
     this.assertUsable();
     const key = normalizeAcpChatKey(chatKey);
@@ -1127,6 +1129,7 @@ export class RemoteAcpNodeClient {
     const sendEnsure = async (forceNewFlag: boolean): Promise<RemoteEnsureSessionResponse> => {
       const reqBody: RemoteEnsureSessionRequest = {
         chatKey: key,
+        ...(options?.expectedSessionId ? { expectedSessionId: options.expectedSessionId } : {}),
         ...(existing?.sessionId && !forceNewFlag ? { sessionId: existing.sessionId } : {}),
         ...(desiredModel ? { modelId: desiredModel } : {}),
         ...(this.customSystemPromptAppend
@@ -1154,12 +1157,16 @@ export class RemoteAcpNodeClient {
       this.lastConfirmedManifestHash = null;
       this.lastSyncedFileHashes.clear();
       await this.syncWorkspace(true, { chatKey: key });
-      if (resp.recreated) {
+      if (resp.recreated && !options?.expectedSessionId) {
         resp = await sendEnsure(true);
       }
     }
 
     const sessionId = normalizeAcpSessionId(resp.sessionId);
+    // Older nodes may ignore expectedSessionId. Reject before replacing the bucket.
+    if (options?.expectedSessionId && (resp.recreated || sessionId !== options.expectedSessionId)) {
+      throw new RemoteNodeProtocolError('远端会话恢复失败，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
+    }
     if (!sessionId) {
       throw new RemoteNodeProtocolError(
         'Remote node returned invalid sessionId.',
@@ -1257,6 +1264,7 @@ export class RemoteAcpNodeClient {
     }
 
     const ensured = await this.ensureSession(key, options.modelId, {
+      expectedSessionId: options.expectedSessionId,
       switchModel: options.switchModel,
       title: options.title,
     });
@@ -1270,6 +1278,7 @@ export class RemoteAcpNodeClient {
     const reqBody: RemoteTurnPromptRequest = {
       turnId,
       sessionId: ensured.sessionId,
+      expectedSessionId: ensured.sessionId,
       text: promptText,
       modelId: ensured.modelId,
       ...(tailDispatchText ? { tailDispatchText } : {}),
@@ -1592,6 +1601,9 @@ export class RemoteAcpNodeClient {
         req.end();
       });
 
+      if (result.sessionId !== ensured.sessionId) {
+        throw new RemoteNodeProtocolError('远端会话已更换，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
+      }
       return result;
     } finally {
       this.busyChats.delete(key);
@@ -1603,10 +1615,11 @@ export class RemoteAcpNodeClient {
     if (!forceRefresh && this.cachedModels.length > 0) {
       return [...this.cachedModels];
     }
+    const sequence = ++this.modelRequestSequence;
     await this.ensureHandshake();
     const resp = await this.requestJson<RemoteNodeModelsResponse>('GET', '/node/v1/models');
     const normalized = normalizeAcpModelInfoList(resp.models);
-    this.cachedModels = normalized;
+    if (sequence === this.modelRequestSequence) this.cachedModels = normalized;
     this.connected = true;
     return [...normalized];
   }
@@ -1652,6 +1665,7 @@ export class RemoteAcpNodeClient {
     const normalized = normalizeAcpModelId(modelId);
     if (normalized) {
       this.selectedModel = normalized;
+      this.persistSessions();
     }
     return this.selectedModel;
   }

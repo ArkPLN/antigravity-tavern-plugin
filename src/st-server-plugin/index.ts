@@ -557,6 +557,7 @@ function ensureNodeRegistry(): AcpNodeRegistry | null {
   if (!dir) return null;
   try {
     nodeRegistryRef = new AcpNodeRegistry({
+      acpCommand: readAcpRuntimeConfig(dir).acpCommand,
       dataDir: dir,
       ...(localAgyProbeOverride
         ? { probeLocalAgy: localAgyProbeOverride }
@@ -4187,7 +4188,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         fetchedAt: entry.fetchedAt,
       };
       // 仅当模型列表相对旧缓存确实发生变化时，才通过 SSE 推送给前端刷新并提示；无变化保持静默。
-      if (info.changed && info.hadPrevious && isAcpBranchActive()) {
+      if (info.changed && info.hadPrevious && isAcpBranchActive() && !getActiveRemoteNodeInfo()) {
         acpController?.broadcastModelsUpdated(entry.models, entry.fetchedAt);
       }
     },
@@ -4550,7 +4551,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   function localUpdateOptions() {
     const env = process.env;
     const target = 'plugin' as const;
-    const { mode, manualCommand } = detectUpdateMode({ target, repoRoot, env });
+    const { mode, manualCommand } = detectUpdateMode({
+      target, repoRoot, env, pluginDir: resolvePluginFileDir(),
+      launcherManaged: !!env.AGY_TAVERN_LAUNCHER_PORT && canRestartLocalService(pluginDataDir),
+    });
     const meta = mode === 'docker-hot'
       ? readBuildMeta(env.AGY_TAVERN_PLUGIN_DIR || resolvePluginFileDir()) : null;
     const canRestart = mode === 'docker-hot' || (mode === 'git' &&

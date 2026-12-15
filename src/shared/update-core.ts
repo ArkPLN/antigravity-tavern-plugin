@@ -39,6 +39,8 @@ export interface UpdateOptions extends UpdateDeps {
   target?: Target;
   repoRoot?: string;
   pluginDir?: string;
+  launcherManaged?: boolean;
+  manualCommand?: string;
   uiDir?: string;
   runtimeDistDir?: string;
   mode?: UpdateMode;
@@ -185,6 +187,11 @@ export function detectUpdateMode(o: UpdateOptions & { target: Target }): {
     const hot = plugin ? writable(dirs.plugin) && writable(dirs.ui)
       : writable(io.existsSync(dirs.runtime) ? dirs.runtime : path.dirname(dirs.runtime));
     return hot ? { mode: 'docker-hot' } : { mode: 'docker-readonly', manualCommand: manual(target) };
+  }
+  if (plugin && o.pluginDir && !o.launcherManaged &&
+      (!repoRoot || path.relative(path.join(repoRoot, 'dist/st-server-plugin'), o.pluginDir))) {
+    // External copies can use custom ST data roots. Never guess a deployment destination.
+    return { mode: 'readonly', manualCommand: 'git pull --ff-only && npm ci --ignore-scripts && npm run build && node scripts/export-st-bundle.mjs --st-root "<SillyTavern>"' };
   }
   if (repoRoot && io.existsSync(path.join(repoRoot, '.git')) && writable(repoRoot)) {
     return { mode: 'git', repoRoot };
@@ -353,15 +360,18 @@ export async function checkRemoteRepoLatest(o: UpdateOptions): Promise<RemoteNod
     const { latestCommit, latestVersion } = latest;
     const differentCommit = !!currentCommit && !!latestCommit
       && !currentCommit.startsWith(latestCommit) && !latestCommit.startsWith(currentCommit);
+    // A checkout already at upstream may still be serving an older bundle.
+    const staleRuntime = differentCommit && updateMode === 'git' && 'behindCount' in latest &&
+      latest.behindCount === 0 && latestCommit === await run(o, 'git', ['rev-parse', '--short', 'HEAD'], o.repoRoot);
     const agyVersion = await probeAgyVersion(o);
     return {
       ok: true, currentVersion, currentCommit, ...latest, updateMode,
-      updateAvailable: compareSemver(latestVersion, currentVersion) > 0 ||
+      updateAvailable: staleRuntime || compareSemver(latestVersion, currentVersion) > 0 ||
         ('behindCount' in latest && typeof latest.behindCount === 'number' ? latest.behindCount > 0 : differentCommit),
       agyVersion, agyOutdated: isAgyVersionOutdated(agyVersion),
       minRecommendedAgyVersion: MIN_RECOMMENDED_AGY_VERSION,
       platform: normalizeRuntimePlatform(o.platform), checkedAt: Date.now(),
-      ...(updateMode.endsWith('readonly') ? { manualCommand: manual(target) } : {}),
+      ...(updateMode.endsWith('readonly') ? { manualCommand: o.manualCommand || manual(target) } : {}),
     };
   } catch {
     throw new UpdateError(502, 'UPDATE_CHECK_FAILED', '检查更新失败，请检查仓库、上游分支和网络代理设置。');
@@ -407,20 +417,109 @@ async function build(o: UpdateOptions, target: Target, root: string, docker: boo
   return { newVersion, newCommit };
 }
 
+const rootLaunchers = new Set([
+  '启动酒馆.bat', '启动酒馆-浏览器模式.bat', '启动远端节点.bat', '停止远端节点.bat', 'start-tavern.sh'
+]);
+
 async function gitUpdate(o: UpdateOptions, target: Target) {
   const root = o.repoRoot;
   if (!root) throw new Error('缺少仓库目录');
+  const io = o.fs ?? fs;
   const git = (...args: string[]) => run(o, 'git', args, root);
-  if (await git('status', '--porcelain')) {
-    throw new UpdateError(409, 'UPDATE_DIRTY', '存在未提交的本地修改，为避免覆盖已取消自动更新。请先提交或保存修改。');
-  }
+  const checkClean = async () => {
+    // -z returns literal UTF-8 even under core.quotepath=true.
+    const status = await git('status', '--porcelain', '-z', '--untracked-files=all');
+    if (status.split('\0').some(row => row && !(row.startsWith('?? ') && rootLaunchers.has(row.slice(3))))) {
+      throw new UpdateError(409, 'UPDATE_DIRTY', '存在未提交的本地修改，为避免覆盖已取消自动更新。请先提交或保存修改。');
+    }
+  };
+  await checkClean();
+  const previous = commit(await git('rev-parse', 'HEAD'));
+  const lock = commit(await git('rev-parse', 'HEAD:package-lock.json'));
+  const pullError = () => new UpdateError(502, 'UPDATE_PULL_FAILED', '拉取失败，请检查网络和分支能否快进合并。服务未重启。');
+  let next: string;
   try {
     await git('fetch', '--quiet');
-    await git('pull', '--ff-only');
-  } catch {
-    throw new UpdateError(502, 'UPDATE_PULL_FAILED', '拉取失败，请检查网络和分支能否快进合并。服务未重启。');
+    next = commit(await git('rev-parse', '@{u}'));
+    if (!previous || !next || !lock) throw pullError();
+    await git('merge-base', '--is-ancestor', previous, next);
+  } catch { throw pullError(); }
+
+  const entries = ['remote-node/index.mjs'];
+  if (target === 'plugin') entries.push('launcher/index.mjs', 'st-server-plugin/index.mjs',
+    'st-ui-extension/index.js', 'st-ui-extension/manifest.json', 'st-ui-extension/style.css',
+    'hooks/pre-invocation.mjs', 'hooks/pre-tool-use.mjs', 'hooks/stop.mjs');
+  const valid = (dir: string, file: string) => {
+    const stat = io.lstatSync(path.join(dir, 'dist', file), { throwIfNoEntry: false });
+    return stat?.isFile() && stat.size > 0;
+  };
+  const current = commit(o.currentCommit ?? PLUGIN_COMMIT);
+  if (previous === next && current && next.startsWith(current) && entries.every(file => valid(root, file))) {
+    return { updated: false as const, newVersion: version(o.currentVersion ?? PLUGIN_VERSION),
+      newCommit: current, message: '当前已是最新版本，无需更新。' };
   }
-  return build(o, target, root, false);
+
+  // Build the exact fetched revision before fast-forwarding. Never run a destructive
+  // build against live dist (which may also contain user data).
+  const stage = path.join(root, '.tmp', 'update-' + randomUUID());
+  const modules = path.join(root, 'node_modules');
+  const stagedModules = path.join(stage, 'node_modules');
+  const backup = temporary(modules);
+  let linked = false;
+  let saved = false;
+  let installed = false;
+  let advanced = false;
+  try {
+    await git('worktree', 'add', '--detach', stage, next);
+    if (lock !== await git('rev-parse', next + ':package-lock.json') || !io.existsSync(modules)) {
+      const args = ['ci', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts'];
+      if (process.platform === 'win32') {
+        await run(o, process.execPath, [path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...args], stage, 300_000);
+      } else {
+        await run(o, 'npm', args, stage, 300_000);
+      }
+    } else {
+      io.symlinkSync(modules, stagedModules, 'junction');
+      linked = true;
+    }
+    const result = await build(o, target, stage, false);
+    const files = new Map<string, Buffer>();
+    for (const file of entries) {
+      if (!valid(stage, file)) throw new UpdateError(500, 'UPDATE_BUILD_FAILED', '构建产物缺失或为空，服务未重启。');
+      files.set(path.join(root, 'dist', file), io.readFileSync(path.join(stage, 'dist', file)));
+    }
+    await checkClean();
+    if (await git('rev-parse', 'HEAD') !== previous) throw pullError();
+    if (previous !== next) {
+      await git('merge', '--ff-only', next).catch(() => { throw pullError(); });
+      advanced = true;
+    }
+    if (!linked) {
+      if (io.existsSync(modules)) {
+        io.renameSync(modules, backup);
+        saved = true;
+      }
+      io.renameSync(stagedModules, modules);
+      installed = true;
+    }
+    for (const file of files.keys()) io.mkdirSync(path.dirname(file), { recursive: true });
+    publish(io, files);
+    if (saved) cleanup(() => io.rmSync(backup, { recursive: true, force: true }));
+    return result;
+  } catch (error) {
+    try {
+      if (installed) io.renameSync(modules, stagedModules);
+      if (saved) io.renameSync(backup, modules);
+      if (advanced) await git('reset', '--keep', previous);
+    } catch {
+      throw new UpdateError(500, 'UPDATE_RESTORE_FAILED', '恢复失败，请检查仓库和依赖目录。');
+    }
+    if (error instanceof UpdateError) throw error;
+    throw new UpdateError(500, 'UPDATE_BUILD_FAILED', '依赖安装或构建失败，服务未重启。');
+  } finally {
+    if (linked) cleanup(() => io.unlinkSync(stagedModules));
+    await git('worktree', 'remove', '--force', stage).catch(() => undefined);
+  }
 }
 
 // Stage all files on their destination volumes before the first rename.
@@ -526,7 +625,7 @@ function update(o: UpdateOptions, target: Target): Promise<RemoteNodeUpdateRespo
   return exclusive(operation, o, async () => {
     const updateMode = o.updateMode ?? o.mode ?? detectUpdateMode({ ...o, target }).mode;
     if (updateMode !== 'git' && updateMode !== 'docker-hot') {
-      throw new UpdateError(409, operation + '_UNSUPPORTED', '当前安装目录不支持在线更新，请在宿主机执行更新命令。', manual(target));
+      throw new UpdateError(409, operation + '_UNSUPPORTED', '当前安装目录不支持在线更新，请在宿主机执行更新命令。', o.manualCommand || manual(target));
     }
     const result = updateMode === 'git' ? await gitUpdate(o, target) : await dockerUpdate(o, target);
     if ('updated' in result && result.updated === false) {
@@ -558,7 +657,7 @@ export interface AgyUpgradeOptions extends UpdateOptions {
 }
 
 async function locateAgy(o: UpdateDeps, windows: boolean) {
-  const output = await run(o, windows ? 'where.exe' : 'which', ['agy'], o.cwd, 5000);
+  const output = await run(o, windows ? 'where.exe' : 'which', [o.agyBinPath || 'agy'], o.cwd, 5000);
   return output.split(/\r?\n/)[0]!;
 }
 
@@ -570,7 +669,8 @@ export function runAgyCliUpgrade(o: AgyUpgradeOptions): Promise<RemoteNodeAgyUpg
     const persistent = persistentBin(env);
     const hadPersistent = !!persistent && io.existsSync(persistent);
     const current = hadPersistent ? persistent : o.agyBinPath || 'agy';
-    const original = path.isAbsolute(current) ? current : await locateAgy(o, windows);
+    const original = path.isAbsolute(current) ? current
+      : /[\\/]/.test(current) ? path.resolve(o.cwd ?? process.cwd(), current) : await locateAgy(o, windows);
     const bin = io.realpathSync(original);
     const target = persistent || bin;
     const targetDir = path.dirname(target);

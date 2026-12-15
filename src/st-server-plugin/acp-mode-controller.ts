@@ -845,6 +845,7 @@ export class AcpModeController {
   private readonly manager: AcpManagerLike | null;
   private readonly nodeRegistry: AcpNodeRegistry | null;
   private readonly nodeRouter: AcpNodeRouter | null;
+  private modelSwitchSequence = 0;
   /** 当前活跃远端节点的最近一次按需官方额度快照（切节点时立即清空，绝不跨节点混用）。 */
   private remoteQuotaSnapshot: OfficialQuotaSnapshot | null = null;
   private readonly resolveBridgeSecretId: () => string;
@@ -1211,9 +1212,12 @@ export class AcpModeController {
       }
       this.broadcastStatus();
       // 异步按需拉取新活跃节点的模型列表并推送 MODELS_UPDATED（单次，绝不轮询）。
+      const sequence = ++this.modelSwitchSequence;
+      const targetId = result.activeNode.id;
       void this.engine
         .listModels({ refresh: true })
         .then((payload) => {
+          if (sequence !== this.modelSwitchSequence || this.nodeRouter?.getActiveNodeId() !== targetId) return;
           if (payload.available && Array.isArray(payload.models) && payload.models.length > 0) {
             this.broadcastModelsUpdated(payload.models, payload.fetchedAt);
           }
@@ -1760,15 +1764,12 @@ export class AcpModeController {
     // 1) Layer 0 顶部规则：AGENTS.md（空则物理删除，绝不写空文件）。
     // 外部改写后必须让引擎的「已同步指纹」失效，下一回合才会强制核对磁盘状态。
     this.invalidateAgentsSyncCache();
-    try {
-      syncWorkspaceAgentsMd(store.getWorkspaceDir(), sections.agents);
-    } catch (error) {
-      this.log('warn', 'AGENTS.md 同步失败 code=' + describeControllerErrorCode(error));
-    }
-    try {
-      store.syncToolPromptFiles(chatKey || undefined);
-    } catch (error) {
-      this.log('warn', 'tool prompt library 同步失败 code=' + describeControllerErrorCode(error));
+    if (!this.engine.isBusy?.()) {
+      try {
+        syncWorkspaceAgentsMd(store.getWorkspaceDir(), sections.agents);
+      } catch (error) {
+        this.log('warn', 'AGENTS.md 同步失败 code=' + describeControllerErrorCode(error));
+      }
     }
 
     // 2) Layer 0 系统层：恒由会话管理器前置内置禁工具护栏（启用工具提示词时自动豁免白名单 read_file）。
@@ -3075,11 +3076,6 @@ export class AcpModeController {
           // 只记脱敏错误码，绝不回显任何提示词正文。
           this.log('warn', 'AGENTS.md 切换同步失败 code=' + describeControllerErrorCode(error));
         }
-        try {
-          store.syncToolPromptFiles(active);
-        } catch (error) {
-          this.log('warn', 'tool prompt library 切换同步失败 code=' + describeControllerErrorCode(error));
-        }
       }
     }
     this.broadcastStatus(active);
@@ -3596,6 +3592,7 @@ export function createAcpModeController(
     if (!nodeRegistry) {
       nodeRegistry = new AcpNodeRegistry({
         dataDir: dir,
+        acpCommand: acpConfig.acpCommand,
         ...(typeof options.probeLocalAgy === 'function'
           ? { probeLocalAgy: options.probeLocalAgy }
           : {}),
@@ -3610,15 +3607,11 @@ export function createAcpModeController(
           : {}),
       });
     }
-    const localManager = nodeRegistry.isLocalAgyAvailable()
-      ? new AcpSessionManager({
-          dataDir: dir,
-          ...(Object.keys(acpClientOptions).length > 0
-            ? { clientOptions: acpClientOptions }
-            : {}),
-          ...(options.logger ? { logger: options.logger } : {}),
-        })
-      : null;
+    const createLocalManager = () => new AcpSessionManager({
+      dataDir: dir,
+      ...(Object.keys(acpClientOptions).length > 0 ? { clientOptions: acpClientOptions } : {}),
+      ...(options.logger ? { logger: options.logger } : {}),
+    });
     let workspaceDir: string | undefined;
     try {
       workspaceDir =
@@ -3628,7 +3621,8 @@ export function createAcpModeController(
     }
     nodeRouter = new AcpNodeRouter({
       registry: nodeRegistry,
-      localManager,
+      createLocalManager,
+      localManager: nodeRegistry.isLocalAgyAvailable() ? createLocalManager() : null,
       dataDir: dir,
       ...(workspaceDir ? { workspaceDir } : {}),
       ...(options.promptLayersStore

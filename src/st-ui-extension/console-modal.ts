@@ -7175,6 +7175,18 @@ export function createConsoleModal(
     return '连接失败';
   };
 
+  const syncNodeVersions = (nodeId: string, result: AcpNodeTestResponse): void => {
+    const info = versions.get(nodeId) ?? {};
+    if (result.updateMode) info.updateMode = result.updateMode;
+    if (result.platform) info.platform = result.platform;
+    const version = result.pluginVersion || result.nodeVersion;
+    if (version) info.currentVersion = version;
+    if (result.commit) info.currentCommit = result.commit;
+    if (result.agyVersion) info.agyVersion = result.agyVersion;
+    if (result.agyOutdated !== undefined) info.agyOutdated = result.agyOutdated;
+    versions.set(nodeId, info);
+  };
+
   const handleTestNodeById = async (nodeId: string): Promise<void> => {
     if (disposed || !client?.testAcpNode || nodeTestBusyIds.has(nodeId)) return;
     nodeTestBusyIds.add(nodeId);
@@ -7185,15 +7197,7 @@ export function createConsoleModal(
       nodeTestResults.set(nodeId, result);
       if (result.ok) {
         notices.delete(nodeId);
-        const info = versions.get(nodeId) ?? {};
-        if (result.updateMode) info.updateMode = result.updateMode;
-        if (result.platform) info.platform = result.platform;
-        const version = result.pluginVersion || result.nodeVersion;
-        if (version) info.currentVersion = version;
-        if (result.commit) info.currentCommit = result.commit;
-        if (result.agyVersion) info.agyVersion = result.agyVersion;
-        if (result.agyOutdated !== undefined) info.agyOutdated = result.agyOutdated;
-        versions.set(nodeId, info);
+        syncNodeVersions(nodeId, result);
       }
       const node = remoteNodes.find(item => item.id === nodeId);
       if (node && result.ok) {
@@ -8004,6 +8008,7 @@ export function createConsoleModal(
         if (!recovery.ok) throw new Error('等待远端节点重启超时，请检查节点状态后重试。');
         if (recovery.health) {
           nodeTestResults.set(id, recovery.health);
+          syncNodeVersions(id, recovery.health);
         }
         notices.set(id, { text: '节点已重启，服务已恢复。', error: false });
         return;
@@ -8019,6 +8024,7 @@ export function createConsoleModal(
         if (!recovery.ok) throw new Error('等待服务重启超时，请检查服务状态后重试。');
         if (recovery.health) {
           nodeTestResults.set(id, recovery.health);
+          syncNodeVersions(id, recovery.health);
         }
       }
       versions.set(id, { ...versions.get(id), currentVersion: result.newVersion,

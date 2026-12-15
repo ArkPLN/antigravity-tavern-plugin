@@ -311,13 +311,15 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 ### 网页一键更新
 
-在「高级设置 → 服务与更新」点击「检查更新」查看本机版本，或在「运行节点」点击「检查版本」并选定目标。点击对应的更新或升级按钮，**5 秒内再次点击确认**。检查和更新均由你手动发起，没有后台定时轮询或静默升级。仅在等待重启时限时探测服务是否恢复。
+在「高级设置 → 服务与更新」点击「检查更新」查看本机版本，或在「运行节点」点击「检查版本」并选定目标。「更新插件」和「更新节点」单击即执行。「升级 agy」「重启节点」「重启服务」需在 **5 秒内再次点击确认**。检查和更新均由你手动发起，没有后台定时轮询或静默升级。仅在等待重启时限时探测服务是否恢复。
 
 | 更新目标 | 更新过程与生效方式 |
 | :--- | :--- |
 | 本机插件（Linux / Windows 裸机） | 可写的 Git 安装会检查工作区，存在未提交改动时停止。仅允许快进更新，构建成功后由 Launcher 或 systemd 重启服务。无法自动重启时，请按提示重启酒馆并刷新网页。 |
 | 本机插件（NAS Docker 方案 B） | 免 SSH 热更。容器在临时目录构建并校验产物，再写入可写挂载的 `server-plugin` 和 `ui-extension` 目录，无需挂载 `/var/run/docker.sock`。Docker 按 `restart: unless-stopped` 重启酒馆后，刷新网页即可。 |
 | 远端运行节点 | Linux 由 systemd 重启，Windows 裸机仅用 `cmd.exe` 等待旧进程退出后重启。Docker 节点采用方案 B，将新版本原子写入 `/data/runtime-dist/`，容器重启时优先加载。 |
+
+接入已有 SillyTavern 且未由 Launcher 托管时，网页只提供手动更新命令。在插件仓库目录执行复制的命令，将 `<SillyTavern>` 替换为实际酒馆根目录，完成后重启酒馆。如果旧版因安装器生成的启动脚本报 `UPDATE_DIRTY`，可先用原安装脚本更新一次，无需删除启动文件。
 
 旧版 Docker 只读挂载或旧节点镜像暂不支持网页热更。请按页面提示在宿主机执行一次迁移，酒馆使用 `bash agy-bridge/docker-setup.sh update`，独立节点使用 `bash ~/.agy-tavern-node-docker/docker-setup.sh node-update`。
 

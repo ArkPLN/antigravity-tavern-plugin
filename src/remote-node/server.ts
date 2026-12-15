@@ -1082,6 +1082,9 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       }
     }
 
+    if (ensureReq.expectedSessionId && (!sessionId || sessionId !== ensureReq.expectedSessionId)) {
+      throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_LOST', '远端会话恢复失败，请重新发送。');
+    }
     if (!sessionId) {
       const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode);
       const created = await activeTransport.createSession({
@@ -1253,6 +1256,18 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     try {
       await withClientTailDispatch(workspaceDir, sessionId, tailDispatchText, async () => {
         const activeTransport = await ensureTransportConnected();
+        if (promptReq.expectedSessionId && promptReq.expectedSessionId !== sessionId) {
+          throw new AcpProtocolError('远端会话已更换，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
+        }
+        if (promptReq.expectedSessionId && !loadedSessions.has(sessionId)) {
+          try {
+            const resumed = await activeTransport.resumeSession({ sessionId, cwd: workspaceDir });
+            if (resumed.sessionId !== sessionId) throw new Error();
+            loadedSessions.add(sessionId);
+          } catch {
+            throw new AcpProtocolError('远端会话恢复失败，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
+          }
+        }
         if (requestedModelId && requestedModelId !== sessionModels.get(sessionId)) {
           await activeTransport.setModel({ sessionId, modelId: requestedModelId });
           sessionModels.set(sessionId, requestedModelId);

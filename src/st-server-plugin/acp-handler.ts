@@ -915,6 +915,7 @@ export interface AcpManagerLike {
     options?: { switchModel?: boolean; title?: string },
   ): Promise<AcpEnsureSessionResult>;
   promptStream(options: {
+    expectedSessionId?: string;
     chatKey: string;
     text: string;
     modelId?: string;
@@ -1387,7 +1388,7 @@ export function alignContextBreakdown(
 /** 单轮处理结果。 */
 export type AcpCompletionOutcome =
   | { ok: true; streamed: boolean; chatKey: string; textLength: number }
-  | { ok: false; reason: 'background_extension_blocked'; statusCode: number };
+  | { ok: false; reason: 'background_extension_blocked' | 'workspace_sync_failed'; statusCode: number };
 
 /* ------------------------------------------------------------------ *
  * 引擎实现
@@ -2090,7 +2091,7 @@ export class AcpChatEngine {
       return (
         desiredAgents +
         '\u0000' +
-        mode +
+        mode + (mode === 'native_skill' ? ':' + chatKey : '') +
         '\u0000' +
         readPolicy +
         '\u0000' +
@@ -2198,7 +2199,7 @@ export class AcpChatEngine {
   /**
    * 把某对话生效的 `AGENTS.md` 同步到工作区（内容比对缓存，内容不变零写盘）。
    *
-   * 幂等且异常安全：任一环节失败只记脱敏错误码，绝不影响回合。
+   * 同步失败时中止本轮，避免沿用其他对话的工作区。
    */
   private syncAgentsMdForChat(workspaceDir: string, agentsText: string): void {
     if (!workspaceDir) return;
@@ -2224,7 +2225,7 @@ export class AcpChatEngine {
     } catch (error) {
       // 只回显错误码，绝不回显任何提示词正文 / 未脱敏路径。
       this.lastSyncedAgentsKey = null;
-      this.log('warn', 'AGENTS.md sync failed code=' + describeErrorCode(error));
+      throw error;
     }
   }
 
@@ -2330,7 +2331,7 @@ export class AcpChatEngine {
 
   /** 该 `chatKey` 是否正在流式生成。 */
   isBusy(chatKey?: string): boolean {
-    if (this.inFlight > 0) return true;
+    if (this.inFlight > 0 || this.activeAgentsInFlight.count > 0) return true;
     const key = normalizeAcpChatKey(chatKey) || this.activeChatKey;
     if (!key) return false;
     try {
@@ -3388,24 +3389,22 @@ export class AcpChatEngine {
           const store = this.promptLayersStore;
           const workspace = String(store.getWorkspaceDir() ?? '');
           if (workspace) {
-            const desiredAgents = this.resolveDesiredAgentsForChat(chatKey);
-            const syncSlotKey = this.resolveAgentsSyncSlotKey(chatKey, desiredAgents);
-            releaseAgentsSlot = await this.acquireAgentsSyncSlot(syncSlotKey);
-            this.syncAgentsMdForChat(workspace, desiredAgents);
-            if (typeof store.syncToolPromptFiles === 'function') {
-              try {
-                store.syncToolPromptFiles(chatKey);
-              } catch (toolSyncErr) {
-                this.log(
-                  'warn',
-                  'tool prompt library sync failed code=' + describeErrorCode(toolSyncErr),
-                );
-              }
+            // A queued chat may have changed modes while another turn owned the workspace.
+            let desiredAgents = this.resolveDesiredAgentsForChat(chatKey);
+            for (;;) {
+              const slotKey = this.resolveAgentsSyncSlotKey(chatKey, desiredAgents);
+              releaseAgentsSlot = await this.acquireAgentsSyncSlot(slotKey);
+              desiredAgents = this.resolveDesiredAgentsForChat(chatKey);
+              if (slotKey === this.resolveAgentsSyncSlotKey(chatKey, desiredAgents)) break;
+              releaseAgentsSlotOnce();
             }
+            this.syncAgentsMdForChat(workspace, desiredAgents);
+            store.syncToolPromptFiles?.(chatKey);
           }
         } catch (error) {
-          // 只回显错误码：绝不把 AGENTS.md 正文写进任何日志。
-          this.log('warn', 'agents.md hot switch failed code=' + describeErrorCode(error));
+          this.log('warn', 'workspace sync failed code=' + describeErrorCode(error));
+          this.writeJson(res, 500, { error: { message: '工作区同步失败，请重新发送。' } });
+          return { ok: false, reason: 'workspace_sync_failed', statusCode: 500 };
         }
       }
 
@@ -3998,6 +3997,7 @@ export class AcpChatEngine {
         // 因此模型回的「已收到」绝不会漏进酒馆聊天框。
         const sendOutcome = await this.sendPlannedPrompt({
           target: turnTarget,
+          expectedSessionId: ensuredSessionId,
           plan: chunkPlan,
           promptText,
           chatKey,
@@ -4114,6 +4114,7 @@ export class AcpChatEngine {
       // 分片感知发送（非流式）：非最终片同样不挂任何增量回调。
       const sendOutcome = await this.sendPlannedPrompt({
         target: turnTarget,
+        expectedSessionId: ensuredSessionId,
         plan: chunkPlan,
         promptText,
         chatKey,
@@ -4217,6 +4218,9 @@ export class AcpChatEngine {
       return { ok: true, streamed: false, chatKey, textLength: result.text.length };
     } catch (error) {
       stopKeepAlive();
+      if ((error as { code?: string })?.code === 'REMOTE_NODE_SESSION_LOST') {
+        this.resetDiffBaseline(chatKey);
+      }
       const cancelled =
         abortController.signal.aborted === true ||
         String((error as Record<string, unknown>)?.code ?? '') === 'ACP_CANCELLED';
@@ -4375,6 +4379,7 @@ export class AcpChatEngine {
    */
   private async sendPlannedPrompt(input: {
     target?: AcpManagerLike;
+    expectedSessionId?: string;
     plan: AcpPromptChunkPlan;
     promptText: string;
     chatKey: string;
@@ -4385,6 +4390,7 @@ export class AcpChatEngine {
     onUsageUpdate?: (usage: { used: number; size: number }) => void;
   }): Promise<{ cancelled: boolean; result: AcpPromptResult | null }> {
     const target = input.target ?? this.manager;
+    let expectedSessionId = input.expectedSessionId;
     const chunks: AcpPromptChunkItem[] =
       input.plan.status === 'chunked' ? input.plan.chunks : [];
     // 每次 `await` 之后都必须重新读取中断状态（signal 可能随时翻转），
@@ -4392,6 +4398,7 @@ export class AcpChatEngine {
     const isAborted = (): boolean => input.abortSignal?.aborted === true;
     if (chunks.length === 0) {
       const result = await target.promptStream({
+        expectedSessionId,
         chatKey: input.chatKey,
         text: input.promptText,
         modelId: input.modelId,
@@ -4410,6 +4417,7 @@ export class AcpChatEngine {
         return { cancelled: true, result: null };
       }
       const preResult = await target.promptStream({
+        expectedSessionId,
         chatKey: input.chatKey,
         text: chunks[index]!.framedText,
         modelId: input.modelId,
@@ -4417,6 +4425,7 @@ export class AcpChatEngine {
         abortSignal: input.abortSignal,
         // 红线：刻意不传 onContentDelta / onThoughtDelta。
       });
+      expectedSessionId ||= preResult.sessionId;
       if (isAborted() || isCancelledResult(preResult)) {
         // 刻意**丢弃**前置片结果：它只可能是「已收到」之类的占位回执，
         // 绝不能进入检视轨迹，更不能被误当成这一轮的真实回复。
@@ -4430,6 +4439,7 @@ export class AcpChatEngine {
     }
     const finalChunk = chunks[chunks.length - 1]!;
     const result = await target.promptStream({
+      expectedSessionId,
       chatKey: input.chatKey,
       text: finalChunk.framedText,
       modelId: input.modelId,
