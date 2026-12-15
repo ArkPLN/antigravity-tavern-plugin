@@ -5933,9 +5933,6 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-bottom: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
 }
 
 #agy-console-modal .agy-console-lan-wizard {
