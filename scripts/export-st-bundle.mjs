@@ -5,14 +5,14 @@
  * （非 Antigravity 宿主托管的）SillyTavern 实例中：
  *
  * 1. `<stPluginsDir>/agy-tavern-bridge/index.mjs` —— Server Plugin；
- * 2. `<stDataDir>/default-user/extensions/agy-tavern-bridge-ui/` —— UI 扩展三件套；
+ * 2. 全局或 default-user 扩展目录中的 agy-tavern-bridge-ui；
  * 3. `<pluginDataDir>/bridge-config.json` —— 端口 / 主机 / 强随机桥接密钥。
  *
  * 红线：
  * - 只使用 `node:*` 内置模块，绝不引入任何第三方 npm 依赖；
  * - 绝不打印完整明文密钥，摘要里只保留脱敏前缀；
  * - `bridge-config.json` 已存在时默认**绝不覆盖**，避免破坏既有密钥；
- * - 所有路径均由调用方显式传入，测试只在 `os.tmpdir()` 临时目录内运行；
+ * - 支持显式路径覆盖，测试只在 `os.tmpdir()` 临时目录内运行；
  * - 仅在直接执行本脚本时运行 `main()`，被单测 `import` 时绝不触发 CLI。
  */
 import crypto from 'node:crypto';
@@ -62,6 +62,7 @@ const VALUE_FLAGS = new Map([
   ['--st-root', 'stRoot'],
   ['--st-plugins-dir', 'stPluginsDir'],
   ['--st-data-dir', 'stDataDir'],
+  ['--ui-scope', 'uiScope'],
   ['--plugin-data-dir', 'pluginDataDir'],
   ['--st-port', 'stPort'],
   ['--st-host', 'stHost'],
@@ -70,6 +71,8 @@ const VALUE_FLAGS = new Map([
 /** 无取值的布尔开关 -> 结果字段名。 */
 const BOOLEAN_FLAGS = new Map([
   ['--force-secret', 'forceSecret'],
+  ['--quiet', 'quiet'],
+  ['-q', 'quiet'],
   ['--help', 'help'],
   ['-h', 'help'],
 ]);
@@ -91,6 +94,13 @@ export function parseStPort(rawValue) {
   return port;
 }
 
+function parseUiScope(value) {
+  if (!['auto', 'global', 'user'].includes(value)) {
+    throw new ExportBundleError('--ui-scope 必须为 global、user 或 auto。');
+  }
+  return value;
+}
+
 /**
  * 解析 CLI 参数（不触碰文件系统，可被单测直接调用）。
  *
@@ -102,10 +112,12 @@ export function parseStPort(rawValue) {
  *   stRoot: string|null,
  *   stPluginsDir: string|null,
  *   stDataDir: string|null,
+ *   uiScope: string,
  *   pluginDataDir: string|null,
  *   stPort: number,
  *   stHost: string,
  *   forceSecret: boolean,
+ *   quiet: boolean,
  *   help: boolean,
  * }}
  */
@@ -119,10 +131,12 @@ export function parseExportArgs(argv = []) {
     stRoot: null,
     stPluginsDir: null,
     stDataDir: null,
+    uiScope: 'auto',
     pluginDataDir: null,
     stPort: DEFAULT_ST_PORT,
     stHost: DEFAULT_ST_HOST,
     forceSecret: false,
+    quiet: false,
     help: false,
   };
 
@@ -173,7 +187,9 @@ export function parseExportArgs(argv = []) {
       throw new ExportBundleError(`参数 ${flag} 的取值为空。`);
     }
 
-    options[key] = key === 'stPort' ? parseStPort(value) : value;
+    if (key === 'stPort') options.stPort = parseStPort(value);
+    else if (key === 'uiScope') options.uiScope = parseUiScope(value);
+    else options[key] = value;
   }
 
   return options;
@@ -183,15 +199,36 @@ export function parseExportArgs(argv = []) {
  * 2. 路径解析与产物校验
  * ------------------------------------------------------------------ */
 
-/** 默认 PLUGIN_DATA：`~/.gemini/antigravity-cli/plugin_data/<plugin-id>`。 */
+/** 与服务端一致，安装登记和安装偏好不代表已有运行时配置。 */
 function defaultPluginDataDir() {
-  return path.join(
-    os.homedir(),
-    '.gemini',
-    'antigravity-cli',
-    'plugin_data',
-    PLUGIN_ID,
+  const injected = process.env.AGY_TAVERN_PLUGIN_DATA?.trim() || process.env.PLUGIN_DATA?.trim();
+  if (injected) return path.resolve(injected);
+  const dataDir = (app) => path.join(os.homedir(), '.gemini', app, 'plugin_data', PLUGIN_ID);
+  const desktop = dataDir('antigravity');
+  const cli = dataDir('antigravity-cli');
+  const hasConfig = (dir) => [BRIDGE_CONFIG_NAME, 'acp-nodes.json', 'runtime.json'].some(
+    (name) => isFile(path.join(dir, name)),
   );
+  return !hasConfig(desktop) && hasConfig(cli) ? cli : desktop;
+}
+
+function resolveUiExtensionDir(stRoot, stDataDir, scope) {
+  const userDir = path.join(stDataDir, 'default-user', 'extensions', UI_EXTENSION_ID);
+  const globalDir = stRoot
+    ? path.join(stRoot, 'public', 'scripts', 'extensions', 'third-party', UI_EXTENSION_ID)
+    : null;
+  if (!globalDir) {
+    if (scope === 'global') throw new ExportBundleError('--ui-scope global 需要 --st-root。');
+    return userDir;
+  }
+  const hasGlobal = fs.existsSync(globalDir);
+  const hasUser = fs.existsSync(userDir);
+  if ((hasGlobal && (hasUser || scope === 'user')) || (hasUser && scope === 'global')) {
+    throw new ExportBundleError(
+      `UI 扩展目录冲突。请先将重复副本移出扩展扫描目录，避免新旧资源混用。\n全局：${globalDir}\n用户：${userDir}`,
+    );
+  }
+  return scope === 'user' || hasUser ? userDir : globalDir;
 }
 
 /** 解析为绝对路径。 */
@@ -205,23 +242,22 @@ function resolvePath(value) {
  * @param {Record<string, unknown>} options
  */
 function resolveOptions(options) {
-  const stPluginsDir = options.stPluginsDir
-    ? resolvePath(options.stPluginsDir)
-    : options.stRoot
-      ? path.join(resolvePath(options.stRoot), 'plugins')
-      : null;
+  const stRoot = options.stRoot ? resolvePath(options.stRoot) : null;
   const stDataDir = options.stDataDir
     ? resolvePath(options.stDataDir)
-    : options.stRoot
-      ? path.join(resolvePath(options.stRoot), 'data')
+    : stRoot
+      ? path.join(stRoot, 'data')
       : null;
 
-  if (!stPluginsDir || !stDataDir) {
+  if (!stDataDir) {
     throw new ExportBundleError(
       '缺少 SillyTavern 目录：请通过 --st-root 指定 ST 根目录，' +
-        '或分别用 --st-plugins-dir 与 --st-data-dir 指定。',
+        '或传入 --st-data-dir 并按需用 --st-plugins-dir 指定插件目录。',
     );
   }
+  const stPluginsDir = options.stPluginsDir
+    ? resolvePath(options.stPluginsDir)
+    : path.join(stRoot ?? path.dirname(stDataDir), 'plugins');
 
   const stPort =
     options.stPort === undefined || options.stPort === null
@@ -236,6 +272,7 @@ function resolveOptions(options) {
     distDir: options.distDir ? resolvePath(options.distDir) : path.join(ROOT, 'dist'),
     stPluginsDir,
     stDataDir,
+    uiExtensionDir: resolveUiExtensionDir(stRoot, stDataDir, parseUiScope(options.uiScope ?? 'auto')),
     pluginDataDir: options.pluginDataDir
       ? resolvePath(options.pluginDataDir)
       : defaultPluginDataDir(),
@@ -397,6 +434,7 @@ function maskSecret(secret) {
  *   stRoot?: string,
  *   stPluginsDir?: string,
  *   stDataDir?: string,
+ *   uiScope?: 'auto'|'global'|'user',
  *   pluginDataDir?: string,
  *   stPort?: number,
  *   stHost?: string,
@@ -429,19 +467,27 @@ export function exportStBundle(options = {}) {
   const copiedFiles = [];
 
   // 1. Server Plugin：<stPluginsDir>/agy-tavern-bridge/index.mjs
+  const serverDir = path.join(resolved.stPluginsDir, SERVER_PLUGIN_ID);
+  const conflicts = ['package.json', 'index.js', 'index.cjs'].filter(
+    (name) => fs.existsSync(path.join(serverDir, name)),
+  );
+  if (conflicts.length) {
+    throw new ExportBundleError(
+      `服务端插件入口冲突：${serverDir} 中的 ${conflicts.join('、')} 可能优先于 index.mjs 加载，请先移出插件目录。`,
+    );
+  }
   const serverPluginTarget = copyArtifact(
     serverPluginEntry,
-    path.join(resolved.stPluginsDir, SERVER_PLUGIN_ID, 'index.mjs'),
+    path.join(serverDir, 'index.mjs'),
   );
   copiedFiles.push(serverPluginTarget);
+  const buildMeta = path.join(path.dirname(serverPluginEntry), 'build-meta.json');
+  if (isFile(buildMeta)) {
+    copiedFiles.push(copyArtifact(buildMeta, path.join(serverDir, 'build-meta.json')));
+  }
 
-  // 2. UI 扩展：<stDataDir>/default-user/extensions/agy-tavern-bridge-ui/
-  const uiExtensionDir = path.join(
-    resolved.stDataDir,
-    'default-user',
-    'extensions',
-    UI_EXTENSION_ID,
-  );
+  // 2. UI 扩展
+  const { uiExtensionDir } = resolved;
   const uiExtensionTargets = [];
   for (let index = 0; index < uiEntries.length; index += 1) {
     const target = copyArtifact(
@@ -522,12 +568,14 @@ export function formatUsage() {
     '  --dist-dir <path>          构建产物目录，默认仓库根目录下的 dist',
     '  --st-root <path>           SillyTavern 根目录，自动推导 plugins 与 data',
     '  --st-plugins-dir <path>    单独覆盖 ST 的 plugins 目录',
-    '  --st-data-dir <path>       单独覆盖 ST 的 data 目录',
-    '  --plugin-data-dir <path>   PLUGIN_DATA 目录，默认',
-    '                             ~/.gemini/antigravity-cli/plugin_data/antigravity-tavern-plugin',
+    '  --st-data-dir <path>       单独指定时，服务端写入同级 plugins，UI 使用用户目录',
+    '  --ui-scope <global|user|auto>  默认 auto，原地升级，新装有 --st-root 时使用全局目录',
+    '  --plugin-data-dir <path>   沿用环境变量或已有运行配置，新装默认',
+    '                             ~/.gemini/antigravity/plugin_data/antigravity-tavern-plugin',
     '  --st-port <number>         SillyTavern 端口，默认 8000（1..65535 整数）',
     '  --st-host <host>           SillyTavern 主机，默认 127.0.0.1',
     '  --force-secret             强制刷新桥接密钥（默认保留已有密钥）',
+    '  --quiet, -q                静默模式：不打印部署完成指引与后续步骤',
     '  --help, -h                 打印本用法说明并退出',
     '',
     '示例：',
@@ -573,17 +621,7 @@ export function formatDeploymentGuide(summary) {
     '后续步骤：',
     '1. 在 SillyTavern 的 config.yaml 中确保以下关键项已配置，然后重启 SillyTavern：',
     '     - enableServerPlugins: true（挂载 /api/plugins/agy-tavern-bridge）',
-    '     - disableCsrfProtection: true（允许本机 Hook 调用 /prepare 等端点）',
-    '     - 若从局域网设备打开酒馆界面，请设置 listen: true 并在 whitelist 中放行局域网段',
-    '2. Docker 与外部 SillyTavern 同机部署时，容器需使用 network_mode: host，',
-    '   并设置环境变量：',
-    '     - AGY_TAVERN_PLUGIN_DATA=<本机 PLUGIN_DATA 绝对路径>',
-    '     - AGY_TAVERN_ST_DATA_DIR=<SillyTavern 的 data 目录绝对路径>',
-    '     - AGY_TAVERN_BRIDGE_SECRET 可直接从 bridge-config.json 的',
-    '       bridgeSecret 字段读取后注入；未注入时插件会回退读取',
-    '       <PLUGIN_DATA>/runtime.json。',
-    `3. 确认浏览器能访问 http://${summary.stHost}:${String(summary.stPort)}/，`,
-    '   再在 UI 扩展中连接桥接服务（无头模式 !init 均为 0 Token 秒回，如需自动同步对话标题可按需发送 !rename）。',
+    `2. 浏览器打开 http://${summary.stHost}:${String(summary.stPort)}/，进入酒馆控制台查看插件状态。`,
     '',
     '安全提示：bridge-config.json 含明文密钥，请勿提交到版本库或分享给他人。',
   );
@@ -642,7 +680,9 @@ export function main(argv = process.argv.slice(2)) {
 
   try {
     const summary = exportStBundle(options);
-    console.log(formatDeploymentGuide(summary));
+    if (!options.quiet) {
+      console.log(formatDeploymentGuide(summary));
+    }
   } catch (error) {
     console.error(`[export-st] ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;

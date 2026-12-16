@@ -13,9 +13,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import {
-  AGY_PLUGIN_VERSION, PLUGIN_COMMIT, MIN_RECOMMENDED_AGY_VERSION, isAgyVersionOutdated,
+  AGY_PLUGIN_VERSION, PLUGIN_COMMIT, MIN_RECOMMENDED_AGY_VERSION, compareSemver, isAgyVersionOutdated,
 } from '../shared/version.js';
 import {
   checkRemoteRepoLatest, detectUpdateMode, getUpdateState, normalizeRuntimePlatform,
@@ -49,6 +48,8 @@ import {
   BRIDGE_CONFIG_FILE_NAME,
   createAcpModeController,
   normalizeEngineMode,
+  mergeBridgeConfig,
+  readBridgeConfigForMerge,
   persistAcpPreferences,
   persistEngineMode,
   readAcpRuntimeConfig,
@@ -288,7 +289,12 @@ let localAgyProbeOverride: (() => boolean) | null = null;
 /** 最近一次成功重启的触发时间（3 秒防重复触发节流）。 */
 let lastRestartTriggeredAt = 0;
 
+function dockerRemoteOnly(): boolean {
+  return process.env.AGY_TAVERN_DOCKER_REMOTE_ONLY === '1';
+}
+
 function serviceManager(dir: string) {
+  if (process.env.AGY_TAVERN_DOCKER === '1' && process.env.AGY_TAVERN_DOCKER_RESTARTABLE === '0') return null;
   if (canRestartLocalService(dir)) return 'launcher';
   if (process.env.AGY_TAVERN_DOCKER === '1') return 'docker';
   if (process.platform === 'linux' && process.env.INVOCATION_ID) return 'systemd';
@@ -492,6 +498,7 @@ function currentQuotaSnapshot(): OfficialQuotaSnapshot | null {
  * 任何异常只记脱敏日志：登录本身已成功，绝不因重连 / 刷新失败而回滚。
  */
 async function handleAuthChanged(): Promise<AcpAuthChangedOutcome> {
+  if (!canUseLocalAgy()) return { reconnected: false, quota: null };
   let reconnected = false;
   if (isAcpBranchActive()) {
     try {
@@ -529,7 +536,7 @@ async function handleAuthChanged(): Promise<AcpAuthChangedOutcome> {
  * 单元测试进程**永远**不允许拉起真实 `agy acp` 子进程，避免污染宿主并挂起测试。
  */
 const underUnitTest =
-  /\.test\.(mjs|js|cjs)$/i.test(String(process.argv[1] ?? '')) ||
+  /\.test\.(mjs|js|cjs|ts)$/i.test(String(process.argv[1] ?? '')) ||
   process.env.VITEST === 'true' ||
   !!process.env.VITEST_POOL_ID ||
   !!process.env.VITEST_WORKER_ID;
@@ -566,11 +573,8 @@ function ensureNodeRegistry(): AcpNodeRegistry | null {
     nodeRegistryRef = new AcpNodeRegistry({
       acpCommand: readAcpRuntimeConfig(dir).acpCommand,
       dataDir: dir,
-      ...(localAgyProbeOverride
-        ? { probeLocalAgy: localAgyProbeOverride }
-        : isAcpDisabledByEnv()
-          ? { probeLocalAgy: () => false }
-          : {}),
+      probeLocalAgy: dockerRemoteOnly() ? () => false :
+        localAgyProbeOverride ?? (isAcpDisabledByEnv() ? () => false : undefined),
       onSecretsChanged: (secrets) => {
         for (const s of secrets) {
           acpDiagnosticLog.registerRedactedLiteral(s);
@@ -619,6 +623,11 @@ function getActiveRemoteNodeInfo(): { id: string; name: string; type: 'remote' }
   return null;
 }
 
+function canUseLocalAgy(): boolean {
+  return !dockerRemoteOnly() && nodeRegistryRef?.getActiveNodeId() === LOCAL_NODE_ID &&
+    nodeRegistryRef.isLocalAgyAvailable();
+}
+
 /** 单测专用：注入本机 agy 可用性探测桩，避免测试进程探测真实宿主机命令。 */
 export function setLocalAgyProbeOverrideForTesting(probe: (() => boolean) | null): void {
   localAgyProbeOverride = typeof probe === 'function' ? probe : null;
@@ -639,6 +648,8 @@ function ensureAcpController(): boolean {
     return false;
   }
   try {
+    const nodeRegistry = ensureNodeRegistry();
+    if (!nodeRegistry) return false;
     // 账本跨模式共享同一实例：切回安全模式后仍能读到历史账本。
     const usageLedger = ensureUsageLedger();
     // ACP 数据目录与 AcpSessionManager 使用完全同一个来源（bridge-config.json 的
@@ -667,7 +678,7 @@ function ensureAcpController(): boolean {
       promptLayersStore: getPromptLayersStore(),
       diagnosticLog: acpDiagnosticLog,
       // 运行节点注册表：跨模式与 /ui/acp/nodes* 共享同一实例。
-      ...(ensureNodeRegistry() ? { nodeRegistry: ensureNodeRegistry() } : {}),
+      nodeRegistry,
       ...(localAgyProbeOverride ? { probeLocalAgy: localAgyProbeOverride } : {}),
       // #10：环回 `/v1` 监听器就绪后，ACP 的 `/ui/config` 同样指向它。
       resolveV1Port: (fallbackPort: number) => resolveEffectiveV1Port(fallbackPort),
@@ -721,38 +732,23 @@ async function disposeAcpController(): Promise<void> {
 /**
  * 解析唯一共享数据根目录（与 Hooks / Launcher 完全一致）。
  *
- * 优先级：
- * 1. 显式注入的 `AGY_TAVERN_PLUGIN_DATA` / `PLUGIN_DATA`（CLI / 测试 / 部署脚本）；
- * 2. 桌面默认 `<home>/.gemini/antigravity/plugin_data/<PLUGIN_ID>`；
- * 3. 桌面目录不存在、而 CLI 目录
- *    `<home>/.gemini/antigravity-cli/plugin_data/<PLUGIN_ID>` 存在时回退到 CLI 目录。
- *
- * 判定全部基于目录存在性探测（`statSync().isDirectory()`），缺失 / 异常一律
- * 回落桌面默认路径，绝不因为探测失败而抛错。
+ * 显式路径优先。安装登记文件和空目录不能遮蔽旧 CLI 的运行状态。
  */
-function resolvePluginDataDir(): string {
-  const injected = String(
-    process.env.AGY_TAVERN_PLUGIN_DATA ?? process.env.PLUGIN_DATA ?? '',
-  ).trim();
+export function resolvePluginDataDir(home = os.homedir(), env = process.env): string {
+  const injected = env.AGY_TAVERN_PLUGIN_DATA?.trim() || env.PLUGIN_DATA?.trim();
   if (injected) return path.resolve(injected);
-  const desktopDir = path.join(
-    os.homedir(),
-    '.gemini',
-    'antigravity',
-    'plugin_data',
-    PLUGIN_ID,
-  );
-  const cliDir = path.join(
-    os.homedir(),
-    '.gemini',
-    'antigravity-cli',
-    'plugin_data',
-    PLUGIN_ID,
-  );
-  if (!pathExistsAsDirectory(desktopDir) && pathExistsAsDirectory(cliDir)) {
-    return cliDir;
-  }
-  return desktopDir;
+  const root = (name: string) => path.join(home, '.gemini', name, 'plugin_data', PLUGIN_ID);
+  const desktop = root('antigravity');
+  const cli = root('antigravity-cli');
+  const hasRuntime = (dir: string) =>
+    [BRIDGE_CONFIG_FILE_NAME, 'acp-nodes.json', 'runtime.json'].some(file => {
+      try {
+        return fs.statSync(path.join(dir, file)).isFile();
+      } catch {
+        return false;
+      }
+    });
+  return !hasRuntime(desktop) && hasRuntime(cli) ? cli : desktop;
 }
 
 /* ------------------------------------------------------------------ *
@@ -835,34 +831,32 @@ export interface TavernDataDirProbe {
   cwd?: string;
   /** 覆写「插件文件所在目录」；显式 `null` 表示模拟无法解析（跳过该候选）。 */
   pluginFileDir?: string | null;
+  globalDataRoot?: string | null;
+  commandLineDataRoot?: string | null;
+  launcherManaged?: boolean;
 }
 
-/**
- * 解析酒馆真实 `data/` 目录（与 Hooks / Launcher 读取 `secrets.json` 的口径一致）。
- *
- * 优先级（严格）：
- * 1. 显式注入的 `AGY_TAVERN_ST_DATA_DIR`（CLI / 容器 / 测试）：**100% 保持既有行为**，
- *    非空即 `path.resolve()` 直接返回，绝不再做任何探测；
- * 2. 独立 ST / Docker 就近自动探测：依次检查
- *    `<process.cwd()>/data` 与 `<插件文件目录>/../../data`，只要目录存在且其下确有
- *    `default-user` 子目录即命中（插件部署在 `<stRoot>/plugins/agy-tavern-bridge/`）；
- * 3. 兜底回落 `<PLUGIN_DATA>/tavern-data`（历史行为，保持逐字不变）。
- *
- * 之所以需要第 2 级：独立 Docker 容器（如 `/home/node/app`）里没有桌面 Launcher
- * 写入的 `AGY_TAVERN_ST_DATA_DIR`，旧实现会把 `secrets.json` 写到插件目录下，
- * 导致「一键接管」写错位置而失败。
- *
- * @param pluginDataDir 插件数据根目录（兜底路径的来源）。
- * @param probe 可选探测输入覆写（仅单测使用，生产恒为空对象）。
- */
+/** ST 暴露的 dataRoot 优先于推测路径。无法确认时返回空串，禁止相对 cwd 写密钥。 */
 export function resolveTavernDataDir(
   pluginDataDir: string,
   probe: TavernDataDirProbe = {},
 ): string {
-  const injected = String(process.env.AGY_TAVERN_ST_DATA_DIR ?? '').trim();
-  if (injected) return path.resolve(injected);
+  const globals = globalThis as { DATA_ROOT?: unknown; COMMAND_LINE_ARGS?: { dataRoot?: unknown } };
+  const cwd = probe.cwd?.trim() || process.cwd();
+  const roots = [
+    probe.globalDataRoot === undefined ? globals.DATA_ROOT : probe.globalDataRoot,
+    probe.commandLineDataRoot === undefined ? globals.COMMAND_LINE_ARGS?.dataRoot : probe.commandLineDataRoot,
+  ];
+  const root = roots.find((value): value is string => typeof value === 'string' && !!value.trim());
+  const injected = process.env.AGY_TAVERN_ST_DATA_DIR?.trim();
+  if (injected) {
+    if (root && path.resolve(injected) !== path.resolve(cwd, root)) {
+      bridgeLog('ST data root differs from explicit override; using override');
+    }
+    return path.resolve(injected);
+  }
+  if (root) return path.resolve(cwd, root);
 
-  const cwd = typeof probe.cwd === 'string' ? probe.cwd.trim() : '';
   const pluginFileDir =
     probe.pluginFileDir === null
       ? ''
@@ -870,14 +864,19 @@ export function resolveTavernDataDir(
         ? probe.pluginFileDir.trim()
         : resolvePluginFileDir();
   const candidates: string[] = [
-    path.resolve(cwd || process.cwd(), 'data'),
+    path.resolve(cwd, 'data'),
     ...(pluginFileDir ? [path.resolve(pluginFileDir, '..', '..', 'data')] : []),
   ];
   for (const candidate of candidates) {
     if (looksLikeTavernDataDir(candidate)) return candidate;
   }
 
-  return path.join(pluginDataDir, 'tavern-data');
+  const launcherPort = Number(process.env.AGY_TAVERN_LAUNCHER_PORT);
+  const managed = probe.launcherManaged ?? (
+    (Number.isInteger(launcherPort) && launcherPort > 0 && launcherPort <= 65535) ||
+    readPluginDataJson(path.join(pluginDataDir, 'runtime.json'))?.stPid === process.pid
+  );
+  return managed ? path.join(pluginDataDir, 'tavern-data') : '';
 }
 
 /**
@@ -903,17 +902,16 @@ function resolveUiWaitTimeoutMs(): number {
  * 3. `<PLUGIN_DATA>/bridge-config.json`（外部 / Docker SillyTavern 部署，
  *    由 `scripts/export-st-bundle.mjs` 生成，字段与 Hooks 读取的完全一致）。
  *
- * 三层都取不到时返回空串（仅回环可用），绝不抛出任何异常。
+ * 未配置返回空串。配置不可读时返回 null，本轮禁止自动回写。
  */
-function resolveBridgeSecret(pluginDataDir: string): string {
-  const injected = String(process.env.AGY_TAVERN_BRIDGE_SECRET ?? '').trim();
+function resolveBridgeSecret(pluginDataDir: string): string | null {
+  const injected = process.env.AGY_TAVERN_BRIDGE_SECRET?.trim();
   if (injected) return injected;
-  for (const fileName of ['runtime.json', 'bridge-config.json']) {
-    const value = readPluginDataJson(path.join(pluginDataDir, fileName));
-    const secret = typeof value?.bridgeSecret === 'string' ? value.bridgeSecret : '';
-    if (secret) return secret;
-  }
-  return '';
+  const runtime = readPluginDataJson(path.join(pluginDataDir, 'runtime.json'));
+  if (typeof runtime?.bridgeSecret === 'string' && runtime.bridgeSecret.trim()) return runtime.bridgeSecret;
+  const config = readBridgeConfigForMerge(path.join(pluginDataDir, BRIDGE_CONFIG_FILE_NAME));
+  if (!config) return null;
+  return typeof config.bridgeSecret === 'string' ? config.bridgeSecret.trim() : '';
 }
 
 /** 自动生成的强随机桥接密钥字节数（32 字节 → 64 位十六进制）。 */
@@ -942,14 +940,9 @@ function persistBridgeConfigFields(
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir || !fields || typeof fields !== 'object') return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  const existing = readPluginDataJson(target) ?? {};
-  const payload = { ...existing, ...fields };
-  try {
-    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
-    return true;
-  } catch {
-    return false;
-  }
+  const persisted = mergeBridgeConfig(target, fields);
+  if (!persisted) bridgeLog('bridge-config.json read, validation or write failed; changes not saved');
+  return persisted;
 }
 
 /**
@@ -969,34 +962,40 @@ function persistBridgeConfigFields(
  * @returns 最终生效的桥接密钥（不可生成时为空串）。
  */
 export function ensureBridgeSecretOnInit(pluginDataDir: string): string {
+  return initializeBridgeSecret(pluginDataDir).secret;
+}
+
+function initializeBridgeSecret(pluginDataDir: string): { secret: string; persisted: boolean } {
   const existing = resolveBridgeSecret(pluginDataDir);
-  if (existing) return existing;
+  // 显式注入的密钥由部署环境管理，无需复制到插件配置中。
+  if (existing) return { secret: existing, persisted: true };
+  const missing = { secret: '', persisted: false };
 
   // 显式注入（含空串）＝用户/环境已接管密钥来源：绝不自动生成。
   if (Object.prototype.hasOwnProperty.call(process.env, 'AGY_TAVERN_BRIDGE_SECRET')) {
-    return '';
+    return missing;
   }
   if (String(process.env[DISABLE_AUTO_SECRET_ENV] ?? '').trim() === '1') {
     bridgeLog('bridge secret auto-init skipped reason=disabled_by_env');
-    return '';
+    return missing;
   }
   if (isAcpDisabledByEnv()) {
     // 单测 / 无子进程环境：绝不把随机密钥写进临时目录（保持历史 fail-closed）。
-    return '';
+    return missing;
   }
 
   const dir = String(pluginDataDir ?? '').trim();
-  if (!dir) return '';
+  if (!dir) return missing;
 
   const generated = crypto.randomBytes(AUTO_BRIDGE_SECRET_BYTES).toString('hex');
-  const persisted = persistBridgeConfigFields(dir, { bridgeSecret: generated });
+  const persisted = existing !== null && persistBridgeConfigFields(dir, { bridgeSecret: generated });
   if (persisted) {
     bridgeLog('bridge secret auto-initialized len=' + String(generated.length));
   } else {
     // 脱敏：绝不输出密钥明文，连片段都不打印。
-    bridgeLog('bridge secret auto-init persist failed; using in-memory secret');
+    bridgeLog('bridge secret auto-init read or persist failed; using in-memory secret');
   }
-  return generated;
+  return { secret: generated, persisted };
 }
 
 /**
@@ -1009,7 +1008,7 @@ export function ensureBridgeSecretOnInit(pluginDataDir: string): string {
  * 纯只读探测：绝不写盘、绝不拉起子进程、绝不抛错。
  */
 export function detectRuntimeEnv(): 'docker' | 'linux' | 'windows' | 'macos' {
-  if (String(process.env.AGY_TAVERN_DOCKER ?? '').trim() === '1') return 'docker';
+  if (dockerRemoteOnly() || process.env.AGY_TAVERN_DOCKER?.trim() === '1') return 'docker';
   try {
     if (fs.existsSync('/.dockerenv')) return 'docker';
   } catch {
@@ -1626,7 +1625,7 @@ function currentAccountLabel(): string {
       const registry = ensureNodeRegistry();
       return registry?.isRemoteAuthenticated(remote.id) ? registry.getRemoteNode(remote.id)?.lastKnownEmail ?? '' : '';
     }
-    return authManagerRef?.getAccountLabel() ?? '';
+    return canUseLocalAgy() ? authManagerRef?.getAccountLabel() ?? '' : '';
   } catch {
     return '';
   }
@@ -1643,7 +1642,7 @@ function currentAuthenticated(): boolean {
   try {
     const remote = getActiveRemoteNodeInfo();
     if (remote) return ensureNodeRegistry()?.isRemoteAuthenticated(remote.id) === true;
-    return authManagerRef?.isAuthenticated() === true;
+    return canUseLocalAgy() && authManagerRef?.isAuthenticated() === true;
   } catch {
     return false;
   }
@@ -1682,7 +1681,7 @@ function buildAccountSnapshotFields(): {
 /** 账号手动刷新的剩余冷却秒数（控制器缺失 / 异常时按 0 = 可刷新处理）。 */
 function currentAccountCooldownRemainingSec(): number {
   try {
-    if (getActiveRemoteNodeInfo()) return 0;
+    if (!canUseLocalAgy()) return 0;
     return authManagerRef?.getAccountCooldownRemainingSec() ?? 0;
   } catch {
     return 0;
@@ -1696,7 +1695,7 @@ function currentAccountCooldownRemainingSec(): number {
  * 单测与显式禁用环境下 `probeAcpAccountEmail` 恒回空串（不拉起真实子进程）。
  */
 async function ensureAccountEmailCachedSafe(): Promise<void> {
-  if (getActiveRemoteNodeInfo()) return;
+  if (!canUseLocalAgy()) return;
   const manager = ensureAuthManager();
   if (!manager) return;
   try {
@@ -1721,7 +1720,7 @@ async function ensureAccountEmailCachedSafe(): Promise<void> {
  * @returns 当前纯内存缓存里的账号标签（未探测到恒为空串）。
  */
 function warmAccountEmailWithoutBlocking(): string {
-  if (getActiveRemoteNodeInfo()) return currentAccountLabel();
+  if (!canUseLocalAgy()) return currentAccountLabel();
   const manager = ensureAuthManager();
   if (!manager) return '';
   const cached = manager.getAccountLabel();
@@ -2117,7 +2116,31 @@ function buildSafeModePromptsResponse(
   }
 }
 
-function guard(
+// 新旧 ST 请求分别可能在 profile 或 user 上提供 handle。冲突时拒绝访问。
+export function resolveBridgeAccess(req: { user?: { handle?: unknown; profile?: { handle?: unknown } } }): boolean {
+  return [req.user?.handle, req.user?.profile?.handle].every(handle =>
+    handle === undefined || handle === 'default-user');
+}
+
+// 默认保护整个共享控制面，包括 /events、/status 及精简 Router 的兼容入口。
+function guard(handler: (req: any, res: any) => Promise<void> | void) {
+  return guardRoute((req, res) => {
+    if (!resolveBridgeAccess(req)) {
+      sendJson(res, 403, {
+        ok: false,
+        error: {
+          type: 'multi_user_unsupported',
+          message: '当前版本仅支持单用户 default-user 实例，其他账户无法访问共享桥接控制面。',
+        },
+      });
+      return;
+    }
+    return handler(req, res);
+  });
+}
+
+// 健康探针、Hook 和 /v1 各自沿用原有认证规则。
+function guardRoute(
   handler: (req: any, res: any) => Promise<void> | void,
 ): (req: any, res: any) => void {
   return (req, res) => {
@@ -4052,7 +4075,7 @@ export interface SystemUpdateHooks {
   checkRemoteRepoLatest?: typeof checkRemoteRepoLatest;
   runLocalPluginUpdate?: typeof runLocalPluginUpdate;
   runAgyCliUpgrade?: typeof runAgyCliUpgrade;
-  scheduleSelfRestart?: typeof scheduleSelfRestart;
+  scheduleSelfRestart?: (...args: Parameters<typeof scheduleSelfRestart>) => void;
   isBusy?: () => boolean;
 }
 
@@ -4073,7 +4096,8 @@ function resolvePluginRepoRoot(): string | undefined {
 
 const forbiddenUpdateKeys = new Set([
   'repoUrl', 'repo', 'branch', 'ref', 'command', 'cmd', 'script', 'scriptUrl', 'url',
-  'installerUrl', 'version',
+  'installerUrl', 'version', 'tag', 'sha256', 'checksum', 'checksumUrl', 'bundleUrl',
+  'path', 'pluginDir', 'uiDir',
 ]);
 
 function sendUpdateError(res: BridgeResponseLike, err: unknown): void {
@@ -4094,14 +4118,59 @@ function sendUpdateError(res: BridgeResponseLike, err: unknown): void {
   });
 }
 
+export interface BridgeReadiness {
+  storageWritable: boolean;
+  secretReady: boolean;
+  secretPersisted: boolean;
+  stSecretsReady: boolean;
+  v1Ready: boolean;
+  registryReady: boolean;
+  acpReady: boolean;
+  activeNodeAvailable: boolean;
+  requiresNodeSetup: boolean;
+  status: 'ready' | 'needs-node' | 'degraded';
+  reasons: string[];
+}
+
+function probeStorageWritable(dir: string): boolean {
+  const probe = path.join(dir, '.write-probe-' + crypto.randomUUID());
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(probe, '1', { flag: 'wx', mode: 0o600 });
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): Promise<void> {
   const pluginDataDir = resolvePluginDataDir();
   const bootId = crypto.randomUUID();
   const tavernDataDir = resolveTavernDataDir(pluginDataDir);
-  // 独立 ST / Docker 首次启动：三处都无密钥时自动生成 64 位强随机密钥并原子落盘
-  // （写盘失败只回内存密钥）。显式环境变量 / 单测禁用了自动生成的场景恒回空串，
-  // 既有 fail-closed 单测 100% 不受影响。
-  bridgeSecret = ensureBridgeSecretOnInit(pluginDataDir);
+  const storageWritable = probeStorageWritable(pluginDataDir);
+  const initialized = initializeBridgeSecret(pluginDataDir);
+  bridgeSecret = initialized.secret;
+  bridgeSecretId = '';
+  let stSecretsReady = false;
+  // 写盘探测仅在启动时进行，节点、模式、回环与密钥同步结果实时读取。
+  function readiness(): BridgeReadiness {
+    const checks = {
+      storageWritable,
+      secretReady: !!bridgeSecret,
+      secretPersisted: initialized.persisted,
+      stSecretsReady,
+      v1Ready: resolveEffectiveV1Port() > 0,
+      registryReady: !!nodeRegistryRef,
+      acpReady: isAcpBranchActive(),
+    };
+    const requiresNodeSetup = nodeRegistryRef?.hasNoAvailableNodes() ?? false;
+    const reasons = Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => name);
+    const status = reasons.length ? 'degraded' : requiresNodeSetup ? 'needs-node' : 'ready';
+    if (requiresNodeSetup) reasons.push('noAvailableNodes');
+    const activeNodeAvailable = nodeRegistryRef?.getActiveNodeInfo().available ?? false;
+    return { ...checks, activeNodeAvailable, requiresNodeSetup, status, reasons };
+  }
   // 暂停态：从 bridge-config.json 恢复初始值（缺失 / 损坏一律视为未暂停）。
   bridgePaused = resolveBridgePaused(pluginDataDir);
   // 运行期密钥按值登记到诊断日志：即便它是 'be-e2e-secret-...' 这类自定义短语，
@@ -4113,16 +4182,17 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   // 的 bridge 条目，但 `activate: false` 保证桥接待机时绝不抢占用户原有
   // `api_key_custom` 激活态；真正的切换留给用户触发 `/ui/auto-bind`。
   // 失败不阻断初始化：页面仍可通过 `/ui/auto-bind` 兜底。
-  if (bridgeSecret) {
+  if (!tavernDataDir) {
+    bridgeLog('ST data root unavailable; skipping secrets sync');
+  } else if (bridgeSecret && initialized.persisted) {
     try {
       const synced = syncBridgeApiKey(tavernDataDir, bridgeSecret, {
         activate: false,
       });
       bridgeSecretId = synced.secretId;
-      bridgeLog(`init synced api_key_custom id=${synced.secretId}`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      bridgeLog(`init sync api_key_custom failed: ${previewText(message)}`);
+      stSecretsReady = true;
+    } catch {
+      bridgeLog('init sync api_key_custom failed; check ST secrets.json and permissions');
     }
   }
 
@@ -4198,7 +4268,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         fetchedAt: entry.fetchedAt,
       };
       // 仅当模型列表相对旧缓存确实发生变化时，才通过 SSE 推送给前端刷新并提示；无变化保持静默。
-      if (info.changed && info.hadPrevious && isAcpBranchActive() && !getActiveRemoteNodeInfo()) {
+      if (info.changed && info.hadPrevious && isAcpBranchActive() && canUseLocalAgy()) {
         acpController?.broadcastModelsUpdated(entry.models, entry.fetchedAt);
       }
     },
@@ -4279,7 +4349,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       // Launcher 代理不可用（热重启 / 端口漂移）：直接回落到本机 CLI。
     }
     try {
-      return await fetchAgyModelsLocally(refresh);
+      return canUseLocalAgy() ? await fetchAgyModelsLocally(refresh) : null;
     } catch (error) {
       return {
         ok: false,
@@ -4346,9 +4416,9 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   pluginDataDirRef = pluginDataDir;
   // 账本与 ACP 控制器生命周期解耦：安全模式下同样可读写（只读文件 + 按需刷新）。
   ensureUsageLedger();
-  // 官方网页登录 + 账号展示标签：同样与 ACP 控制器解耦（安全模式下可预先登录 / 改备注）。
-  ensureAuthManager();
+  // 安全模式也需要注册表，ACP 模式由 ensureAcpController 统一初始化。
   activeMode = resolveInitialEngineMode(pluginDataDir);
+  if (activeMode === 'safe' || isAcpDisabledByEnv()) ensureNodeRegistry();
   // ACP 分支显式启用时才懒创建独立控制器；安全模式绝不构造任何 ACP 对象，
   // 更不会拉起 agy acp 子进程。装配失败一律如实降级回安全模式。
   // 暂停态下**不**预热拉起任何子进程：控制器仍按原逻辑装配（纯内存对象），
@@ -4363,26 +4433,105 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     bridgeLog('acp init paused; subprocess prewarm skipped released=' + (released ? '1' : '0'));
   }
   acpController = activeMode === 'acp' ? acpController : null;
+  if (canUseLocalAgy()) ensureAuthManager();
 
-  coordinator = new LeaderAwareBridgeCoordinator({
-    pluginDataDir,
-    tavernDataDir,
-    bridgeSecret,
-    uiWaitTimeoutMs: resolveUiWaitTimeoutMs(),
-    fetchConversationTitle: fetchConversationTitleUnified,
-    fetchConversationTitleInfo: fetchConversationTitleInfoUnified,
-    renameConversationTitle: renameConversationTitleUnified,
-    createConversation: createConversationUnified,
-    listConversations: listConversationsUnified,
-    fetchModels: fetchModelsUnified,
-    // 唯一能力判定：桌面 Launcher 回环代理是否可用（绝不再看 CLI LS 凭据）。
-    isLauncherTitleProxyAvailable: () => resolveLauncherPort(pluginDataDir) > 0,
-    // #10：环回 `/v1` 监听器就绪后，HELLO / `/ui/config` 的 bridgeV1Url 一律指向它。
-    resolveV1Port: (fallbackPort: number) => resolveEffectiveV1Port(fallbackPort),
-  });
+  const repoRoot = resolvePluginRepoRoot();
+  const agyBinPath = readAcpRuntimeConfig(pluginDataDir).acpCommand;
+  const isBusy = hooks.isBusy ?? (() => acpController?.engine.isLocalBusy() ?? false);
+
+  function localUpdateOptions() {
+    const env = process.env;
+    const target = 'plugin' as const;
+    const pluginDir = env.AGY_TAVERN_PLUGIN_DIR || resolvePluginFileDir();
+    const uiDir = env.AGY_TAVERN_UI_DIR?.trim() || undefined;
+    const stDataDir = tavernDataDir || undefined;
+    const launcherPort = Number(env.AGY_TAVERN_LAUNCHER_PORT);
+    const launcherManaged =
+      (Number.isInteger(launcherPort) && launcherPort > 0 && launcherPort <= 65535) ||
+      readPluginDataJson(path.join(pluginDataDir, 'runtime.json'))?.stPid === process.pid;
+    const inContainer = fs.existsSync('/.dockerenv');
+    const { mode, manualCommand } = detectUpdateMode({
+      target, repoRoot, env, pluginDir, uiDir, stDataDir, launcherManaged, inContainer,
+    });
+    const meta = mode !== 'git' && pluginDir ? readBuildMeta(pluginDir) : null;
+    const canRestart = (mode === 'docker-hot' || mode === 'git') && !!serviceManager(pluginDataDir);
+    const runningVersion = PLUGIN_VERSION;
+    const runningCommit = PLUGIN_COMMIT;
+    const pendingReleaseRestart =
+      mode === 'release-bundle' &&
+      !!meta?.version &&
+      compareSemver(meta.version, runningVersion) > 0;
+    return {
+      target, repoRoot, env, pluginDir, uiDir, stDataDir, launcherManaged, inContainer,
+      agyBinPath, isBusy, canRestart, manualCommand, updateMode: mode,
+      skipAgyProbe: !canUseLocalAgy(),
+      currentVersion: mode === 'release-bundle' ? runningVersion : (meta?.version ?? runningVersion),
+      currentCommit: mode === 'release-bundle' ? runningCommit : (meta?.commit ?? runningCommit),
+      ...(pendingReleaseRestart
+        ? {
+            installedVersion: meta!.version,
+            ...(meta!.commit ? { installedCommit: meta!.commit } : {}),
+            restartRequired: true,
+          }
+        : {}),
+    };
+  }
+
+  /**
+   * `GET /health`：只读健康探针（双模式通用，不含任何密钥或用户正文）。
+   *
+   * `engineMode` 是**只读**字段：如实反映当前运行时生效的引擎模式（`acp` /
+   * `safe`），供外部探针 / 手机端在热切换后无需额外请求即可确认实际形态。
+   */
+  router.get(
+    '/health',
+    guardRoute(async (req, res) => {
+      const { currentVersion, currentCommit } = localUpdateOptions();
+      setNoStore(res);
+      sendJson(res, 200, {
+        ok: true,
+        plugin: info.id,
+        bootId,
+        version: PLUGIN_VERSION,
+        engineMode: activeMode,
+        ...(resolveBridgeAccess(req) && coordinator ? coordinator.getSnapshot() : {}),
+        readiness: readiness(),
+        // 以下三项为**增量**字段（既有字段与顺序保持逐字不变）：前端「扩展程序」
+        // 菜单据此展示版本号、运行环境与暂停 / 恢复开关的真实状态。
+        pluginVersion: currentVersion || BRIDGE_PLUGIN_VERSION,
+        pluginCommit: currentCommit || PLUGIN_COMMIT,
+        runtimeEnv: detectRuntimeEnv(),
+        paused: bridgePaused === true,
+      });
+    }),
+  );
+
+  try {
+    coordinator = new LeaderAwareBridgeCoordinator({
+      pluginDataDir,
+      tavernDataDir,
+      bridgeSecret,
+      uiWaitTimeoutMs: resolveUiWaitTimeoutMs(),
+      fetchConversationTitle: fetchConversationTitleUnified,
+      fetchConversationTitleInfo: fetchConversationTitleInfoUnified,
+      renameConversationTitle: renameConversationTitleUnified,
+      createConversation: createConversationUnified,
+      listConversations: listConversationsUnified,
+      fetchModels: fetchModelsUnified,
+      // 唯一能力判定：桌面 Launcher 回环代理是否可用（绝不再看 CLI LS 凭据）。
+      isLauncherTitleProxyAvailable: () => resolveLauncherPort(pluginDataDir) > 0,
+      // #10：环回 `/v1` 监听器就绪后，HELLO / `/ui/config` 的 bridgeV1Url 一律指向它。
+      resolveV1Port: (fallbackPort: number) => resolveEffectiveV1Port(fallbackPort),
+    });
+  } catch (error) {
+    // 数据目录无法创建时协调器也无法构造。保留健康探针，避免隐藏启动失败原因。
+    if (storageWritable) throw error;
+    bridgeLog('bridge storage unavailable; only health diagnostics enabled');
+    return;
+  }
 
   bridgeLog(
-    `plugin init pluginDataDir=${pluginDataDir} secret=${bridgeSecret ? 'set' : 'missing'} engineMode=${activeMode}`,
+    `plugin init secret=${bridgeSecret ? 'set' : 'missing'} engineMode=${activeMode}`,
   );
 
   // 安全边界（P0-2 收紧后）：
@@ -4393,8 +4542,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   //    只要持有强 bridgeSecret 就必须继续可用；
   // 3. `/v1/models` 与 `/v1/chat/completions` 额外强制**严格回环**：非回环来源
   //    即便持有正确 Bearer 也一律 403（`access_denied`）；
-  // 4. `/ui/*` 面板接口零开关保持局域网 / Tailscale / WireGuard 可访问（手机
-  //    浏览器支持不受影响），只暴露开关、层数与暂存状态，从不返回密钥或正文。
+  // 4. guard 限制共享控制面仅供 default-user 使用，不按局域网来源限制正常单用户。
 
   // Step 12B：20MB JSON Body（兼容 ST 全局 body-parser 与原始流式读取）。
   router.use(jsonBodyMiddleware(MAX_JSON_BODY_BYTES));
@@ -4524,71 +4672,33 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     }),
   );
 
-  /**
-   * `GET /health`：只读健康探针（双模式通用，不含任何密钥或用户正文）。
-   *
-   * `engineMode` 是**只读**字段：如实反映当前运行时生效的引擎模式（`acp` /
-   * `safe`），供外部探针 / 手机端在热切换后无需额外请求即可确认实际形态。
-   */
-  router.get(
-    '/health',
-    guard(async (_req, res) => {
-      const { currentVersion, currentCommit } = localUpdateOptions();
-      setNoStore(res);
-      sendJson(res, 200, {
-        ok: true,
-        plugin: info.id,
-        bootId,
-        version: PLUGIN_VERSION,
-        engineMode: activeMode,
-        ...coordinator!.getSnapshot(),
-        // 以下三项为**增量**字段（既有字段与顺序保持逐字不变）：前端「扩展程序」
-        // 菜单据此展示版本号、运行环境与暂停 / 恢复开关的真实状态。
-        pluginVersion: currentVersion || BRIDGE_PLUGIN_VERSION,
-        pluginCommit: currentCommit || PLUGIN_COMMIT,
-        runtimeEnv: detectRuntimeEnv(),
-        paused: bridgePaused === true,
-      });
-    }),
-  );
-
   /* ------------------------------------------------------------------ *
    * 扩展程序菜单：运行环境 / 版本号只读快照 + 暂停 / 恢复
    * ------------------------------------------------------------------ */
 
-  const repoRoot = resolvePluginRepoRoot();
-  const agyBinPath = readAcpRuntimeConfig(pluginDataDir).acpCommand;
-  const isBusy = hooks.isBusy ?? (() => acpController?.engine.isLocalBusy() ?? false);
-
-  function localUpdateOptions() {
-    const env = process.env;
-    const target = 'plugin' as const;
-    const { mode, manualCommand } = detectUpdateMode({
-      target, repoRoot, env, pluginDir: resolvePluginFileDir(),
-      launcherManaged: !!env.AGY_TAVERN_LAUNCHER_PORT && canRestartLocalService(pluginDataDir),
-    });
-    const meta = mode === 'docker-hot'
-      ? readBuildMeta(env.AGY_TAVERN_PLUGIN_DIR || resolvePluginFileDir()) : null;
-    const canRestart = mode === 'docker-hot' || (mode === 'git' &&
-      (canRestartLocalService(pluginDataDir) || (process.platform === 'linux' && !!env.INVOCATION_ID)));
-    return {
-      target, repoRoot, env, agyBinPath, isBusy, canRestart, manualCommand, updateMode: mode,
-      currentVersion: meta?.version ?? PLUGIN_VERSION,
-      currentCommit: meta?.commit ?? PLUGIN_COMMIT,
-    };
-  }
-
-  async function localStatus(nodeId?: string): Promise<SystemUpdateStatusResponse> {
-    const { currentVersion, currentCommit, canRestart, updateMode, manualCommand } = localUpdateOptions();
-    const agyVersion = await (hooks.probeAgyVersion ?? probeAgyVersion)({ agyBinPath });
+  async function localStatus(nodeId?: string): Promise<SystemUpdateStatusResponse & { dockerRemoteOnly: boolean }> {
+    const {
+      currentVersion, currentCommit, installedVersion, installedCommit, restartRequired,
+      canRestart, updateMode, manualCommand,
+    } = localUpdateOptions();
+    const agyVersion = canUseLocalAgy() ? await (hooks.probeAgyVersion ?? probeAgyVersion)({ agyBinPath }) : '';
+    const pendingRestartFields = restartRequired
+      ? {
+          ...(installedVersion ? { installedVersion } : {}),
+          ...(installedCommit ? { installedCommit } : {}),
+          restartRequired: true,
+        }
+      : {};
     const versions = {
       agyVersion, agyOutdated: isAgyVersionOutdated(agyVersion),
       minRecommendedAgyVersion: MIN_RECOMMENDED_AGY_VERSION, updateMode,
+      ...pendingRestartFields,
     };
     acpController?.engine.setVersionStatus({ ...versions, pluginCommit: currentCommit });
     return {
       ok: true, currentVersion, currentCommit, ...versions, canRestart, ...getUpdateState(),
       canRestartService: !!serviceManager(pluginDataDir),
+      dockerRemoteOnly: dockerRemoteOnly(),
       platform: normalizeRuntimePlatform(),
       agyCliUpdateRequired: acpController?.engine.isAgyCliUpdateRequired(nodeId) ?? false,
       ...(manualCommand ? { manualCommand } : {}),
@@ -4660,6 +4770,9 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
             return;
           }
 
+          if (action === 'agy/upgrade' && dockerRemoteOnly()) {
+            throw new UpdateError(403, 'AGY_UPGRADE_REMOTE_ONLY', '纯远端客户端模式不支持在酒馆容器内安装或升级本机 agy。');
+          }
           const options = localUpdateOptions();
           if (action === 'check-update') {
             sendJson(res, 200, await (hooks.checkRemoteRepoLatest ?? checkRemoteRepoLatest)(options));
@@ -4682,7 +4795,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           }
           const result = await (hooks.runLocalPluginUpdate ?? runLocalPluginUpdate)(options);
           sendJson(res, 200, result);
-          if (result.ok && result.restarting) schedulePluginRestart(result.updateMode === 'docker-hot', req);
+          if (result.ok && result.restarting && options.canRestart) schedulePluginRestart(result.updateMode === 'docker-hot', req);
         } catch (err) {
           if (!res.headersSent) sendUpdateError(res, err);
         }
@@ -4713,11 +4826,16 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         activeNodeId,
         pluginVersion: status.currentVersion,
         pluginCommit: status.currentCommit,
+        ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
+        ...(status.installedCommit ? { installedCommit: status.installedCommit } : {}),
+        ...(status.restartRequired ? { restartRequired: true } : {}),
         agyVersion: status.agyVersion,
         agyOutdated: status.agyOutdated,
         agyCliUpdateRequired: status.agyCliUpdateRequired,
         minRecommendedAgyVersion: status.minRecommendedAgyVersion,
         updateMode: status.updateMode,
+        dockerRemoteOnly: status.dockerRemoteOnly,
+        canRestartService: status.canRestartService,
         runtimeEnv: detectRuntimeEnv(),
         paused: bridgePaused === true,
         engineMode: activeMode,
@@ -4955,11 +5073,20 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         return;
       }
 
+      if (!canUseLocalAgy()) {
+        // 仅记录用户主动刷新，页面预热在入口直接跳过。
+        acpDiagnosticLog.record({
+          level: 'warn', category: 'quota', errorCode: 'NO_ACTIVE_NODE',
+          summary: '当前没有可用的运行节点，无法手动刷新额度。',
+        });
+        sendJson(res, 200, { ...emptyQuotaRefresh(), ...buildAccountSnapshotFields() });
+        return;
+      }
       // 首次按需探测 1 次（之后纯内存）：正常额度刷新**绝不**重新探测邮箱。
       await ensureAccountEmailCachedSafe();
       // 手动点击刷新额度（非 30s 冷却期）：并发顺手刷新一次模型列表（不阻塞额度返回；变动时 SSE 推送并提示）。
       const quotaInCooldown = (currentQuotaSnapshot()?.cooldownRemainingSec ?? 0) > 0;
-      if (!quotaInCooldown && !isAcpDisabledByEnv() && !modelsFetchOverride) {
+      if (canUseLocalAgy() && !quotaInCooldown && !isAcpDisabledByEnv() && !modelsFetchOverride) {
         void localModelsSwr.get(true).catch(() => {});
       }
       const refreshed = isAcpBranchActive()
@@ -4975,7 +5102,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const quotaAvailable = refreshed.quota?.available === true;
       const shouldHealMissingAccount =
         refreshed.refreshed === true && quotaAvailable && !currentAccountLabel();
-      if (!quotaAvailable || shouldHealMissingAccount) {
+      if (canUseLocalAgy() && (!quotaAvailable || shouldHealMissingAccount)) {
         try {
           const manager = ensureAuthManager();
           if (manager) await manager.refreshAccountEmail({ bypassCooldown: true });
@@ -5154,8 +5281,20 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     code?: unknown,
   ): Promise<boolean> => {
     const active = getActiveRemoteNodeInfo();
-    if (!active) return false;
     setNoStore(res);
+    if (!active) {
+      if (canUseLocalAgy()) return false;
+      if (action === 'submit' && (typeof code !== 'string' || !code.trim())) {
+        sendJson(res, 400, { ...authUnavailable(), message: ACP_AUTH_MESSAGES.emptyCode });
+        return true;
+      }
+      const idle = action === 'status' || action === 'cancel';
+      sendJson(res, 200, {
+        ...authUnavailable(), ok: idle, state: idle ? 'idle' : 'error',
+        message: '当前没有可用的登录节点，请先配置并启用运行节点。',
+      });
+      return true;
+    }
     const registry = ensureNodeRegistry();
     const record = registry?.getRemoteNode(active.id);
     const allowed = allowsRemoteWebLogin(record?.endpoint ?? '');
@@ -5384,6 +5523,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         });
         return;
       }
+      if (!canUseLocalAgy()) {
+        sendJson(res, 200, { ...authUnavailable(), message: '请先配置并启用运行节点。' });
+        return;
+      }
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
@@ -5440,6 +5583,25 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     }),
   );
 
+  async function finishNodeSwitch(
+    nodeRouter: AcpNodeRouter,
+    switched: ReturnType<AcpNodeRouter['switchActiveNode']>,
+  ): Promise<void> {
+    if (!switched.changed) return;
+    const { activeNode, previousNodeId } = switched;
+    if (!isAcpBranchActive()) {
+      acpDiagnosticLog.record({
+        level: 'info',
+        category: 'session',
+        summary: `已手动切换运行节点: ${previousNodeId} -> ${activeNode.id} (${activeNode.type})`,
+        meta: { previousNodeId, activeNodeId: activeNode.id, activeNodeType: activeNode.type },
+      });
+    }
+    if (activeNode.type === 'remote') {
+      await nodeRouter.probeActiveRemoteHealth().catch(() => null);
+    }
+  }
+
   /** `POST /ui/acp/nodes`：新增远端节点（SSRF 与公网明文 HTTP 门禁生效）。 */
   router.post(
     '/ui/acp/nodes',
@@ -5473,10 +5635,17 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
             : {}),
           ...(body.activate === true ? { activate: true } : {}),
         };
+        const previousNodeId = registry.getActiveNodeId();
         const node = nodeRouter
           ? nodeRouter.addRemoteNode(addInput)
           : registry.addRemoteNode(addInput);
-        if (isAcpBranchActive()) acpController?.broadcastStatus();
+        if (addInput.activate && nodeRouter) {
+          const switched = { previousNodeId, activeNode: registry.getActiveNodeInfo(), changed: true };
+          acpController?.onNodeSwitchCommitted(switched);
+          await finishNodeSwitch(nodeRouter, switched);
+        } else {
+          acpController?.broadcastStatus();
+        }
         sendJson(res, 201, {
           ok: true,
           node,
@@ -5552,25 +5721,8 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         const switched =
           isAcpBranchActive() && acpController?.getNodeRouter()
             ? acpController.switchActiveNode(nodeId)
-            : (() => {
-                const resSwitch = nodeRouter.switchActiveNode(nodeId);
-                if (resSwitch.changed) {
-                  acpDiagnosticLog.record({
-                    level: 'info',
-                    category: 'session',
-                    summary: `已手动切换运行节点: ${resSwitch.previousNodeId} -> ${resSwitch.activeNode.id} (${resSwitch.activeNode.type})`,
-                    meta: {
-                      previousNodeId: resSwitch.previousNodeId,
-                      activeNodeId: resSwitch.activeNode.id,
-                      activeNodeType: resSwitch.activeNode.type,
-                    },
-                  });
-                }
-                return resSwitch;
-              })();
-        if (switched.changed && switched.activeNode.type === 'remote') {
-          await nodeRouter.probeActiveRemoteHealth().catch(() => null);
-        }
+            : nodeRouter.switchActiveNode(nodeId);
+        await finishNodeSwitch(nodeRouter, switched);
         sendJson(res, 200, {
           ok: true,
           ...switched,
@@ -5738,7 +5890,51 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     }
   });
 
+  const handleExportRemoteNodePairing = guard(async (req, res) => {
+    if (rejectCrossSite(req, res)) return;
+    setNoStore(res);
+    const resHeaderTarget = res as { setHeader?: (name: string, value: string) => unknown } | null;
+    try {
+      if (typeof resHeaderTarget?.setHeader === 'function') {
+        resHeaderTarget.setHeader('Pragma', 'no-cache');
+      }
+    } catch {
+      // 测试桩 / 已断连：忽略。
+    }
+    const registry = ensureNodeRegistry();
+    if (!registry) {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+        code: 'REMOTE_NODE_REGISTRY_UNAVAILABLE',
+        message: '运行节点注册表尚未就绪。',
+      });
+      return;
+    }
+    const rawParams = (req as { params?: Record<string, unknown> }).params;
+    let id = typeof rawParams?.id === 'string' ? rawParams.id.trim() : '';
+    if (!id) {
+      const pathname = (String((req as { path?: string; url?: string }).path ?? req.url ?? '')
+        .split('?')[0] ?? '')
+        .replace(/^\/api\/plugins\/[^/]+/, '');
+      const m = /^\/ui\/acp\/nodes\/([^/]+)\/pairing$/.exec(pathname);
+      if (m) id = decodeURIComponent(m[1]!);
+    }
+    try {
+      const exported = registry.exportRemoteNodePairingUri(id);
+      sendJson(res, 200, {
+        ok: true,
+        id: exported.id,
+        pairingUri: exported.pairingUri,
+        hasCaPem: exported.hasCaPem,
+      });
+    } catch (error) {
+      sendNodeRegistryError(res, error);
+    }
+  });
+
   router.post('/ui/acp/nodes/:id/test', handleTestSavedNode);
+  router.post('/ui/acp/nodes/:id/pairing', handleExportRemoteNodePairing);
   if (typeof router.put === 'function') {
     router.put('/ui/acp/nodes/:id', handleUpdateRemoteNode);
   }
@@ -5758,6 +5954,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const rawUrl = String(req?.path ?? req?.url ?? '');
       const rawPath = (rawUrl.split('?')[0] ?? '').trim();
       const pathname = rawPath.replace(/^\/api\/plugins\/[^/]+/, '') || '/';
+      if (method === 'POST' && /^\/ui\/acp\/nodes\/[^/]+\/pairing$/.test(pathname)) {
+        void handleExportRemoteNodePairing(req, res);
+        return;
+      }
       if (
         (method === 'PUT' && typeof router.put !== 'function') ||
         (method === 'PATCH' && typeof routerWithPatch.patch !== 'function')
@@ -6212,6 +6412,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
       const manager = serviceManager(pluginDataDir);
+      if (getUpdateState().updateInProgress) {
+        sendJson(res, 409, { ok: false, error: 'update_in_progress', message: '正在执行更新，请等待完成后再重启。' });
+        return;
+      }
       if (isBusy() || acpController?.getNodeRouter()?.isAnyTargetBusy()) {
         sendJson(res, 409, { ok: false, error: 'busy', message: '本轮正在生成，请稍后重试。' });
         return;
@@ -6602,6 +6806,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
    */
   const triggerPageOpenQuotaRefreshIfNeeded = (): void => {
     if (isAcpDisabledByEnv() || !isAcpBranchActive()) return;
+    if (!canUseLocalAgy() && !getActiveRemoteNodeInfo()) return;
     const controller = acpController;
     if (!controller) return;
     void controller
@@ -6611,7 +6816,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         const quotaAvailable = refreshed.quota?.available === true;
         const quotaPools = Array.isArray(refreshed.quota?.pools) ? refreshed.quota.pools.length : 0;
         if (refreshed.refreshed === true && quotaAvailable) {
-          if (!getActiveRemoteNodeInfo() && !currentAccountLabel()) {
+          if (canUseLocalAgy() && !currentAccountLabel()) {
             try {
               const manager = ensureAuthManager();
               if (manager) await manager.refreshAccountEmail({ bypassCooldown: true });
@@ -6822,25 +7027,34 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const refresh = readOptionalQuery(req as BridgeRequestLike, 'refresh');
       // 暂停态：列表端点保持**只读可用**（前端扩展程序菜单仍需渲染模型选择器），
       // 但它不构成生成链路 —— 真正的闸门在 /v1/chat/completions 入口。
-      // 洁净分流：ACP 侧优先真实 ACP 列表，为空时回退本机 CLI 列表实现。
+      // 远端请求不可读写本机模型缓存，切换期间完成的请求也不能污染缓存。
+      const local = canUseLocalAgy();
       if (isAcpBranchActive()) {
         const listed = await acpController!.handleListModels(
           bridgeReq,
           res as BridgeResponseLike,
-          async () =>
-            // 回退实现（安全模式本机 CLI / Launcher 代理）的失败原因同样必须先脱敏：
-            // ACP 侧会把它逐字塞进 `error`，裸退出码 `"1"` 正是这样漏到真机 UI 的。
-            normalizeModelsResponseError(await coordinator!.handleListModels({ refresh })) ?? null,
+          local ? async () => {
+            if (!canUseLocalAgy()) return null;
+            const fallback = await coordinator!.handleListModels({ refresh });
+            return canUseLocalAgy() ? normalizeModelsResponseError(fallback) ?? null : null;
+          } : undefined,
         );
         // 若磁盘缓存尚未建立且 ACP 内存会话已拿到真实模型列表，顺手回写磁盘缓存，重启后即刻 0ms 可选。
         if (
-          listed?.available === true &&
+          local && canUseLocalAgy() && listed?.available === true &&
           Array.isArray(listed.models) &&
           listed.models.length > 0 &&
           !localModelsSwr.peek()
         ) {
           localModelsSwr.seed(listed.models, listed.fetchedAt);
         }
+        return;
+      }
+      if (!local) {
+        sendJson(res, 200, {
+          ok: false, available: false, models: [], selectedModel: '',
+          staleSelectedModel: false, fetchedAt: Date.now(), error: 'MODELS_UNAVAILABLE',
+        });
         return;
       }
       // P1 修复：失败时绝不把裸退出码（如 "1"）等内部短码原样下发给 UI。
@@ -7073,11 +7287,11 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       );
       const bridgeV1Url = coordinator!.buildBridgeV1Url(localPort);
 
-      if (!bridgeSecret) {
+      if (!bridgeSecret || !initialized.persisted) {
         sendJson(res, 500, {
           ok: false,
           error:
-            'Bridge secret is not initialized. Start SillyTavern through the Antigravity Launcher.',
+            '桥接密钥尚未就绪，请检查插件配置和存储权限。',
         });
         return;
       }
@@ -7087,6 +7301,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           activate: true,
         });
         bridgeSecretId = synced.secretId;
+        stSecretsReady = true;
 
         // 响应体绝不包含 bridgeSecret，仅返回稳定 UUID 与恢复锚点。
         sendJson(res, 200, {
@@ -7096,16 +7311,13 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           bridgeSecretId: synced.secretId,
           previousActiveSecretId: synced.previousActiveSecretId,
         });
-      } catch (error) {
-        // P0-4：绝不把底层异常的 message 原样回给客户端 —— ENOENT 会带出
-        // `C:\\Users\\<系统用户名>\\...` 这类本地路径与系统用户名。
-        // 详细原因只经 previewText 脱敏后写入服务端日志，客户端只拿固定错误码。
-        const message = error instanceof Error ? error.message : String(error);
-        bridgeLog('auto-bind sync failed: ' + previewText(message));
+      } catch {
+        stSecretsReady = false;
+        bridgeLog('auto-bind sync failed; check ST data root and secrets.json');
         sendJson(res, 500, {
           ok: false,
           error: 'secrets_unavailable',
-          message: '写入桥接密钥失败，请通过 Antigravity Launcher 启动 SillyTavern 后重试。',
+          message: '写入桥接密钥失败，请检查 SillyTavern 数据目录、密钥文件及权限。',
         });
       }
     }),
@@ -7132,16 +7344,16 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         // `/ui/config` 仍会返回一个指向已删除条目的陈旧 UUID。
         if (result.removedBridgeEntry === true) {
           bridgeSecretId = '';
+          stSecretsReady = false;
         }
         sendJson(res, 200, {
           ok: true,
           restoredSecretId: result.restoredSecretId,
           removedBridgeEntry: result.removedBridgeEntry,
         });
-      } catch (error) {
-        // P0-4：同上，错误正文可能带出 secrets.json 的本地绝对路径与系统用户名。
-        const message = error instanceof Error ? error.message : String(error);
-        bridgeLog('restore api key failed: ' + previewText(message));
+      } catch {
+        stSecretsReady = false;
+        bridgeLog('restore api key failed; check ST data root and secrets.json');
         sendJson(res, 500, {
           ok: false,
           error: 'restore_failed',
@@ -7155,7 +7367,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   // 鉴权（回环 + body.secret / Authorization Bearer）在协调器内统一完成。
   router.post(
     '/active-conversation',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       coordinator!.handleActiveConversation(
         req as BridgeRequestLike,
         res as BridgeResponseLike,
@@ -7165,7 +7377,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
 
   router.post(
     '/prepare',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       const body = bodyOf(req);
       if (!verifyBridgeSecret(req as BridgeRequestLike, body)) {
         sendJson(res, 403, {
@@ -7210,7 +7422,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   // Step 4：Hook 异常中断告警上报（严格鉴权，经 SSE 广播 HOOK_ALERT）。
   router.post(
     '/hook-error',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       const body = bodyOf(req);
       if (!verifyBridgeSecret(req as BridgeRequestLike, body)) {
         sendJson(res, 403, {
@@ -7224,7 +7436,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
 
   router.post(
     '/complete',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       const body = bodyOf(req);
       if (!verifyBridgeSecret(req as BridgeRequestLike, body)) {
         sendJson(res, 403, {
@@ -7247,7 +7459,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
    */
   router.post(
     '/rename-ack',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       const body = bodyOf(req);
       if (!verifyBridgeSecret(req as BridgeRequestLike, body)) {
         sendJson(res, 403, {
@@ -7264,7 +7476,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   // 未开启桥接的会话或非法载荷一律静默放行（Hook 侧仍按白名单自行判定）。
   router.post(
     '/tool-check',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       const body = bodyOf(req);
       if (!verifyBridgeSecret(req as BridgeRequestLike, body)) {
         sendJson(res, 403, {
@@ -7288,7 +7500,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   // Step 15：回环鉴权调试遥测快照（可选 `?cid=<conversationId>` 过滤回合 / 事件）。
   router.get(
     '/debug/telemetry',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       const bridgeReq = req as BridgeRequestLike;
       if (!verifyTelemetryAuth(bridgeReq)) {
         sendJson(res, 401, {
@@ -7311,7 +7523,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   // Step 15：回环鉴权清空调试遥测（默认只清 turns / events，绑定与状态保持不变）。
   router.post(
     '/debug/clear',
-    guard(async (req, res) => {
+    guardRoute(async (req, res) => {
       const bridgeReq = req as BridgeRequestLike;
       if (!verifyTelemetryAuth(bridgeReq)) {
         sendJson(res, 401, {
@@ -7427,9 +7639,9 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
    * `/v1` 监听器**复用同一份鉴权 / 业务逻辑（#10：酒馆后端自调 `/v1` 会被
    * 自己的 CSRF 中间件拦截，因此另一台回环 `http.Server` 需要完全相同的口径）。
    */
-  router.get('/v1/models', guard(handleV1Models));
+  router.get('/v1/models', guardRoute(handleV1Models));
 
-  router.post('/v1/chat/completions', guard(handleV1ChatCompletions));
+  router.post('/v1/chat/completions', guardRoute(handleV1ChatCompletions));
 
   /* ------------------------------------------------------------------ *
    * #10：仅回环的 /v1 监听器（规避酒馆自身 Express CSRF 中间件）

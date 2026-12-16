@@ -17,9 +17,21 @@ import type {
   RemoteNodeAgyUpgradeResponse, RemoteNodeUpdateCheckResponse, RemoteNodeUpdateResponse,
   RuntimePlatform, UpdateMode,
 } from './remote-node-protocol.js';
+import {
+  RELEASE_BUNDLE_BUILD_META,
+  RELEASE_BUNDLE_SERVER_INDEX,
+  RELEASE_BUNDLE_UI_INDEX,
+  RELEASE_BUNDLE_UI_MANIFEST,
+  RELEASE_BUNDLE_UI_STYLE,
+  ReleaseBundleError,
+  STRICT_RELEASE_VERSION_RE,
+  verifyAndExtractReleaseBundle,
+} from './release-bundle.js';
 
 type Target = 'plugin' | 'remote-node';
-type BuildMeta = { version: string; commit: string; updatedAt: string };
+type BuildMeta = {
+  version: string; commit: string; updatedAt: string; channel?: string; schemaVersion?: number;
+};
 type FileDeps = { fs?: typeof fs };
 const execute = promisify(execFile);
 
@@ -33,6 +45,7 @@ export interface UpdateDeps extends FileDeps {
     cwd?: string; env: NodeJS.ProcessEnv; timeout: number; windowsHide: true; encoding: 'utf8';
   }) => Promise<string | { stdout: string | Buffer; code?: number }>;
   downloadText?: (url: string) => Promise<string>;
+  downloadBuffer?: (url: string) => Promise<Buffer>;
 }
 
 export interface UpdateOptions extends UpdateDeps {
@@ -40,6 +53,8 @@ export interface UpdateOptions extends UpdateDeps {
   repoRoot?: string;
   pluginDir?: string;
   launcherManaged?: boolean;
+  inContainer?: boolean;
+  stDataDir?: string;
   manualCommand?: string;
   uiDir?: string;
   runtimeDistDir?: string;
@@ -47,7 +62,10 @@ export interface UpdateOptions extends UpdateDeps {
   updateMode?: UpdateMode;
   currentVersion?: string;
   currentCommit?: string;
+  installedVersion?: string;
+  installedCommit?: string;
   canRestart?: boolean;
+  skipAgyProbe?: boolean;
   isBusy?: () => boolean;
 }
 
@@ -124,6 +142,8 @@ export function readBuildMeta(dir: string, d: FileDeps = {}): Partial<BuildMeta>
   try {
     const data = JSON.parse((d.fs ?? fs).readFileSync(path.join(dir, 'build-meta.json'), 'utf8'));
     const meta: Partial<BuildMeta> = {};
+    if (typeof data.channel === 'string' && /^[a-z0-9._-]{1,64}$/i.test(data.channel)) meta.channel = data.channel;
+    if (Number.isSafeInteger(data.schemaVersion) && data.schemaVersion > 0) meta.schemaVersion = data.schemaVersion;
     if (version(data.version)) meta.version = data.version;
     if (commit(data.commit)) meta.commit = data.commit;
     if (typeof data.updatedAt === 'string' && /^\d{4}-\d\d-\d\dT[\d:.+-]+Z?$/.test(data.updatedAt)) {
@@ -185,31 +205,154 @@ function manual(target: Target) {
     : 'bash ~/.agy-tavern-node-docker/docker-setup.sh node-update';
 }
 
+function isWritableDir(io: typeof fs, dir: string): boolean {
+  try {
+    io.accessSync(dir, fs.constants.W_OK);
+    return io.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isStrictlyInside(rootReal: string, candidateReal: string): boolean {
+  const rel = path.relative(rootReal, candidateReal);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function checkNoSymlinkChain(io: typeof fs, stRoot: string, stRootReal: string, targetDir: string): boolean {
+  const rel = path.relative(stRoot, targetDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  let current = stRoot;
+  for (const segment of rel.split(path.sep)) {
+    current = path.join(current, segment);
+    const stat = io.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return false;
+  }
+  return isStrictlyInside(stRootReal, io.realpathSync(targetDir));
+}
+
+function checkSafeRegularFile(
+  io: typeof fs,
+  stRootReal: string,
+  filePath: string,
+  optional = false,
+): boolean {
+  const stat = io.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat) return optional;
+  if (stat.isSymbolicLink() || !stat.isFile()) return false;
+  return isStrictlyInside(stRootReal, io.realpathSync(filePath));
+}
+
+export interface ReleaseBundleDeployment {
+  stRoot: string;
+  pluginDir: string;
+  uiDir: string;
+}
+
+export function resolveReleaseBundleDeployment(o: UpdateOptions): ReleaseBundleDeployment | null {
+  const io = o.fs ?? fs;
+  const env = o.env ?? process.env;
+  const rawPluginDir = o.pluginDir?.trim();
+  if (!rawPluginDir || !path.isAbsolute(rawPluginDir)) return null;
+
+  const pluginDir = path.resolve(rawPluginDir);
+  if (path.basename(pluginDir) !== 'agy-tavern-bridge') return null;
+  const pluginsParent = path.dirname(pluginDir);
+  if (path.basename(pluginsParent) !== 'plugins') return null;
+
+  const stRoot = path.resolve(pluginDir, '..', '..');
+  let stRootReal: string;
+  try {
+    const stRootStat = io.statSync(stRoot);
+    if (!stRootStat.isDirectory()) return null;
+    stRootReal = io.realpathSync(stRoot);
+  } catch {
+    return null;
+  }
+
+  try {
+    if (!checkSafeRegularFile(io, stRootReal, path.join(stRoot, 'server.js'), false)) return null;
+    if (!checkNoSymlinkChain(io, stRoot, stRootReal, pluginDir)) return null;
+    if (!checkSafeRegularFile(io, stRootReal, path.join(pluginDir, 'index.mjs'), false)) return null;
+    if (!checkSafeRegularFile(io, stRootReal, path.join(pluginDir, 'build-meta.json'), true)) return null;
+
+    for (const conflict of ['package.json', 'index.js', 'index.cjs']) {
+      if (io.lstatSync(path.join(pluginDir, conflict), { throwIfNoEntry: false })) return null;
+    }
+
+    const uiDir = path.join(stRoot, 'public', 'scripts', 'extensions', 'third-party', 'agy-tavern-bridge-ui');
+    if (o.uiDir?.trim() && path.resolve(o.uiDir.trim()) !== uiDir) return null;
+    if (!checkNoSymlinkChain(io, stRoot, stRootReal, uiDir)) return null;
+
+    for (const uiFile of ['index.js', 'style.css', 'manifest.json']) {
+      if (!checkSafeRegularFile(io, stRootReal, path.join(uiDir, uiFile), false)) return null;
+    }
+
+    const manifestRaw = JSON.parse(io.readFileSync(path.join(uiDir, 'manifest.json'), 'utf8'));
+    if (
+      !manifestRaw ||
+      typeof manifestRaw !== 'object' ||
+      Array.isArray(manifestRaw) ||
+      manifestRaw.js !== 'index.js' ||
+      manifestRaw.css !== 'style.css'
+    ) {
+      return null;
+    }
+
+    const candidateDataRoots: string[] = [];
+    if (o.stDataDir?.trim()) candidateDataRoots.push(path.resolve(o.stDataDir.trim()));
+    else if (env.AGY_TAVERN_ST_DATA_DIR?.trim()) candidateDataRoots.push(path.resolve(env.AGY_TAVERN_ST_DATA_DIR.trim()));
+    else candidateDataRoots.push(path.join(stRoot, 'data'));
+
+    for (const dataRoot of candidateDataRoots) {
+      const userUiCopy = path.join(dataRoot, 'default-user', 'extensions', 'agy-tavern-bridge-ui');
+      if (io.lstatSync(userUiCopy, { throwIfNoEntry: false })) return null;
+    }
+
+    if (!isWritableDir(io, pluginDir) || !isWritableDir(io, uiDir)) return null;
+
+    return { stRoot, pluginDir, uiDir };
+  } catch {
+    return null;
+  }
+}
+
 export function detectUpdateMode(o: UpdateOptions & { target: Target }): {
   mode: UpdateMode; repoRoot?: string; manualCommand?: string;
 } {
   const io = o.fs ?? fs;
   const env = o.env ?? process.env;
   const { target, repoRoot } = o;
-  function writable(dir: string) {
-    try {
-      io.accessSync(dir, fs.constants.W_OK);
-      return io.statSync(dir).isDirectory();
-    } catch { return false; }
-  }
   const plugin = target === 'plugin';
+
+  if (plugin && env.AGY_TAVERN_DOCKER_REMOTE_ONLY === '1') {
+    return { mode: 'docker-readonly', manualCommand: manual(target) };
+  }
   if ((plugin ? env.AGY_TAVERN_DOCKER : env.AGY_REMOTE_NODE_DOCKER) === '1') {
     const dirs = directories(o);
-    const hot = plugin ? writable(dirs.plugin) && writable(dirs.ui)
-      : writable(io.existsSync(dirs.runtime) ? dirs.runtime : path.dirname(dirs.runtime));
+    const hot = plugin ? isWritableDir(io, dirs.plugin) && isWritableDir(io, dirs.ui)
+      : isWritableDir(io, io.existsSync(dirs.runtime) ? dirs.runtime : path.dirname(dirs.runtime));
     return hot ? { mode: 'docker-hot' } : { mode: 'docker-readonly', manualCommand: manual(target) };
   }
-  if (plugin && o.pluginDir && !o.launcherManaged &&
-      (!repoRoot || path.relative(path.join(repoRoot, 'dist/st-server-plugin'), o.pluginDir))) {
+  if (plugin && (o.inContainer ?? io.existsSync('/.dockerenv'))) {
+    return { mode: 'readonly' };
+  }
+  const runningInsideRepoDist = !!(
+    repoRoot &&
+    o.pluginDir &&
+    path.relative(path.join(repoRoot, 'dist/st-server-plugin'), o.pluginDir) === ''
+  );
+  if (plugin && o.pluginDir && !o.launcherManaged && !runningInsideRepoDist) {
+    if (resolveReleaseBundleDeployment(o)) {
+      return { mode: 'release-bundle' };
+    }
+    if (!repoRoot) {
+      return { mode: 'readonly' };
+    }
     // External copies can use custom ST data roots. Never guess a deployment destination.
     return { mode: 'readonly', manualCommand: 'git pull --ff-only && npm ci --ignore-scripts && npm run build && node scripts/export-st-bundle.mjs --st-root "<SillyTavern>"' };
   }
-  if (repoRoot && io.existsSync(path.join(repoRoot, '.git')) && writable(repoRoot)) {
+  if (repoRoot && io.existsSync(path.join(repoRoot, '.git')) && isWritableDir(io, repoRoot)) {
     return { mode: 'git', repoRoot };
   }
   return { mode: 'readonly' };
@@ -288,22 +431,78 @@ async function proxyAgent(proxy: URL, host: string, signal: AbortSignal) {
   return agent;
 }
 
-async function download(d: UpdateDeps, initial: string, timeoutMs = 30_000) {
-  if (d.downloadText) return d.downloadText(initial);
+export const OFFICIAL_RELEASE_LATEST_API_URL =
+  'https://api.github.com/repos/Stalker457/antigravity-tavern-plugin/releases/latest';
+export const OFFICIAL_RELEASE_DOWNLOAD_BASE_URL =
+  'https://github.com/Stalker457/antigravity-tavern-plugin/releases/download/';
+export const RELEASE_ASSET_ALLOWED_HOSTS: ReadonlySet<string> = new Set([
+  'github.com',
+  'release-assets.githubusercontent.com',
+  'objects.githubusercontent.com',
+]);
+
+const RELEASE_API_ALLOWED_HOSTS: ReadonlySet<string> = new Set(['api.github.com']);
+const STRICT_RELEASE_TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
+const RELEASE_MIN_BACKOFF_MS = 15 * 1000;
+const RELEASE_MAX_BACKOFF_MS = 15 * 60 * 1000;
+
+export interface DownloadPolicy {
+  maxBytes: number;
+  timeoutMs: number;
+  maxRedirects?: number;
+  allowedRedirectHosts?: ReadonlySet<string>;
+  allowGoogleAgyRedirects?: boolean;
+  headers?: Record<string, string>;
+}
+
+class HttpStatusError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly headers: http.IncomingHttpHeaders,
+  ) {
+    super('下载请求失败（HTTP ' + statusCode + '）');
+  }
+}
+
+export function isTrustedDownloadHop(
+  url: URL,
+  origin: string,
+  policy: Pick<DownloadPolicy, 'allowedRedirectHosts' | 'allowGoogleAgyRedirects'>,
+): boolean {
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false;
+  if (policy.allowedRedirectHosts) {
+    return url.hostname === origin || policy.allowedRedirectHosts.has(url.hostname);
+  }
+  if (policy.allowGoogleAgyRedirects) {
+    const google = origin === 'antigravity.google' && /\.(google|googleapis|gstatic)\.com$/.test(url.hostname);
+    return url.hostname === origin || google;
+  }
+  return url.hostname === origin;
+}
+
+export async function downloadBuffer(
+  d: UpdateDeps,
+  initial: string,
+  policy: DownloadPolicy,
+): Promise<Buffer> {
+  if (d.downloadBuffer) return d.downloadBuffer(initial);
   const env = d.env ?? process.env;
   const proxy = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy;
-  const signal = AbortSignal.timeout(timeoutMs);
+  const signal = AbortSignal.timeout(policy.timeoutMs);
+  const maxRedirects = policy.maxRedirects ?? 4;
   let url = new URL(initial);
   const origin = url.hostname;
-  for (let redirects = 0; redirects <= 4; redirects++) {
-    const google = origin === 'antigravity.google' && /\.(google|googleapis|gstatic)\.com$/.test(url.hostname);
-    if (url.protocol !== 'https:' || url.username || url.password || url.port ||
-        (url.hostname !== origin && !google)) throw new Error('下载重定向地址不受信任');
+  for (let redirects = 0; redirects <= maxRedirects; redirects++) {
+    if (!isTrustedDownloadHop(url, origin, policy)) {
+      throw new Error('下载重定向地址不受信任');
+    }
     const agent = proxy ? await proxyAgent(new URL(proxy), url.hostname, signal) : false;
     try {
       const res = await new Promise<http.IncomingMessage>((resolve, reject) => {
         https.get(url, {
-          signal, agent, rejectUnauthorized: true, headers: { 'User-Agent': 'agy-tavern-updater' },
+          signal, agent, rejectUnauthorized: true,
+          headers: { 'User-Agent': 'agy-tavern-updater', ...(policy.headers ?? {}) },
         }, resolve).once('error', reject);
       });
       if ([301, 302, 303, 307, 308].includes(res.statusCode ?? 0) && res.headers.location) {
@@ -312,23 +511,201 @@ async function download(d: UpdateDeps, initial: string, timeoutMs = 30_000) {
         continue;
       }
       if (res.statusCode !== 200) {
+        const statusCode = res.statusCode ?? 0;
+        const headers = res.headers;
         res.destroy();
-        throw new Error('下载请求失败');
+        throw new HttpStatusError(statusCode, headers);
+      }
+      const rawContentLength = res.headers['content-length'];
+      if (typeof rawContentLength === 'string' && rawContentLength.trim()) {
+        const declared = Number(rawContentLength.trim());
+        if (Number.isFinite(declared) && declared > policy.maxBytes) {
+          res.destroy();
+          throw new Error('下载文件过大');
+        }
       }
       const chunks: Buffer[] = [];
       let bytes = 0;
       for await (const chunk of res) {
-        bytes += chunk.length;
-        if (bytes > 2 * 1024 * 1024) throw new Error('下载文件过大');
-        chunks.push(chunk);
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        bytes += buf.length;
+        if (bytes > policy.maxBytes) {
+          res.destroy();
+          throw new Error('下载文件过大');
+        }
+        chunks.push(buf);
       }
       if (!res.complete || !bytes) throw new Error('下载文件不完整');
-      return Buffer.concat(chunks).toString('utf8');
+      return Buffer.concat(chunks, bytes);
     } finally {
       if (agent) agent.destroy();
     }
   }
   throw new Error('下载重定向次数过多');
+}
+
+async function download(d: UpdateDeps, initial: string, timeoutMs = 30_000) {
+  if (d.downloadText) return d.downloadText(initial);
+  const buf = await downloadBuffer(d, initial, {
+    maxBytes: 2 * 1024 * 1024,
+    timeoutMs,
+    allowGoogleAgyRedirects: true,
+  });
+  return buf.toString('utf8');
+}
+
+interface OfficialReleaseMetadata {
+  tag: string;
+  version: string;
+  archiveFileName: string;
+  sumsFileName: string;
+  archiveUrl: string;
+  sumsUrl: string;
+  fetchedAt: number;
+}
+
+let releaseCache: OfficialReleaseMetadata | null = null;
+let inFlightReleaseFetch: Promise<OfficialReleaseMetadata> | null = null;
+let rateLimitUntilMs = 0;
+
+export function resetReleaseMetadataCache(): void {
+  releaseCache = null;
+  inFlightReleaseFetch = null;
+  rateLimitUntilMs = 0;
+}
+
+function parseRateLimitBackoffMs(headers: http.IncomingHttpHeaders | undefined, nowMs: number): number {
+  const retryAfter = headers?.['retry-after'];
+  if (typeof retryAfter === 'string' && retryAfter.trim()) {
+    const secs = Number(retryAfter.trim());
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(RELEASE_MAX_BACKOFF_MS, Math.max(RELEASE_MIN_BACKOFF_MS, secs * 1000));
+    }
+    const parsedDate = Date.parse(retryAfter.trim());
+    if (Number.isFinite(parsedDate) && parsedDate > nowMs) {
+      return Math.min(RELEASE_MAX_BACKOFF_MS, Math.max(RELEASE_MIN_BACKOFF_MS, parsedDate - nowMs));
+    }
+  }
+  const reset = headers?.['x-ratelimit-reset'];
+  if (typeof reset === 'string' && reset.trim()) {
+    const resetEpochMs = Number(reset.trim()) * 1000;
+    if (Number.isFinite(resetEpochMs) && resetEpochMs > nowMs) {
+      return Math.min(RELEASE_MAX_BACKOFF_MS, Math.max(RELEASE_MIN_BACKOFF_MS, resetEpochMs - nowMs));
+    }
+  }
+  return 60 * 1000;
+}
+
+function extractHttpStatus(err: unknown): { statusCode: number; headers?: http.IncomingHttpHeaders } | null {
+  if (err instanceof HttpStatusError) return { statusCode: err.statusCode, headers: err.headers };
+  if (err && typeof err === 'object') {
+    const rec = err as { statusCode?: unknown; status?: unknown; headers?: unknown };
+    const code = typeof rec.statusCode === 'number' ? rec.statusCode
+      : typeof rec.status === 'number' ? rec.status : 0;
+    if (code > 0) {
+      return {
+        statusCode: code,
+        headers: rec.headers && typeof rec.headers === 'object' ? rec.headers as http.IncomingHttpHeaders : undefined,
+      };
+    }
+  }
+  return null;
+}
+
+async function fetchLatestReleaseMetadata(d: UpdateDeps): Promise<OfficialReleaseMetadata> {
+  const nowMs = Date.now();
+  if (nowMs < rateLimitUntilMs) {
+    throw new UpdateError(429, 'RELEASE_RATE_LIMITED', 'GitHub API 请求频率受限，请稍后再试。');
+  }
+  if (releaseCache && nowMs - releaseCache.fetchedAt < RELEASE_CACHE_TTL_MS) {
+    return releaseCache;
+  }
+  if (inFlightReleaseFetch) {
+    return inFlightReleaseFetch;
+  }
+  const runFetch = (async (): Promise<OfficialReleaseMetadata> => {
+    let rawText: string;
+    try {
+      if (d.downloadBuffer) {
+        rawText = (await d.downloadBuffer(OFFICIAL_RELEASE_LATEST_API_URL)).toString('utf8');
+      } else if (d.downloadText) {
+        rawText = await d.downloadText(OFFICIAL_RELEASE_LATEST_API_URL);
+      } else {
+        const buf = await downloadBuffer(d, OFFICIAL_RELEASE_LATEST_API_URL, {
+          maxBytes: 1 * 1024 * 1024,
+          timeoutMs: 10_000,
+          allowedRedirectHosts: RELEASE_API_ALLOWED_HOSTS,
+          headers: { Accept: 'application/vnd.github+json' },
+        });
+        rawText = buf.toString('utf8');
+      }
+    } catch (err) {
+      const httpErr = extractHttpStatus(err);
+      if (httpErr?.statusCode === 404) {
+        throw new UpdateError(409, 'RELEASE_NOT_AVAILABLE', '官方仓库暂无可用的正式 Release 版本。');
+      }
+      if (
+        httpErr?.statusCode === 429 ||
+        (httpErr?.statusCode === 403 &&
+          (httpErr.headers?.['x-ratelimit-remaining'] === '0' || !!httpErr.headers?.['retry-after']))
+      ) {
+        rateLimitUntilMs = Date.now() + parseRateLimitBackoffMs(httpErr.headers, Date.now());
+        throw new UpdateError(429, 'RELEASE_RATE_LIMITED', 'GitHub API 请求频率受限，请稍后再试。');
+      }
+      throw new UpdateError(502, 'RELEASE_DOWNLOAD_FAILED', '获取官方最新 Release 信息失败，请检查网络连接或代理设置。');
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawText);
+    } catch {
+      throw new UpdateError(502, 'RELEASE_DOWNLOAD_FAILED', '官方 Release 响应内容格式无效。');
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new UpdateError(409, 'RELEASE_NOT_AVAILABLE', '官方仓库暂无可用的正式 Release 版本。');
+    }
+    const rec = payload as Record<string, unknown>;
+    if (rec.draft === true || rec.prerelease === true) {
+      throw new UpdateError(409, 'RELEASE_NOT_AVAILABLE', '官方仓库暂无可用的正式 Release 版本。');
+    }
+    const tag = typeof rec.tag_name === 'string' ? rec.tag_name.trim() : '';
+    const tagMatch = STRICT_RELEASE_TAG_RE.exec(tag);
+    if (!tagMatch) {
+      throw new UpdateError(409, 'RELEASE_NOT_AVAILABLE', '官方最新 Release 标签格式不受支持。');
+    }
+    const latestVersion = tagMatch[1]! + '.' + tagMatch[2]! + '.' + tagMatch[3]!;
+    const archiveFileName = 'agy-tavern-st-plugin-bundle-v' + latestVersion + '.tar.gz';
+    const sumsFileName = 'SHA256SUMS.txt';
+    const assets = Array.isArray(rec.assets) ? rec.assets : [];
+    const assetNames = new Set(
+      assets
+        .filter((item): item is Record<string, unknown> => !!item && typeof item === 'object')
+        .map(item => (typeof item.name === 'string' ? item.name.trim() : '')),
+    );
+    if (!assetNames.has(archiveFileName) || !assetNames.has(sumsFileName)) {
+      throw new UpdateError(409, 'RELEASE_ASSET_MISSING', '官方最新 Release 缺少插件包或校验文件，请稍后再试。');
+    }
+    const meta: OfficialReleaseMetadata = {
+      tag,
+      version: latestVersion,
+      archiveFileName,
+      sumsFileName,
+      archiveUrl: OFFICIAL_RELEASE_DOWNLOAD_BASE_URL + tag + '/' + archiveFileName,
+      sumsUrl: OFFICIAL_RELEASE_DOWNLOAD_BASE_URL + tag + '/' + sumsFileName,
+      fetchedAt: Date.now(),
+    };
+    releaseCache = meta;
+    return meta;
+  })();
+
+  inFlightReleaseFetch = runFetch;
+  try {
+    return await runFetch;
+  } finally {
+    if (inFlightReleaseFetch === runFetch) {
+      inFlightReleaseFetch = null;
+    }
+  }
 }
 
 function packageVersion(json: string) {
@@ -372,13 +749,75 @@ async function remoteHead(o: UpdateOptions) {
   return { latestVersion, latestCommit: sha.slice(0, 7) };
 }
 
+function resolveReleaseRestartState(o: UpdateOptions, runningVersion: string): {
+  installedVersion?: string;
+  installedCommit?: string;
+  restartRequired: boolean;
+  effectiveInstalledVersion: string;
+} {
+  const diskMeta = o.pluginDir ? readBuildMeta(o.pluginDir, o) : null;
+  const candidateVersion = version(o.installedVersion ?? diskMeta?.version ?? '');
+  const candidateCommit = commit(o.installedCommit ?? diskMeta?.commit ?? '');
+  if (
+    candidateVersion &&
+    STRICT_RELEASE_VERSION_RE.test(candidateVersion) &&
+    STRICT_RELEASE_VERSION_RE.test(runningVersion) &&
+    compareSemver(candidateVersion, runningVersion) > 0
+  ) {
+    return {
+      installedVersion: candidateVersion,
+      ...(candidateCommit ? { installedCommit: candidateCommit } : {}),
+      restartRequired: true,
+      effectiveInstalledVersion: candidateVersion,
+    };
+  }
+  return {
+    restartRequired: false,
+    effectiveInstalledVersion: runningVersion,
+  };
+}
+
 export async function checkRemoteRepoLatest(o: UpdateOptions): Promise<RemoteNodeUpdateCheckResponse> {
   const target = o.target ?? 'plugin';
-  const updateMode = o.updateMode ?? o.mode ?? detectUpdateMode({ ...o, target }).mode;
+  const detected = detectUpdateMode({ ...o, target });
+  const updateMode = o.updateMode ?? o.mode ?? detected.mode;
+  const resolvedManualCommand =
+    o.manualCommand ?? detected.manualCommand ?? (updateMode === 'docker-readonly' || target === 'remote-node' ? manual(target) : undefined);
   const currentVersion = version(o.currentVersion ?? PLUGIN_VERSION);
   const currentCommit = commit(o.currentCommit ?? PLUGIN_COMMIT);
   try {
-    const agyVersionPromise = probeAgyVersion(o);
+    const skipProbe = o.skipAgyProbe ||
+      (target === 'plugin' && (o.env ?? process.env).AGY_TAVERN_DOCKER_REMOTE_ONLY === '1');
+    const agyVersionPromise = skipProbe ? '' : probeAgyVersion(o);
+    if (updateMode === 'release-bundle') {
+      if (!STRICT_RELEASE_VERSION_RE.test(currentVersion)) {
+        throw new UpdateError(409, 'RELEASE_DEPLOYMENT_INVALID', '当前运行版本号格式无效，无法检查纯插件包更新。');
+      }
+      const restartState = resolveReleaseRestartState(o, currentVersion);
+      const release = await fetchLatestReleaseMetadata(o);
+      const agyVersion = await agyVersionPromise;
+      return {
+        ok: true,
+        currentVersion,
+        currentCommit,
+        ...(restartState.restartRequired
+          ? {
+              installedVersion: restartState.installedVersion,
+              ...(restartState.installedCommit ? { installedCommit: restartState.installedCommit } : {}),
+              restartRequired: true,
+            }
+          : {}),
+        latestVersion: release.version,
+        latestCommit: '',
+        updateMode,
+        updateAvailable: compareSemver(release.version, restartState.effectiveInstalledVersion) > 0,
+        agyVersion,
+        agyOutdated: isAgyVersionOutdated(agyVersion),
+        minRecommendedAgyVersion: MIN_RECOMMENDED_AGY_VERSION,
+        platform: normalizeRuntimePlatform(o.platform),
+        checkedAt: Date.now(),
+      };
+    }
     const latest = updateMode === 'git' ? await upstream(o) : await remoteHead(o);
     const { latestCommit, latestVersion } = latest;
     const differentCommit = !!currentCommit && !!latestCommit
@@ -394,9 +833,10 @@ export async function checkRemoteRepoLatest(o: UpdateOptions): Promise<RemoteNod
       agyVersion, agyOutdated: isAgyVersionOutdated(agyVersion),
       minRecommendedAgyVersion: MIN_RECOMMENDED_AGY_VERSION,
       platform: normalizeRuntimePlatform(o.platform), checkedAt: Date.now(),
-      ...(updateMode.endsWith('readonly') ? { manualCommand: o.manualCommand || manual(target) } : {}),
+      ...(updateMode.endsWith('readonly') && resolvedManualCommand ? { manualCommand: resolvedManualCommand } : {}),
     };
-  } catch {
+  } catch (error) {
+    if (error instanceof UpdateError) throw error;
     throw new UpdateError(502, 'UPDATE_CHECK_FAILED', '检查更新失败，请检查仓库、上游分支和网络代理设置。');
   }
 }
@@ -545,6 +985,33 @@ async function gitUpdate(o: UpdateOptions, target: Target) {
   }
 }
 
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* fallback spin */ }
+  }
+}
+
+function renameSyncWithRetry(io: typeof fs, from: string, to: string, maxAttempts = 5): void {
+  let delayMs = 30;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      io.renameSync(from, to);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
+        sleepSyncMs(delayMs);
+        delayMs = Math.min(250, delayMs * 2);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 // Stage all files on their destination volumes before the first rename.
 // Keep rollback copies until the entire set, including metadata, is live.
 function publish(io: typeof fs, files: Map<string, Buffer | string>) {
@@ -554,11 +1021,17 @@ function publish(io: typeof fs, files: Map<string, Buffer | string>) {
   try {
     for (const item of staged) {
       io.writeFileSync(item.tmp, item.data, { flag: 'wx' });
-      item.existed = io.existsSync(item.file);
-      if (item.existed) io.copyFileSync(item.file, item.backup, fs.constants.COPYFILE_EXCL);
+      const targetStat = io.lstatSync(item.file, { throwIfNoEntry: false });
+      if (targetStat) {
+        if (!targetStat.isFile()) {
+          throw new Error('目标路径不是普通文件');
+        }
+        item.existed = true;
+        io.copyFileSync(item.file, item.backup, fs.constants.COPYFILE_EXCL);
+      }
     }
     for (const item of staged) {
-      io.renameSync(item.tmp, item.file);
+      renameSyncWithRetry(io, item.tmp, item.file);
       item.installed = true;
     }
   } catch (error) {
@@ -566,7 +1039,7 @@ function publish(io: typeof fs, files: Map<string, Buffer | string>) {
     for (const item of staged.reverse()) {
       if (!item.installed) continue;
       try {
-        if (item.existed) io.renameSync(item.backup, item.file);
+        if (item.existed) renameSyncWithRetry(io, item.backup, item.file);
         else io.unlinkSync(item.file);
         item.installed = false;
       } catch { failed = true; }
@@ -580,6 +1053,118 @@ function publish(io: typeof fs, files: Map<string, Buffer | string>) {
     }
   }
   for (const item of staged) cleanup(() => io.rmSync(item.backup, { force: true }));
+}
+
+function writePreflightProbe(io: typeof fs, dir: string): void {
+  const probeA = path.join(dir, '.agy-preflight-' + process.pid + '-' + randomUUID());
+  const probeB = probeA + '.renamed';
+  try {
+    io.writeFileSync(probeA, 'ok', { flag: 'wx' });
+    renameSyncWithRetry(io, probeA, probeB);
+    io.unlinkSync(probeB);
+  } catch {
+    throw new UpdateError(409, 'RELEASE_DEPLOYMENT_INVALID', '目标插件目录写入预检失败，请检查目录权限。');
+  } finally {
+    cleanup(() => io.rmSync(probeA, { force: true }));
+    cleanup(() => io.rmSync(probeB, { force: true }));
+  }
+}
+
+async function releaseBundleUpdate(o: UpdateOptions) {
+  const io = o.fs ?? fs;
+  const deployment = resolveReleaseBundleDeployment(o);
+  if (!deployment) {
+    throw new UpdateError(409, 'RELEASE_DEPLOYMENT_INVALID', '当前安装目录不符合标准纯插件包结构或不可写，无法执行在线更新。');
+  }
+  const runningVersion = version(o.currentVersion ?? PLUGIN_VERSION);
+  const runningCommit = commit(o.currentCommit ?? PLUGIN_COMMIT);
+  if (!STRICT_RELEASE_VERSION_RE.test(runningVersion)) {
+    throw new UpdateError(409, 'RELEASE_DEPLOYMENT_INVALID', '当前运行版本号格式无效，无法执行纯插件包更新。');
+  }
+  const restartState = resolveReleaseRestartState({ ...o, pluginDir: deployment.pluginDir }, runningVersion);
+  const release = await fetchLatestReleaseMetadata(o);
+  if (compareSemver(release.version, restartState.effectiveInstalledVersion) <= 0) {
+    if (restartState.restartRequired && restartState.installedVersion) {
+      return {
+        updated: false as const,
+        newVersion: restartState.installedVersion,
+        newCommit: restartState.installedCommit || runningCommit,
+        installedVersion: restartState.installedVersion,
+        ...(restartState.installedCommit ? { installedCommit: restartState.installedCommit } : {}),
+        restartRequired: true,
+        message: '已安装 v' + restartState.installedVersion + '，请重启 SillyTavern 并刷新浏览器生效。',
+      };
+    }
+    return {
+      updated: false as const,
+      newVersion: runningVersion,
+      newCommit: runningCommit,
+      message: '当前已是最新版本，无需更新。',
+    };
+  }
+
+  writePreflightProbe(io, deployment.pluginDir);
+  writePreflightProbe(io, deployment.uiDir);
+
+  let sha256SumsText: string;
+  let tarGzBuffer: Buffer;
+  try {
+    const sumsBuf = await downloadBuffer(o, release.sumsUrl, {
+      maxBytes: 64 * 1024,
+      timeoutMs: 15_000,
+      allowedRedirectHosts: RELEASE_ASSET_ALLOWED_HOSTS,
+    });
+    sha256SumsText = sumsBuf.toString('utf8');
+    tarGzBuffer = await downloadBuffer(o, release.archiveUrl, {
+      maxBytes: 20 * 1024 * 1024,
+      timeoutMs: 120_000,
+      allowedRedirectHosts: RELEASE_ASSET_ALLOWED_HOSTS,
+    });
+  } catch (err) {
+    if (err instanceof UpdateError) throw err;
+    throw new UpdateError(502, 'RELEASE_DOWNLOAD_FAILED', '下载官方发布包或校验文件失败，请检查网络连接或代理设置。');
+  }
+
+  let bundle;
+  try {
+    bundle = await verifyAndExtractReleaseBundle({
+      tarGzBuffer,
+      sha256SumsText,
+      archiveFileName: release.archiveFileName,
+      expectedVersion: release.version,
+    });
+  } catch (err) {
+    if (err instanceof ReleaseBundleError) {
+      throw new UpdateError(502, err.code, err.message);
+    }
+    throw new UpdateError(502, 'RELEASE_ARCHIVE_INVALID', '官方发布包解包或校验失败。');
+  }
+
+  // Fixed commit order: style.css -> index.js -> manifest.json -> index.mjs -> build-meta.json (last)
+  const files = new Map<string, Buffer>([
+    [path.join(deployment.uiDir, 'style.css'), bundle.files.get(RELEASE_BUNDLE_UI_STYLE)!],
+    [path.join(deployment.uiDir, 'index.js'), bundle.files.get(RELEASE_BUNDLE_UI_INDEX)!],
+    [path.join(deployment.uiDir, 'manifest.json'), bundle.files.get(RELEASE_BUNDLE_UI_MANIFEST)!],
+    [path.join(deployment.pluginDir, 'index.mjs'), bundle.files.get(RELEASE_BUNDLE_SERVER_INDEX)!],
+    [path.join(deployment.pluginDir, 'build-meta.json'), bundle.files.get(RELEASE_BUNDLE_BUILD_META)!],
+  ]);
+
+  try {
+    publish(io, files);
+  } catch (err) {
+    if (err instanceof UpdateError) throw err;
+    throw new UpdateError(500, 'RELEASE_PUBLISH_FAILED', '写入更新文件失败，已回滚至原版本。', undefined, true);
+  }
+
+  return {
+    updated: true as const,
+    newVersion: bundle.version,
+    newCommit: bundle.commit,
+    installedVersion: bundle.version,
+    installedCommit: bundle.commit,
+    restartRequired: true,
+    message: '已更新至 v' + bundle.version + '，请重启 SillyTavern 并刷新浏览器生效。',
+  };
 }
 
 async function dockerUpdate(o: UpdateOptions, target: Target) {
@@ -649,11 +1234,30 @@ async function dockerUpdate(o: UpdateOptions, target: Target) {
 function update(o: UpdateOptions, target: Target): Promise<RemoteNodeUpdateResponse> {
   const operation = target === 'remote-node' ? 'REMOTE_NODE_UPDATE' : 'SYSTEM_UPDATE';
   return exclusive(operation, o, async () => {
-    const updateMode = o.updateMode ?? o.mode ?? detectUpdateMode({ ...o, target }).mode;
-    if (updateMode !== 'git' && updateMode !== 'docker-hot') {
-      throw new UpdateError(409, operation + '_UNSUPPORTED', '当前安装目录不支持在线更新，请在宿主机执行更新命令。', o.manualCommand || manual(target));
+    const detected = detectUpdateMode({ ...o, target });
+    const updateMode = o.updateMode ?? o.mode ?? detected.mode;
+    if (
+      updateMode !== 'git' &&
+      updateMode !== 'docker-hot' &&
+      !(target === 'plugin' && updateMode === 'release-bundle')
+    ) {
+      const resolvedManualCommand =
+        o.manualCommand ?? detected.manualCommand ?? (updateMode === 'docker-readonly' || target === 'remote-node' ? manual(target) : undefined);
+      throw new UpdateError(
+        409,
+        operation + '_UNSUPPORTED',
+        resolvedManualCommand
+          ? '当前安装目录不支持在线更新，请在宿主机执行更新命令。'
+          : '当前安装目录不支持在线更新，请下载最新 Release 插件包解压覆盖后重启服务。',
+        resolvedManualCommand,
+      );
     }
-    const result = updateMode === 'git' ? await gitUpdate(o, target) : await dockerUpdate(o, target);
+    const result =
+      updateMode === 'git'
+        ? await gitUpdate(o, target)
+        : updateMode === 'release-bundle'
+          ? await releaseBundleUpdate(o)
+          : await dockerUpdate(o, target);
     if ('updated' in result && result.updated === false) {
       return {
         ok: true, updated: false, restarting: false, updateMode,
@@ -661,16 +1265,29 @@ function update(o: UpdateOptions, target: Target): Promise<RemoteNodeUpdateRespo
         previousCommit: commit(o.currentCommit ?? PLUGIN_COMMIT),
         newVersion: result.newVersion,
         newCommit: result.newCommit,
+        ...('installedVersion' in result && typeof result.installedVersion === 'string' && result.installedVersion
+          ? { installedVersion: result.installedVersion } : {}),
+        ...('installedCommit' in result && typeof result.installedCommit === 'string' && result.installedCommit
+          ? { installedCommit: result.installedCommit } : {}),
+        ...('restartRequired' in result && result.restartRequired === true ? { restartRequired: true } : {}),
         message: ('message' in result && typeof result.message === 'string' && result.message) || '当前已是最新版本，无需更新。',
       };
     }
-    const restarting = updateMode === 'docker-hot' || (o.canRestart ?? (target === 'remote-node' ||
-      !!(o.env ?? process.env).INVOCATION_ID));
+    const env = o.env ?? process.env;
+    const restartDisabled = target === 'plugin' && env.AGY_TAVERN_DOCKER === '1' &&
+      env.AGY_TAVERN_DOCKER_RESTARTABLE === '0';
+    const restarting = updateMode === 'release-bundle'
+      ? false
+      : !restartDisabled && (updateMode === 'docker-hot' ||
+          (o.canRestart ?? (target === 'remote-node' || !!env.INVOCATION_ID)));
+    const resultMessage = 'message' in result && typeof result.message === 'string' && result.message
+      ? result.message
+      : undefined;
     return {
       ok: true, updated: true, restarting, updateMode, ...result,
       previousVersion: version(o.currentVersion ?? PLUGIN_VERSION),
       previousCommit: commit(o.currentCommit ?? PLUGIN_COMMIT),
-      ...(!restarting ? { message: '更新完成，请手动重启酒馆并刷新页面。' } : {}),
+      ...(!restarting ? { message: resultMessage || '更新完成，请手动重启酒馆并刷新页面。' } : {}),
     };
   });
 }

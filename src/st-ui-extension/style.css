@@ -5989,6 +5989,48 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   word-break: break-all;
 }
 
+#agy-server-plugin-missing-notice.agy-server-plugin-missing-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 6px auto;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(59, 130, 246, 0.38);
+  background: #12161d;
+  color: #dbeafe;
+  font-size: 12.5px;
+  line-height: 1.5;
+  box-shadow: 0 4px 14px rgba(2, 6, 23, 0.32);
+}
+
+#agy-server-plugin-missing-notice .agy-server-plugin-missing-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+#agy-server-plugin-missing-notice .agy-server-plugin-missing-close {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 6px;
+  background: #191d24;
+  color: #cbd5e1;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+#agy-server-plugin-missing-notice .agy-server-plugin-missing-close:hover {
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #ffffff;
+}
+
 /* ------------------------------------------------------------------ *
  * 第 5 页签「提示词编排」：现代深色亮蓝（全部作用域收敛在 #agy-console-modal）
  *
@@ -7806,6 +7848,30 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   opacity: 0.78;
 }
 
+#agy-console-modal .agy-console-node-card.is-compact-uninstalled {
+  padding: 10px 14px;
+  gap: 8px;
+  background: #12161d;
+  border-color: rgba(148, 163, 184, 0.2);
+  opacity: 0.88;
+}
+
+#agy-console-modal .agy-console-node-card.is-compact-uninstalled .agy-console-card-body {
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-node-card.is-compact-uninstalled .agy-console-node-version-strip {
+  gap: 6px;
+}
+
+#agy-console-modal .agy-console-node-card.is-compact-uninstalled .agy-update-banner {
+  padding: 6px 10px;
+  font-size: 12px;
+  background: rgba(59, 130, 246, 0.08);
+  border-color: rgba(59, 130, 246, 0.24);
+  color: #cbd5e1;
+}
+
 #agy-console-modal .agy-console-node-title-group {
   display: inline-flex;
   flex-wrap: wrap;
@@ -8007,6 +8073,66 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   border-radius: 8px;
   border: 1px dashed rgba(255, 255, 255, 0.18);
   background: rgba(255, 255, 255, 0.04);
+}
+
+#agy-console-modal .agy-console-node-pairing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+#agy-console-modal .agy-console-node-pairing-export-btn {
+  padding: 3px 9px;
+  min-height: 24px;
+  font-size: 11px;
+  line-height: 1.3;
+  border-radius: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#agy-console-modal .agy-console-node-pairing-export-btn.is-armed {
+  border-color: rgba(96, 165, 250, 0.72);
+  background: rgba(59, 130, 246, 0.22);
+  color: #dbeafe;
+}
+
+#agy-console-modal .agy-console-node-pairing-export-notice {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+#agy-console-modal .agy-console-node-pairing-export-notice.is-ok {
+  color: #6ee7b7;
+}
+
+#agy-console-modal .agy-console-node-pairing-export-notice.is-error {
+  color: #f87171;
+}
+
+#agy-console-modal .agy-console-node-pairing-export-fallback {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#agy-console-modal .agy-console-node-pairing-export-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+}
+
+#agy-console-modal .agy-console-node-pairing-hide-btn {
+  padding: 4px 10px;
+  min-height: 26px;
+  font-size: 11px;
+  border-radius: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 #agy-console-modal .agy-console-node-pairing-error {
@@ -8322,4 +8448,48 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
 #agy-console-modal .agy-update-row .agy-console-hint {
   flex-basis: 100%;
   color: #fcd34d;
+}
+
+/* ---------------- Pure Remote Onboarding & Diagnostic Banners ---------------- */
+
+#agy-console-modal .agy-console-onboarding-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  background: rgba(99, 102, 241, 0.08);
+}
+
+#agy-console-modal .agy-console-diagnostic-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#agy-console-modal .agy-console-diagnostic-banner.is-warn {
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  background: rgba(251, 191, 36, 0.1);
+  color: #fde68a;
+}
+
+#agy-console-modal .agy-console-diagnostic-banner.is-error {
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+
+#agy-console-modal .agy-console-diagnostic-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+#agy-console-modal .agy-console-diagnostic-text {
+  margin: 0;
 }

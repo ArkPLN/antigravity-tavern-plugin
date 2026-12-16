@@ -10,6 +10,15 @@
 #   编译出插件产物，宿主机不需要安装任何 Node.js；
 # - 全新 Docker 宿主机：--init-st 一键初始化官方 SillyTavern 后再无缝叠加桥接。
 
+# bash <(curl ...) 的脚本流只能读取一次。先保存剩余正文，确保离线安装也能复制维护脚本。
+if [[ -p "${BASH_SOURCE[0]:-}" ]]; then
+  bootstrap="$(mktemp)" || exit 1
+  trap 'rm -f "$bootstrap"' EXIT
+  { printf '#!/usr/bin/env bash\n'; cat "${BASH_SOURCE[0]}"; } > "$bootstrap" || exit 1
+  bash "$bootstrap" "$@"
+  exit $?
+fi
+
 set -euo pipefail
 
 SCRIPT_NAME="docker-setup.sh"
@@ -26,6 +35,16 @@ FORCE_MENU=0
 CONTAINER_NAME=""
 ST_DIR=""
 ORIG_COMPOSE=""
+COMPOSE_FILES=()
+COMPOSE_PROJECT=""
+REQUESTED_MODE=""
+DOCKER_BRIDGE_MODE="full"
+BRIDGE_ENABLED=""
+BUNDLE_VERSION=""
+BUNDLE_COMMIT=""
+BUNDLE_FILE=""
+BUNDLE_SHA256=""
+RELEASE_BASE="https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest/download"
 SERVICE_NAME=""
 BASE_IMAGE=""
 BUNDLE_DIR=""
@@ -97,11 +116,15 @@ Antigravity Tavern Bridge — NAS Docker 全挂载一键运维脚本
   --menu                  强制打开交互式数字菜单
   --container <name>      指定酒馆容器名（默认自动探测 sillytavern）
   --st-dir <dir>          指定酒馆宿主机根目录（默认由 docker inspect 自动探测）
-  --compose-file <path>   指定原 docker-compose.yml 路径（默认自动探测）
+  --compose-file <path>   指定原 Compose 文件，可按加载顺序重复传入
   --service <name>        指定 compose 服务名（默认自动探测，缺省 sillytavern）
   --base-image <image>    指定官方 ST 基础镜像（默认沿用原容器镜像）
-  --bundle-dir <dir>      指定编译产物目录（含 st-server-plugin/index.mjs 与 st-ui-extension/*）
-  --bundle-url <url>      从远程 URL 下载预构建插件包（.tar.gz / .tgz，内含 st-server-plugin 与 st-ui-extension）
+  --remote-only, --skip-agy  纯远端插件模式，无需安装 agy 或构建镜像
+  --full                  显式切回完整模式（enable 默认沿用已有模式）
+  --bundle-dir <dir>      指定 dist 或解压后的 SillyTavern 根目录
+  --bundle-file <file>    本地 .tar.gz / .tgz / .zip，自动检查同目录 SHA256SUMS.txt
+  --bundle-sha256 <hex>   校验压缩包 SHA-256
+  --bundle-url <url>      从 URL 下载预构建插件包（纯远端默认使用最新 Release）
   --repo <url>            指定源码仓库地址：既无 dist/ 又不在源码仓内时，克隆到临时目录并自动编译
   --init-st               未检测到已有酒馆容器且无 docker-compose.yml 时，一键初始化官方 SillyTavern
   --st-port <n>           全新初始化酒馆时映射的宿主机端口（默认 8000，仅初始化时使用）
@@ -135,6 +158,7 @@ Antigravity Tavern Bridge — NAS Docker 全挂载一键运维脚本
 
 常用示例:
   bash scripts/docker-setup.sh enable
+  bash scripts/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-st-plugin-bundle-v0.0.4.tar.gz
   bash scripts/docker-setup.sh enable --proxy http://192.168.1.2:7890
   bash agy-bridge/docker-setup.sh disable
   bash agy-bridge/docker-setup.sh uninstall --purge
@@ -202,7 +226,8 @@ parse_args() {
         ;;
       --compose-file)
         [ "$#" -ge 2 ] || die "--compose-file 缺少参数值"
-        ORIG_COMPOSE="$2"
+        [ -n "$2" ] || die "--compose-file 不能为空"
+        ORIG_COMPOSE="${ORIG_COMPOSE:+$ORIG_COMPOSE,}$2"
         shift 2
         ;;
       --service)
@@ -215,13 +240,30 @@ parse_args() {
         BASE_IMAGE="$2"
         shift 2
         ;;
+      --remote-only|--skip-agy|--full)
+        local mode="remote-only"
+        [ "$1" != "--full" ] || mode="full"
+        [ -z "$REQUESTED_MODE" ] || [ "$REQUESTED_MODE" = "$mode" ] || die "安装模式冲突"
+        REQUESTED_MODE="$mode"
+        shift
+        ;;
+      --bundle-file)
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die "--bundle-file 缺少参数值"
+        BUNDLE_FILE="$2"
+        shift 2
+        ;;
+      --bundle-sha256)
+        [ "$#" -ge 2 ] && [[ "$2" =~ ^[0-9a-fA-F]{64}$ ]] || die "--bundle-sha256 需要 64 位十六进制摘要"
+        BUNDLE_SHA256="$2"
+        shift 2
+        ;;
       --bundle-dir)
-        [ "$#" -ge 2 ] || die "--bundle-dir 缺少参数值"
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die "--bundle-dir 缺少参数值"
         BUNDLE_DIR="$2"
         shift 2
         ;;
       --bundle-url)
-        [ "$#" -ge 2 ] || die "--bundle-url 缺少参数值"
+        [ "$#" -ge 2 ] && [ -n "$2" ] || die "--bundle-url 缺少参数值"
         BUNDLE_URL="$2"
         shift 2
         ;;
@@ -303,6 +345,9 @@ parse_args() {
     esac
   done
 
+  if [ -n "$BUNDLE_DIR" ] && [ -n "$BUNDLE_FILE$BUNDLE_SHA256" ]; then
+    die "--bundle-dir 不能与 --bundle-file 或 --bundle-sha256 同用"
+  fi
   if [ -n "$INIT_ST_PORT" ] && ! printf '%s' "$INIT_ST_PORT" | grep -Eq '^[0-9]+$'; then
     die "--st-port 必须是数字端口（当前：$INIT_ST_PORT）"
   fi
@@ -377,6 +422,10 @@ check_host_arch() {
   esac
 }
 
+list_st_candidates() {
+  docker ps -a --format '{{.Names}} {{.Image}}' | awk 'tolower($0) ~ /sillytavern/ {print $1}'
+}
+
 CONTAINER_FOUND=0
 # 探测宿主机已有的 SillyTavern 容器；找不到时**不直接退出**，交由
 # ensure_st_environment 判断是「零污染沿用」还是「--init-st 一键初始化」。
@@ -389,21 +438,19 @@ detect_container() {
     return 0
   fi
 
-  if docker inspect sillytavern >/dev/null 2>&1; then
-    CONTAINER_NAME="sillytavern"
+  local name candidates=()
+  while IFS= read -r name; do
+    [ -z "$name" ] || candidates+=("$name")
+  done < <(list_st_candidates)
+  if [ "${#candidates[@]}" -gt 1 ]; then
+    for name in "${candidates[@]}"; do
+      docker inspect "$name" --format '{{.Name}} {{index .Config.Labels "com.docker.compose.project.working_dir"}} {{json .NetworkSettings.Ports}}' >&2
+    done
+    die "检测到多个酒馆容器，请通过 --container <容器名> 明确选择。"
+  elif [ "${#candidates[@]}" -eq 1 ]; then
+    CONTAINER_NAME="${candidates[0]}"
     CONTAINER_FOUND=1
-    return 0
   fi
-
-  local found
-  found="$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -i 'sillytavern' | head -n 1 || true)"
-  if [ -n "$found" ]; then
-    CONTAINER_NAME="$found"
-    CONTAINER_FOUND=1
-    return 0
-  fi
-
-  return 0
 }
 
 # 判断目录下是否已存在任何形式的 compose 文件
@@ -411,7 +458,7 @@ compose_file_exists_in_dir() {
   local dir="${1:-}"
   [ -n "$dir" ] || return 1
   [ -d "$dir" ] || return 1
-  if [ -f "${dir}/docker-compose.yml" ] || [ -f "${dir}/compose.yml" ] || [ -f "${dir}/docker-compose.yaml" ]; then
+  if [ -f "${dir}/docker-compose.yml" ] || [ -f "${dir}/compose.yml" ] || [ -f "${dir}/docker-compose.yaml" ] || [ -f "${dir}/compose.yaml" ]; then
     return 0
   fi
   return 1
@@ -420,7 +467,7 @@ compose_file_exists_in_dir() {
 # 探测「是否已存在官方 SillyTavern Compose 目录」：容器与 compose 文件任一命中即视为既有环境
 detect_existing_st_environment() {
   [ "$CONTAINER_FOUND" -eq 1 ] && return 0
-  if [ -n "$ORIG_COMPOSE" ] && [ -f "$ORIG_COMPOSE" ]; then
+  if [ -n "$ORIG_COMPOSE" ]; then
     return 0
   fi
   if [ -n "$ST_DIR" ] && compose_file_exists_in_dir "$ST_DIR"; then
@@ -543,7 +590,11 @@ EOF
 
   log "已生成标准官方 SillyTavern 配置：${compose_file}（宿主机端口 ${port} -> 容器 8000）"
   log "正在拉起官方基础容器（首次拉取镜像可能需要几分钟）..."
-  "${COMPOSE_CMD[@]}" -f "$compose_file" up -d
+  if [ "$REQUESTED_MODE" = remote-only ]; then
+    "${COMPOSE_CMD[@]}" -f "$compose_file" up -d --no-build --no-deps sillytavern
+  else
+    "${COMPOSE_CMD[@]}" -f "$compose_file" up -d
+  fi
 
   NEW_ST_INITIALIZED=1
   ST_DIR="$target_dir"
@@ -588,7 +639,7 @@ print_init_st_summary() {
   hint "本机访问：http://127.0.0.1:${ST_PORT}/"
   hint "局域网访问：http://${lan_host}:${ST_PORT}/"
   if [ "$WHITELIST_FIXED" -eq 0 ] && [ "$HOST_PROBE_CODE" != "403" ]; then
-    hint "若访问被拒（403），可在 ${ST_DIR}/config/config.yaml 关闭 whitelistMode: true、加入 whitelist 或启用 basicAuthMode: true。"
+    hint "若访问被拒（403，whitelistMode: true），请在 ${ST_DIR}/config/config.yaml 的 whitelist 中加入可信 IP，可启用 basicAuthMode: true，或使用带认证的反向代理或 VPN。"
   fi
 }
 
@@ -628,7 +679,7 @@ DATA_HOST_DIR=""
 ST_PORT="${DEFAULT_ST_PORT}"
 AGY_DIR=""
 META_FILE=""
-# 健康自检走容器内回环：容器内酒馆固定监听 8000，且不受宿主机网桥白名单 / 密码保护影响。
+# 健康自检走容器内回环：容器内酒馆固定监听 8000，仍可能受 ST 访问控制保护。
 # 允许用环境变量覆写（默认 8000），便于非标准底座优雅兜底。
 CONTAINER_ST_PORT="${AGY_TAVERN_CONTAINER_PORT:-8000}"
 HEALTH_PATH="/api/plugins/agy-tavern-bridge/health"
@@ -696,13 +747,17 @@ load_meta_if_exists() {
     # 仅解析固定键名，避免 source 任意代码
     while IFS='=' read -r k v; do
       [ -n "$k" ] || continue
+      if [ "${1:-}" = menu ] && [ "$k" != DOCKER_BRIDGE_MODE ] && [ "$k" != BRIDGE_ENABLED ]; then continue; fi
       case "$k" in
+        DOCKER_BRIDGE_MODE) case "$v" in full|remote-only) DOCKER_BRIDGE_MODE="$v" ;; *) die "无效的桥接模式" ;; esac ;;
+        BRIDGE_ENABLED) case "$v" in 0|1) BRIDGE_ENABLED="$v" ;; *) die "无效的桥接状态" ;; esac ;;
+        BUNDLE_VERSION) BUNDLE_VERSION="$v" ;;
+        BUNDLE_COMMIT) BUNDLE_COMMIT="$v" ;;
+        COMPOSE_PROJECT) [ -n "$COMPOSE_PROJECT" ] || COMPOSE_PROJECT="$v" ;;
+        CONTAINER_NAME) [ -n "$CONTAINER_NAME" ] || CONTAINER_NAME="$v" ;;
         ORIG_BASE_IMAGE) [ -n "$BASE_IMAGE" ] || BASE_IMAGE="$v" ;;
         SERVICE_NAME) [ -n "$SERVICE_NAME" ] || SERVICE_NAME="$v" ;;
         ORIG_COMPOSE) [ -n "$ORIG_COMPOSE" ] || ORIG_COMPOSE="$v" ;;
-        PLUGINS_HOST_DIR) [ -n "$PLUGINS_HOST_DIR" ] || PLUGINS_HOST_DIR="$v" ;;
-        EXTENSIONS_HOST_DIR) [ -n "$EXTENSIONS_HOST_DIR" ] || EXTENSIONS_HOST_DIR="$v" ;;
-        DATA_HOST_DIR) [ -n "$DATA_HOST_DIR" ] || DATA_HOST_DIR="$v" ;;
         ST_PORT) [ -n "$v" ] && ST_PORT="$v" ;;
         PROXY_URL) [ -n "$PROXY_URL" ] || PROXY_URL="$v" ;;
       esac
@@ -712,7 +767,15 @@ load_meta_if_exists() {
 
 save_meta() {
   mkdir -p "$AGY_DIR"
-  cat > "$META_FILE" <<EOF
+  local tmp
+  tmp="$(mktemp "$AGY_DIR/.meta.XXXXXX")"
+  cat > "$tmp" <<EOF
+META_VERSION=2
+DOCKER_BRIDGE_MODE=${DOCKER_BRIDGE_MODE}
+BRIDGE_ENABLED=${BRIDGE_ENABLED}
+BUNDLE_VERSION=${BUNDLE_VERSION}
+BUNDLE_COMMIT=${BUNDLE_COMMIT}
+COMPOSE_PROJECT=${COMPOSE_PROJECT}
 CONTAINER_NAME=${CONTAINER_NAME}
 ORIG_BASE_IMAGE=${BASE_IMAGE}
 SERVICE_NAME=${SERVICE_NAME}
@@ -723,19 +786,17 @@ DATA_HOST_DIR=${DATA_HOST_DIR}
 ST_PORT=${ST_PORT}
 PROXY_URL=${PROXY_URL}
 EOF
+  mv -f "$tmp" "$META_FILE"
 }
 
 inspect_mount_source() {
   local container="$1"
   local dest="$2"
   docker inspect "$container" \
-    --format "{{range .Mounts}}{{if eq .Destination \"${dest}\"}}{{.Source}}{{end}}{{end}}" 2>/dev/null || true
+    --format "{{range .Mounts}}{{if and (eq .Type \"bind\") (eq .Destination \"${dest}\")}}{{.Source}}{{end}}{{end}}" 2>/dev/null || true
 }
 
-# 在容器内回环直接探测插件健康接口（首选，免疫宿主机网桥白名单 / Basic Auth）。
-# 用法：probe_plugin_health_in_container <container>
-# 成功时输出健康 JSON 并以 0 退出；容器未运行 / 接口未就绪均返回非 0。
-# 探测优先级：容器内 curl（官方底座已安装）-> 容器内 node fetch（极简底座兜底）。
+# 纯远端使用 ST 自带的 Node，在容器内解析 JSON，只向宿主机返回白名单状态。
 probe_plugin_health_in_container() {
   local container="${1:-}"
   [ -n "$container" ] || return 1
@@ -745,17 +806,43 @@ probe_plugin_health_in_container() {
 
   local url="http://127.0.0.1:${CONTAINER_ST_PORT}${HEALTH_PATH}"
   local body=""
+  if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+    body="$(docker exec "$container" node -e '
+      fetch(process.argv[1], {signal: AbortSignal.timeout(3000), redirect: "manual"}).then(async res => {
+        if ([401, 403].includes(res.status)) return String(res.status);
+        if (!res.ok) return "unavailable";
+        const {ok, readiness: r} = await res.json();
+        if (r === undefined) return ok === true ? "legacy" : "unavailable";
+        const status = typeof r === "string" ? r : r?.status;
+        const keys = ["storageWritable","secretReady","secretPersisted","stSecretsReady","v1Ready","registryReady","acpReady"];
+        if (!r || ok === false || keys.some(k => r[k] === false)) return "degraded";
+        if (status) return ["ready","needs-node"].includes(status) ? status : "degraded";
+        if (!keys.every(k => r[k] === true)) return "degraded";
+        return r.requiresNodeSetup ? "needs-node" : "ready";
+      }).then(s => console.log(s)).catch(() => process.exit(1));
+    ' "$url" 2>/dev/null)" || return 1
+    case "$body" in
+      ready|needs-node|legacy|degraded|401|403) printf '%s' "$body"; return 0 ;;
+      *) return 1 ;;
+    esac
+  fi
 
   body="$(docker exec "$container" curl -fsS --max-time 3 "$url" 2>/dev/null || true)"
   if [ -n "$body" ] && printf '%s' "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true'; then
-    printf '%s' "$body"
+    local version
+    version="$(sed -nE 's/.*"pluginVersion"[[:space:]]*:[[:space:]]*"([0-9A-Za-z.+_-]+)".*/\1/p' <<< "$body")"
+    if [[ "$version" =~ ^[0-9A-Za-z.+_-]+$ ]]; then
+      printf '{"ok":true,"pluginVersion":"%s"}' "$version"
+    else
+      printf '%s' '{"ok":true}'
+    fi
     return 0
   fi
 
-  # 兜底：酒馆镜像必然自带 node，用 node fetch 走同一容器内回环，避免无 curl 的极简底座误判。
+  # 完整模式兜底：酒馆镜像必然自带 node，用 node fetch 走同一容器内回环，避免无 curl 的极简底座误判。
   body="$(docker exec "$container" node -e '
 const url = process.argv[1];
-fetch(url)
+fetch(url, {signal: AbortSignal.timeout(3000)})
   .then(function (res) {
     if (!res.ok) process.exit(1);
     return res.text();
@@ -769,7 +856,7 @@ fetch(url)
 ' "$url" 2>/dev/null || true)"
   [ -n "$body" ] || return 1
   printf '%s' "$body" | grep -q '"ok"[[:space:]]*:[[:space:]]*true' || return 1
-  printf '%s' "$body"
+  printf '%s' '{"ok":true}'
 }
 
 # 宿主机非致命探测：仅用于给出白名单 / 密码保护提示，绝不作为失败判据。
@@ -780,6 +867,7 @@ probe_host_http_code() {
 }
 
 maybe_disable_docker_whitelist() {
+  [ "$DOCKER_BRIDGE_MODE" = full ] || return 0
   [ "$NON_INTERACTIVE" -eq 0 ] || return 0
   if [ ! -t 0 ] && [ "$FORCE_MENU" -eq 0 ]; then
     return 0
@@ -844,6 +932,11 @@ maybe_disable_docker_whitelist() {
 # 记录并打印宿主机侧探测结果的友好提示（403 白名单 / 401 密码保护）。
 report_host_probe_hint() {
   local code="${1:-}"
+  if [ "$DOCKER_BRIDGE_MODE" = remote-only ] && [[ "$code" == 401 || "$code" == 403 ]]; then
+    HOST_PROBE_CODE="$code"
+    hint "HTTP $code：受 ST 访问控制保护。请使用可信 IP、带认证的反向代理或 VPN，保留白名单和 CSRF。"
+    return 0
+  fi
   case "$code" in
     403)
       HOST_PROBE_CODE="403"
@@ -872,6 +965,7 @@ discover_environment() {
     label_workdir="$(docker inspect "$CONTAINER_NAME" --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || true)"
     label_compose="$(docker inspect "$CONTAINER_NAME" --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}' 2>/dev/null || true)"
     label_service="$(docker inspect "$CONTAINER_NAME" --format '{{index .Config.Labels "com.docker.compose.service"}}' 2>/dev/null || true)"
+    COMPOSE_PROJECT="$(docker inspect "$CONTAINER_NAME" --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>/dev/null || true)"
     current_image="$(docker inspect "$CONTAINER_NAME" --format '{{.Config.Image}}' 2>/dev/null || true)"
     inspected_port="$(docker inspect "$CONTAINER_NAME" --format '{{with (index .NetworkSettings.Ports "8000/tcp")}}{{(index . 0).HostPort}}{{end}}' 2>/dev/null || true)"
 
@@ -880,17 +974,19 @@ discover_environment() {
     DATA_HOST_DIR="$(inspect_mount_source "$CONTAINER_NAME" "/home/node/app/data")"
   fi
 
-  # 若是通过多个 -f 叠加启动的，com.docker.compose.project.config_files 是逗号分隔列表，取第一个原始 compose
-  if [ -n "$label_compose" ]; then
-    label_compose="${label_compose%%,*}"
-  fi
-
+  # 显式参数 > 运行中工程的完整标签 > 上次保存的工程。
+  [ -n "$ORIG_COMPOSE" ] || ORIG_COMPOSE="$label_compose"
+  [ -n "$SERVICE_NAME" ] || SERVICE_NAME="$label_service"
   if [ -z "$ST_DIR" ]; then
     if [ -n "$label_workdir" ] && [ -d "$label_workdir" ]; then
       ST_DIR="$label_workdir"
+    elif [ -n "$ORIG_COMPOSE" ]; then
+      local first_file
+      IFS=, read -r first_file _ <<< "$ORIG_COMPOSE"
+      ST_DIR="$(dirname "$first_file")"
     elif [ -n "$DATA_HOST_DIR" ]; then
       ST_DIR="$(dirname "$DATA_HOST_DIR")"
-    elif [ -f "$(pwd)/docker-compose.yml" ]; then
+    elif compose_file_exists_in_dir "$PWD"; then
       ST_DIR="$(pwd)"
     elif [ -f "$(dirname "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")/docker-compose.yml" ]; then
       ST_DIR="$(dirname "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)")"
@@ -903,24 +999,51 @@ discover_environment() {
   META_FILE="${AGY_DIR}/meta.env"
 
   # 先加载既有 meta.env（确保当前已是 sillytavern-agy:local 时不会丢失原 BASE_IMAGE）
+  [ ! -L "$AGY_DIR" ] || die "拒绝使用符号链接作为插件目录"
   load_meta_if_exists
+  if [ -n "$REQUESTED_MODE" ]; then
+    [ "$ACTION" = enable ] || die "请使用 enable 切换安装模式"
+    DOCKER_BRIDGE_MODE="$REQUESTED_MODE"
+  fi
+  if [ -z "$BRIDGE_ENABLED" ]; then
+    BRIDGE_ENABLED=1
+    if [ -f "$META_FILE" ] && [ "$current_image" != "$LOCAL_IMAGE" ]; then BRIDGE_ENABLED=0; fi
+  fi
 
   if [ -z "$ORIG_COMPOSE" ]; then
-    if [ -n "$label_compose" ] && [ -f "$label_compose" ]; then
-      ORIG_COMPOSE="$label_compose"
-    elif [ -f "${ST_DIR}/docker-compose.yml" ]; then
-      ORIG_COMPOSE="${ST_DIR}/docker-compose.yml"
-    elif [ -f "${ST_DIR}/compose.yml" ]; then
-      ORIG_COMPOSE="${ST_DIR}/compose.yml"
-    elif [ -f "${ST_DIR}/docker-compose.yaml" ]; then
-      ORIG_COMPOSE="${ST_DIR}/docker-compose.yaml"
+    if [ "$DOCKER_BRIDGE_MODE" = remote-only ] && [ "$CONTAINER_FOUND" -eq 1 ]; then
+      die "未识别到原始 Compose 文件列表，请按顺序通过 --compose-file 指定。"
     fi
+    local candidate
+    for candidate in docker-compose.yml compose.yml docker-compose.yaml compose.yaml; do
+      if [ -f "$ST_DIR/$candidate" ]; then
+        ORIG_COMPOSE="$ST_DIR/$candidate"
+        break
+      fi
+    done
   fi
-  [ -n "$ORIG_COMPOSE" ] && [ -f "$ORIG_COMPOSE" ] || die "未找到原 docker-compose.yml（请通过 --compose-file 指定，或追加 --init-st 一键初始化全新官方酒馆）。"
-
-  if [ -z "$SERVICE_NAME" ]; then
-    SERVICE_NAME="${label_service:-sillytavern}"
+  local file originals=()
+  IFS=, read -ra originals <<< "$ORIG_COMPOSE"
+  COMPOSE_FILES=()
+  for file in "${originals[@]}"; do
+    [[ "$file" == /* ]] || file="$PWD/$file"
+    if [ "$file" = "$AGY_DIR/docker-compose.agy.yml" ] || [ "$file" -ef "$AGY_DIR/docker-compose.agy.yml" ]; then continue; fi
+    [ -f "$file" ] || die "无法确定原 Compose 文件：$file，请重复使用 --compose-file 指定完整列表。"
+    COMPOSE_FILES+=("$file")
+  done
+  [ "${#COMPOSE_FILES[@]}" -gt 0 ] || die "未找到原 docker-compose.yml，请通过 --compose-file 指定。"
+  ORIG_COMPOSE="$(IFS=,; printf '%s' "${COMPOSE_FILES[*]}")"
+  SERVICE_NAME="${SERVICE_NAME:-sillytavern}"
+  [[ "$SERVICE_NAME" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || die "无效的 Compose 服务名"
+  if [ -n "$label_workdir" ] && [ "$label_workdir" != "$(dirname "${COMPOSE_FILES[0]}")" ]; then
+    [ -d "$label_workdir" ] || die "原 Compose 工程目录不存在：$label_workdir"
+    COMPOSE_CMD+=(--project-directory "$label_workdir")
   fi
+  if [ -n "$COMPOSE_PROJECT" ]; then
+    [[ "$COMPOSE_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "无效的 Compose 工程名"
+    COMPOSE_CMD+=(-p "$COMPOSE_PROJECT")
+  fi
+  for file in "${COMPOSE_FILES[@]}"; do COMPOSE_CMD+=(-f "$file"); done
 
   if [ -z "$BASE_IMAGE" ]; then
     if [ -n "$current_image" ] && [ "$current_image" != "$LOCAL_IMAGE" ]; then
@@ -933,9 +1056,6 @@ discover_environment() {
     BASE_IMAGE="$DEFAULT_BASE_IMAGE"
   fi
 
-  [ -n "$PLUGINS_HOST_DIR" ] || PLUGINS_HOST_DIR="${ST_DIR}/plugins"
-  [ -n "$EXTENSIONS_HOST_DIR" ] || EXTENSIONS_HOST_DIR="${ST_DIR}/extensions"
-  [ -n "$DATA_HOST_DIR" ] || DATA_HOST_DIR="${ST_DIR}/data"
   if [ "$NEW_ST_INITIALIZED" -eq 1 ] && [ -n "$INIT_ST_PORT" ]; then
     # 全新初始化时以 --st-port / 交互输入的端口为准（容器刚拉起，inspect 的端口映射可能尚未就绪）
     ST_PORT="$INIT_ST_PORT"
@@ -1073,43 +1193,131 @@ fi
   log "已通过一次性容器完成插件产物编译。"
 }
 
-# 从 --bundle-url 下载预构建压缩包（.tar.gz / .tgz）并解出插件产物
-fetch_bundle_from_url() {
-  local url="$1"
-  local out_dir="$2"
-  local tmp_dir=""
-  tmp_dir="$(mktemp -d 2>/dev/null || true)"
-  [ -n "$tmp_dir" ] || die "无法创建临时目录，请检查宿主机 /tmp 可写性。"
-  register_tmp_dir "$tmp_dir"
-
-  log "正在下载预构建插件包：${url}"
-  local archive="${tmp_dir}/bundle.tar.gz"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --max-time 900 -o "$archive" "$url" || die "下载预构建插件包失败：${url}"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$archive" "$url" || die "下载预构建插件包失败：${url}"
+# 不递归搜索包内容。旧版完整模式仍允许只有四个文件的 dist。
+resolve_bundle_layout() {
+  local root="$1" file part
+  if [ -d "$root/st-server-plugin" ] && [ -d "$root/st-ui-extension" ]; then
+    [ ! -d "$root/plugins/agy-tavern-bridge" ] || die "包内存在多种布局"
+    SERVER_SRC="$root/st-server-plugin"
+    UI_SRC="$root/st-ui-extension"
   else
-    die "宿主机既无 curl 也无 wget，无法下载 --bundle-url。请改用 --bundle-dir <目录>。"
+    SERVER_SRC="$root/plugins/agy-tavern-bridge"
+    UI_SRC="$root/public/scripts/extensions/third-party/agy-tavern-bridge-ui"
   fi
-  [ -s "$archive" ] || die "预构建插件包内容为空：${url}"
+  for file in "$SERVER_SRC/index.mjs" "$SERVER_SRC/build-meta.json" "$UI_SRC/index.js" "$UI_SRC/style.css" "$UI_SRC/manifest.json"; do
+    if [ "$file" = "$SERVER_SRC/build-meta.json" ] && [ "$DOCKER_BRIDGE_MODE" = full ] && [ ! -e "$file" ]; then
+      continue
+    fi
+    [ -f "$file" ] && [ -s "$file" ] || die "产物缺失或为空：$file"
+    part="$file"
+    while [ "$part" != "$root" ]; do
+      [ ! -L "$part" ] || die "拒绝插件包中的符号链接：$part"
+      part="${part%/*}"
+    done
+  done
+}
 
-  local extract_dir="${tmp_dir}/extract"
-  mkdir -p "$extract_dir"
-  tar -xzf "$archive" -C "$extract_dir" || die "解压预构建插件包失败（仅支持 .tar.gz / .tgz）：${url}"
+download_bundle_file() {
+  local url="$1" dest="$2" code
+  [[ "$url" == https://* || "$url" == http://* ]] || die "下载地址必须是 HTTP(S)"
+  if command -v curl >/dev/null 2>&1; then
+    code="$(curl -sSL --max-time 900 -o "$dest" -w '%{http_code}' "$url")" || die "下载失败，请检查网络或使用离线包"
+    if [ "$code" = 404 ] && [ "${3:-}" = optional ]; then return 1; fi
+    [[ "$code" == 2?? ]] || die "下载失败 (HTTP $code)"
+  elif command -v wget >/dev/null 2>&1; then
+    if ! wget -S -O "$dest" "$url" 2>"$dest.log"; then
+      if [ "${3:-}" = optional ] && grep -q 'HTTP/.* 404' "$dest.log"; then return 1; fi
+      die "下载失败，请检查网络或使用离线包"
+    fi
+  else
+    die "下载预构建包需要 curl 或 wget，请改用 --bundle-file"
+  fi
+  [ -s "$dest" ] || die "下载的文件为空"
+}
 
-  local srv_src=""
-  srv_src="$(find "$extract_dir" -type f -path '*/st-server-plugin/index.mjs' 2>/dev/null | head -n 1 || true)"
-  [ -n "$srv_src" ] || die "预构建插件包内找不到 st-server-plugin/index.mjs：${url}"
-  local bundle_root=""
-  bundle_root="$(cd "$(dirname "$srv_src")/.." && pwd)"
-  local ui_dir="${bundle_root}/st-ui-extension"
-  [ -f "${ui_dir}/index.js" ] || die "预构建插件包内找不到 st-ui-extension/index.js：${url}"
-  [ -f "${ui_dir}/style.css" ] || die "预构建插件包内找不到 st-ui-extension/style.css：${url}"
-  [ -f "${ui_dir}/manifest.json" ] || die "预构建插件包内找不到 st-ui-extension/manifest.json：${url}"
+verify_bundle_checksum() {
+  local archive="$1" name="$2" sums="$3" actual expected
+  if [ -z "$BUNDLE_SHA256" ] && [ -z "$sums" ]; then
+    warn "未提供 SHA256SUMS.txt 或 --bundle-sha256，请确保插件包来源可信。"
+    return
+  fi
+  if command -v sha256sum >/dev/null; then
+    actual="$(sha256sum < "$archive")"
+  else
+    actual="$(shasum -a 256 < "$archive")" || die "需要 sha256sum 或 shasum"
+  fi
+  actual="${actual%% *}"
+  if [ -n "$BUNDLE_SHA256" ]; then
+    [ "$actual" = "$(printf %s "$BUNDLE_SHA256" | tr A-F a-f)" ] || die "SHA-256 校验失败"
+  fi
+  if [ -n "$sums" ]; then
+    expected="$(awk -v name="$name" '{sub(/\r$/, ""); if (substr($0,65,2) == "  " && substr($0,67) == name) print tolower(substr($0,1,64))}' "$sums")"
+    [ "$actual" = "$expected" ] || die "SHA256SUMS.txt 中的 SHA-256 不匹配或条目缺失"
+  fi
+}
 
-  copy_dist_bundle "$bundle_root" "$out_dir"
-  rm -rf "$tmp_dir"
-  log "已从远程预构建包解出插件产物：${url}"
+# 先验证完整清单及类型，再逐文件读到 stdout。归档永远不能决定宿主机写入路径或权限。
+extract_bundle() {
+  local archive="$1" name="$2" out="$3" member rel dest
+  local names="$out/names" types="$out/types" reader=()
+  local server="plugins/agy-tavern-bridge" ui="public/scripts/extensions/third-party/agy-tavern-bridge-ui"
+  if [[ "$name" == *.zip ]] && command -v unzip >/dev/null && unzip -Z1 "$archive" > "$names" 2>/dev/null; then
+    unzip -Z -l "$archive" | sed '1,2d;$d' > "$types" || die "ZIP 类型检查失败"
+    reader=(unzip -p "$archive")
+  else
+    local tar_cmd=tar
+    if [[ "$name" == *.zip ]] && command -v bsdtar >/dev/null; then tar_cmd=bsdtar; fi
+    "$tar_cmd" -tf "$archive" > "$names" || die "无法读取压缩包（ZIP 需要 unzip -Z 或 bsdtar）"
+    "$tar_cmd" -tvf "$archive" > "$types" || die "归档类型检查失败"
+    reader=("$tar_cmd" -xOf "$archive")
+  fi
+  [ -s "$names" ] && [ "$(wc -l < "$types")" -eq "$(wc -l < "$names")" ] || die "无效的归档清单"
+  if grep -qv '^[-d]' "$types"; then die "拒绝归档中的符号链接、硬链接或特殊文件"; fi
+
+  local files=() seen="|"
+  while IFS= read -r member; do
+    rel="${member#./}"
+    case "$rel" in
+      ''|st-server-plugin/|st-ui-extension/|plugins/|"$server/"|public/|public/scripts/|public/scripts/extensions/|public/scripts/extensions/third-party/|"$ui/") continue ;;
+      README_AGY_TAVERN_INSTALL.txt|st-server-plugin/index.mjs|st-server-plugin/build-meta.json|st-ui-extension/index.js|st-ui-extension/style.css|st-ui-extension/manifest.json|"$server/index.mjs"|"$server/build-meta.json"|"$ui/index.js"|"$ui/style.css"|"$ui/manifest.json") ;;
+      *) die "归档含非法或非预期成员（禁止绝对路径和 .. 穿越）" ;;
+    esac
+    [[ "$seen" != *"|$rel|"* ]] || die "归档成员重复"
+    seen="$seen$rel|"
+    files+=("$member")
+  done < "$names"
+  for member in "${files[@]}"; do
+    dest="$out/${member#./}"
+    mkdir -p "${dest%/*}"
+    "${reader[@]}" "$member" > "$dest" || die "读取归档成员失败"
+  done
+}
+
+fetch_bundle_from_url() {
+  local url="$1" out="$2" sums="" name="" archive="$2/archive" base=""
+  if [ -n "$BUNDLE_FILE" ]; then
+    [ -s "$BUNDLE_FILE" ] && [ -f "$BUNDLE_FILE" ] || die "--bundle-file 文件不存在或为空"
+    name="${BUNDLE_FILE##*/}"
+    cp -- "$BUNDLE_FILE" "$archive"
+    sums="$(dirname -- "$BUNDLE_FILE")/SHA256SUMS.txt"
+    if [ ! -e "$sums" ]; then sums=""; fi
+  else
+    sums="$out/SHA256SUMS.txt"
+    if [ -z "$url" ]; then
+      download_bundle_file "$RELEASE_BASE/SHA256SUMS.txt" "$sums"
+      name="$(awk '$2 ~ /^agy-tavern-st-plugin-bundle-v[0-9A-Za-z.+_-]+\.tar\.gz$/ {print $2}' "$sums")"
+      [[ "$name" =~ ^agy-tavern-st-plugin-bundle-v[0-9A-Za-z.+_-]+\.tar\.gz$ ]] || die "Release 清单没有唯一的插件包，请使用 --bundle-file"
+      url="$RELEASE_BASE/$name"
+    else
+      base="${url%%\?*}"
+      name="${base##*/}"
+      download_bundle_file "${base%/*}/SHA256SUMS.txt" "$sums" optional || sums=""
+    fi
+    log "正在下载预构建插件包..."
+    download_bundle_file "$url" "$archive"
+  fi
+  verify_bundle_checksum "$archive" "$name" "$sums"
+  extract_bundle "$archive" "$name" "$out"
 }
 
 redact_repo_url() {
@@ -1175,7 +1383,7 @@ resolve_bundle_dir() {
   [ -n "$BUILD_OUT_DIR" ] || die "无法创建临时目录，请检查宿主机 /tmp 可写性。"
   register_tmp_dir "$BUILD_OUT_DIR"
 
-  if [ -n "$BUNDLE_URL" ]; then
+  if [ -n "$BUNDLE_URL$BUNDLE_FILE" ] || [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
     fetch_bundle_from_url "$BUNDLE_URL" "$BUILD_OUT_DIR"
   elif [ -n "$repo_root" ] && [ -f "${repo_root}/package.json" ] && [ -d "${repo_root}/src" ]; then
     if has_host_node_build_toolchain; then
@@ -1191,10 +1399,40 @@ resolve_bundle_dir() {
     fi
   fi
 
-  [ -f "${BUILD_OUT_DIR}/st-server-plugin/index.mjs" ] || die "产物缺失：${BUILD_OUT_DIR}/st-server-plugin/index.mjs"
-  [ -f "${BUILD_OUT_DIR}/st-ui-extension/index.js" ] || die "产物缺失：${BUILD_OUT_DIR}/st-ui-extension/index.js"
-  [ -f "${BUILD_OUT_DIR}/st-ui-extension/style.css" ] || die "产物缺失：${BUILD_OUT_DIR}/st-ui-extension/style.css"
-  [ -f "${BUILD_OUT_DIR}/st-ui-extension/manifest.json" ] || die "产物缺失：${BUILD_OUT_DIR}/st-ui-extension/manifest.json"
+}
+
+read_bundle_metadata() {
+  local file="$1/build-meta.json"
+  BUNDLE_VERSION="$(read_json_version_from_file "$2/manifest.json")"
+  BUNDLE_COMMIT=""
+  if [ -s "$file" ]; then
+    BUNDLE_VERSION="$(read_json_version_from_file "$file")"
+    BUNDLE_COMMIT="$(sed -nE 's/.*"commit"[[:space:]]*:[[:space:]]*"([a-fA-F0-9]*)".*/\1/p' "$file")"
+    if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+      [[ "$BUNDLE_COMMIT" =~ ^[a-fA-F0-9]{4,64}$ && -n "$BUNDLE_VERSION" ]] || die "无效的 build-meta.json"
+    fi
+  fi
+  [[ "$BUNDLE_VERSION" =~ ^[a-zA-Z0-9.+_-]*$ ]] || die "无效的插件版本"
+}
+
+install_bundle_files() {
+  local stage file
+  stage="$(mktemp -d "$AGY_DIR/.install.XXXXXX")"
+  register_tmp_dir "$stage"
+  cp "$SERVER_SRC/index.mjs" "$UI_SRC/index.js" "$UI_SRC/style.css" "$UI_SRC/manifest.json" "$stage/"
+  if [ -f "$SERVER_SRC/build-meta.json" ]; then cp "$SERVER_SRC/build-meta.json" "$stage/"; fi
+  chmod 644 "$stage"/*
+  (umask 022; mkdir -p "$AGY_DIR/server-plugin" "$AGY_DIR/ui-extension")
+  for file in index.js style.css manifest.json; do
+    mv -f "$stage/$file" "$AGY_DIR/ui-extension/$file"
+  done
+  mv -f "$stage/index.mjs" "$AGY_DIR/server-plugin/index.mjs"
+  if [ -f "$stage/build-meta.json" ]; then
+    mv -f "$stage/build-meta.json" "$AGY_DIR/server-plugin/build-meta.json"
+  else
+    # 仅完整模式兼容没有元数据的旧版产物。
+    rm -f "${AGY_DIR}/server-plugin/build-meta.json"
+  fi
 }
 
 sync_bundle_files() {
@@ -1206,90 +1444,49 @@ sync_bundle_files() {
     repo_root=""
   fi
 
-  mkdir -p "${AGY_DIR}/server-plugin" "${AGY_DIR}/ui-extension" "${AGY_DIR}/home/agy-bin" "${AGY_DIR}/bin"
-  : > "${AGY_DIR}/bin/.gitkeep"
-
-  # #6 实测结论（agy 1.5.25 / NAS Docker 三组受控实验）：
-  # 预置 {"colorScheme":"terminal"} **无效** —— 官方 CLI 会直接丢弃该键，
-  # 首次引导的真实阻断点是第 2 步「Terms of Service & Data Use」同意页，
-  # 插件按合规红线**绝不**代替用户勾选同意。因此这里不再写入任何 settings.json，
-  # 避免对用户家目录做无意义写入；引导页改由探针「命中即秒退 + 保号不清空」兜底。
-
-  # 解析产物来源目录：
-  # 显式 --bundle-dir > 源码仓已编译 dist/ > 随脚本携带 > 复用 agy-bridge 既有产物 > 自动补齐
-  local resolved_bundle=""
+  # 完整模式首次引导的第 2 步是「Terms of Service & Data Use」，插件绝不替用户勾选同意。
+  local dir
+  for dir in server-plugin ui-extension state docker-compose.agy.yml; do
+    [ ! -L "$AGY_DIR/$dir" ] || die "拒绝插件专属目录中的符号链接：$dir"
+  done
+  local resolved_bundle="" reuse_existing=0
   if [ -n "$BUNDLE_DIR" ]; then
     resolved_bundle="$BUNDLE_DIR"
-  elif [ -f "${script_dir}/../dist/st-server-plugin/index.mjs" ]; then
+  elif [ -n "$BUNDLE_FILE$BUNDLE_URL$BUNDLE_SHA256" ]; then
+    : # 显式归档优先，不复用旧文件。
+  elif [ "$DOCKER_BRIDGE_MODE" = full ] && [ -f "${script_dir}/../dist/st-server-plugin/index.mjs" ]; then
     resolved_bundle="${script_dir}/../dist"
-  elif [ -f "${script_dir}/st-server-plugin/index.mjs" ]; then
+  elif [ "$DOCKER_BRIDGE_MODE" = full ] && [ -f "${script_dir}/st-server-plugin/index.mjs" ]; then
     resolved_bundle="$script_dir"
-  fi
-
-  # 既有 agy-bridge/ 产物优先复用（保持 update / 重复 enable 的既有零污染契约）
-  local reuse_existing=0
-  if [ -z "$resolved_bundle" ] \
-    && [ -f "${AGY_DIR}/server-plugin/index.mjs" ] \
-    && [ -f "${AGY_DIR}/ui-extension/index.js" ] \
-    && [ -f "${AGY_DIR}/ui-extension/style.css" ] \
-    && [ -f "${AGY_DIR}/ui-extension/manifest.json" ]; then
+  elif { [ "$DOCKER_BRIDGE_MODE" = full ] || { [ "$ACTION" = enable ] && [ -s "$AGY_DIR/server-plugin/build-meta.json" ]; }; } \
+    && [ -s "$AGY_DIR/server-plugin/index.mjs" ] && [ -s "$AGY_DIR/ui-extension/index.js" ] \
+    && [ -s "$AGY_DIR/ui-extension/style.css" ] && [ -s "$AGY_DIR/ui-extension/manifest.json" ]; then
     reuse_existing=1
   fi
-
-  # 零 Node 裸机自动补齐：确实没有任何现成产物时，
-  # 按 --bundle-url -> 源码仓编译（宿主机 Node >= 20 则本地编译，否则一次性容器编译）自动获取。
-  # 单文件运行（如 /tmp/docker-setup.sh）且未显式指定来源时，默认使用官方仓库临时克隆并编译。
   if [ -z "$resolved_bundle" ] && [ "$reuse_existing" -eq 0 ]; then
-    if [ -z "$BUNDLE_URL" ] && [ -z "$repo_root" ] && [ -z "$REPO_URL" ]; then
+    if [ -z "$BUNDLE_URL$BUNDLE_FILE$repo_root$REPO_URL" ] && [ "$DOCKER_BRIDGE_MODE" = full ]; then
       REPO_URL="$DEFAULT_REPO_URL"
     fi
     resolve_bundle_dir "$repo_root"
     resolved_bundle="$BUILD_OUT_DIR"
   fi
 
-  if [ -n "$resolved_bundle" ]; then
-    local srv_src="${resolved_bundle}/st-server-plugin/index.mjs"
-    local ui_dir="${resolved_bundle}/st-ui-extension"
-    [ -f "$srv_src" ] || die "产物缺失：$srv_src"
-    [ -f "${ui_dir}/index.js" ] || die "产物缺失：${ui_dir}/index.js"
-    [ -f "${ui_dir}/style.css" ] || die "产物缺失：${ui_dir}/style.css"
-    [ -f "${ui_dir}/manifest.json" ] || die "产物缺失：${ui_dir}/manifest.json"
-
-    cp -f "$srv_src" "${AGY_DIR}/server-plugin/index.mjs"
-    cp -f "${ui_dir}/index.js" "${AGY_DIR}/ui-extension/index.js"
-    cp -f "${ui_dir}/style.css" "${AGY_DIR}/ui-extension/style.css"
-    cp -f "${ui_dir}/manifest.json" "${AGY_DIR}/ui-extension/manifest.json"
-    rm -f "${AGY_DIR}/server-plugin/build-meta.json"
-    local meta_commit=""
-    local meta_repo=""
-    for meta_repo in "${UPDATE_REPO_ROOT:-}" "${LAST_CLONED_REPO_DIR:-}" "${repo_root:-}"; do
-      if [ -n "$meta_repo" ] && { [ -d "${meta_repo}/.git" ] || [ -f "${meta_repo}/.git" ]; }; then
-        meta_commit="$(git_short_commit "$meta_repo" "HEAD")"
-        if [[ "$meta_commit" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-          meta_commit="${meta_commit:0:7}"
-          break
-        fi
-        meta_commit=""
-      fi
-    done
-    local meta_version=""
-    meta_version="$(read_json_version_from_file "${ui_dir}/manifest.json")"
-    if [ -n "$meta_commit" ] && [ -n "$meta_version" ]; then
-      local meta_ts=""
-      meta_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || printf '1970-01-01T00:00:00Z')"
-      printf '{"version":"%s","commit":"%s","updatedAt":"%s"}\n' \
-        "$meta_version" "$meta_commit" "$meta_ts" > "${AGY_DIR}/server-plugin/build-meta.json"
-    fi
-    log "已同步最新插件产物到 ${AGY_DIR}/{server-plugin,ui-extension}"
+  mkdir -p "$AGY_DIR"
+  if [ "$reuse_existing" -eq 1 ]; then
+    read_bundle_metadata "$AGY_DIR/server-plugin" "$AGY_DIR/ui-extension"
+    log "复用已有插件产物：$AGY_DIR/{server-plugin,ui-extension}"
   else
-    [ -f "${AGY_DIR}/server-plugin/index.mjs" ] || die "缺少服务端插件文件：${AGY_DIR}/server-plugin/index.mjs（请通过 --bundle-dir 传入编译产物目录）"
-    [ -f "${AGY_DIR}/ui-extension/index.js" ] || die "缺少前端扩展文件：${AGY_DIR}/ui-extension/index.js（请通过 --bundle-dir 传入编译产物目录）"
-    log "复用已有插件产物：${AGY_DIR}/{server-plugin,ui-extension}"
+    resolve_bundle_layout "$resolved_bundle"
+    read_bundle_metadata "$SERVER_SRC" "$UI_SRC"
+    install_bundle_files
+    log "已同步最新插件产物到 $AGY_DIR/{server-plugin,ui-extension}"
+  fi
+  if [ "$DOCKER_BRIDGE_MODE" = full ]; then
+    mkdir -p "$AGY_DIR/home/agy-bin" "$AGY_DIR/bin"
+    : > "$AGY_DIR/bin/.gitkeep"
   fi
 
-  # 同步本脚本自身到 agy-bridge/docker-setup.sh，确保网页菜单展示的命令直接可用；
-  # 若通过 bash <(curl ...) 进程替换运行（BASH_SOURCE[0] 为 /dev/fd/* 管道而非普通文件），
-  # 自动回落从刚克隆的仓库复制，绝不写出空文件。
+  # 保留宿主机运维入口，避免因在线更新或进程替换丢失脚本。
   local self_path="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
   local target_script="${AGY_DIR}/${SCRIPT_NAME}"
   local copy_src=""
@@ -1299,12 +1496,15 @@ sync_bundle_files() {
     copy_src="${LAST_CLONED_REPO_DIR}/scripts/${SCRIPT_NAME}"
   fi
   if [ -n "$copy_src" ] && [ "$copy_src" != "$target_script" ]; then
-    cp -f "$copy_src" "$target_script"
-    chmod +x "$target_script"
+    local tmp_script
+    tmp_script="$(mktemp "$AGY_DIR/.script.XXXXXX")"
+    cp "$copy_src" "$tmp_script"
+    chmod 755 "$tmp_script"
+    mv -f "$tmp_script" "$target_script"
   fi
 
   # 可选：拷贝本地 agy 二进制以离线构建
-  if [ -n "$AGY_BIN_SRC" ]; then
+  if [ "$DOCKER_BRIDGE_MODE" = full ] && [ -n "$AGY_BIN_SRC" ]; then
     [ -f "$AGY_BIN_SRC" ] || die "找不到指定的本地 agy 二进制：${AGY_BIN_SRC}"
     cp -f "$AGY_BIN_SRC" "${AGY_DIR}/bin/agy"
     chmod 0755 "${AGY_DIR}/bin/agy"
@@ -1313,6 +1513,7 @@ sync_bundle_files() {
 }
 
 check_duplicate_ui_extension() {
+  [ -n "$DATA_HOST_DIR" ] || return 0
   local dup_dir="${DATA_HOST_DIR}/default-user/extensions/agy-tavern-bridge-ui"
   if [ -d "$dup_dir" ]; then
     warn "检测到用户目录已存在旧版前端扩展副本：${dup_dir}"
@@ -1402,11 +1603,74 @@ generate_overlay_compose() {
   } > "$compose_out"
 }
 
+ST_IDENTITY=""
+prepare_remote_state() {
+  local state="$AGY_DIR/state" container="${CONTAINER_NAME:-$SERVICE_NAME}"
+  local configured env_ids puid pgid owner
+  # su-exec 降权后 docker exec id 可能仍是 root，以 node server.js 的有效身份为准。
+  ST_IDENTITY="$(docker exec "$container" sh -c '
+    for f in /proc/[0-9]*/cmdline; do
+      [ "$(cat "${f%/*}/comm" 2>/dev/null)" = node ] || continue
+      tr "\000" "\n" < "$f" | grep -Eq "(^|/)server\.js$" || continue
+      awk "/^Uid:/ {u=\$3} /^Gid:/ {print u \":\" \$3}" "${f%/*}/status"
+      break
+    done
+  ' 2>/dev/null || true)"
+  if ! [[ "$ST_IDENTITY" =~ ^[0-9]+:[0-9]+$ ]]; then
+    configured="$(docker inspect "$container" --format '{{.Config.User}}' 2>/dev/null || true)"
+    env_ids="$(docker inspect "$container" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | grep -E '^(PUID|PGID)=[0-9]+$' || true)"
+    puid="$(sed -n 's/^PUID=//p' <<< "$env_ids")"
+    pgid="$(sed -n 's/^PGID=//p' <<< "$env_ids")"
+    case "$configured" in
+      ''|root|root:*|0|0:*) ST_IDENTITY="${puid:-0}:${pgid:-0}" ;;
+      [0-9]*:[0-9]*) ST_IDENTITY="$configured" ;;
+      *) ST_IDENTITY="$(docker exec "$container" sh -c 'echo "$(id -u):$(id -g)"' 2>/dev/null || true)" ;;
+    esac
+  fi
+  [[ "$ST_IDENTITY" =~ ^[0-9]+:[0-9]+$ ]] || die "无法确定 ST 进程的 UID:GID，请先启动原酒馆容器。"
+  [ ! -L "$state" ] || die "拒绝 state 符号链接"
+  (umask 077; mkdir -p "$state") || die "无法为 ST ($ST_IDENTITY) 创建插件状态目录：$state"
+  owner="$(stat -c '%u:%g' "$state" 2>/dev/null || stat -f '%u:%g' "$state")"
+  if [ "$owner" != "$ST_IDENTITY" ] && [ "$ST_IDENTITY" != 0:0 ]; then
+    chown "$ST_IDENTITY" "$state" || die "请为 $state 配置 ST 运行身份 $ST_IDENTITY 的读写权限后重试。"
+  fi
+}
+
+generate_remote_overlay() {
+  local policy dir="$AGY_DIR"
+  policy="$(docker inspect "${CONTAINER_NAME:-$SERVICE_NAME}" --format '{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || true)"
+  [[ "$dir" != *:* && "$dir" != *[[:cntrl:]]* ]] || die "Compose 挂载路径不能包含冒号或控制字符"
+  dir="${dir//\\/\\\\}"
+  dir="${dir//\"/\\\"}"
+  dir="${dir//\$/\$\$}"
+  {
+    printf 'services:\n  %s:\n' "$SERVICE_NAME"
+    cat <<'EOF'
+    environment:
+      - SILLYTAVERN_ENABLESERVERPLUGINS=true
+      - AGY_TAVERN_DOCKER=1
+      - AGY_TAVERN_DOCKER_REMOTE_ONLY=1
+      - AGY_TAVERN_PLUGIN_DATA=/var/lib/agy-tavern
+      - AGY_TAVERN_PLUGIN_DIR=/home/node/app/plugins/agy-tavern-bridge
+      - AGY_TAVERN_UI_DIR=/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui
+EOF
+    if [ "$policy" != always ] && [ "$policy" != unless-stopped ]; then
+      printf '      - AGY_TAVERN_DOCKER_RESTARTABLE=0\n'
+    fi
+    cat <<EOF
+    volumes:
+      - "$dir/server-plugin:/home/node/app/plugins/agy-tavern-bridge:ro"
+      - "$dir/ui-extension:/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui:ro"
+      - "$dir/state:/var/lib/agy-tavern:rw"
+EOF
+  } > "$AGY_DIR/docker-compose.agy.yml"
+}
+
 cleanup_empty_mountpoints() {
   local mp_plugin="${PLUGINS_HOST_DIR}/agy-tavern-bridge"
   local mp_ui="${EXTENSIONS_HOST_DIR}/agy-tavern-bridge-ui"
 
-  if [ -d "$mp_plugin" ]; then
+  if [ -n "$PLUGINS_HOST_DIR" ] && [ -d "$mp_plugin" ]; then
     if rmdir "$mp_plugin" 2>/dev/null; then
       log "已清理空挂载点目录：${mp_plugin}"
     else
@@ -1414,7 +1678,7 @@ cleanup_empty_mountpoints() {
     fi
   fi
 
-  if [ -d "$mp_ui" ]; then
+  if [ -n "$EXTENSIONS_HOST_DIR" ] && [ -d "$mp_ui" ]; then
     if rmdir "$mp_ui" 2>/dev/null; then
       log "已清理空挂载点目录：${mp_ui}"
     else
@@ -1432,8 +1696,6 @@ verify_stack() {
   local health_body=""
   local i=0
   while [ "$i" -lt "$HEALTH_MAX_TRIES" ]; do
-    # 首选容器内回环探测：容器里 127.0.0.1:8000 恒等于酒馆自身监听地址，
-    # 既不受宿主机 Docker 网桥 NAT 影响，也不受 whitelistMode / basicAuthMode 拦截。
     if health_body="$(probe_plugin_health_in_container "$container")" && [ -n "$health_body" ]; then
       ok_health=1
       break
@@ -1442,7 +1704,31 @@ verify_stack() {
     sleep "$HEALTH_POLL_INTERVAL"
   done
 
-  [ "$ok_health" -eq 1 ] || die "健康自检失败：容器内回环 ${HEALTH_PATH} 在约 45 秒（${HEALTH_MAX_TRIES} 次轮询）内未返回 ok=true（容器：${container}，容器内端口：${CONTAINER_ST_PORT}）。"
+  if [ "$ok_health" -ne 1 ]; then
+    if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+      warn "请检查 $AGY_DIR/state 对 UID:GID $ST_IDENTITY 的读写权限及 ST 插件日志。"
+    fi
+    die "健康自检失败：容器 $container 在 $HEALTH_MAX_TRIES 次轮询后仍未返回有效的插件健康状态。"
+  fi
+
+  if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+    case "$health_body" in
+      401|403)
+        report_host_probe_hint "$health_body"
+        warn "无法验证插件健康状态，请登录酒馆后在控制台确认。"
+        return 0 ;;
+      degraded) die "插件健康：degraded。请检查 $AGY_DIR/state 写入权限（UID:GID $ST_IDENTITY）、密钥同步、回环端口及 ACP 初始化。" ;;
+      needs-node) log "插件健康：needs-node，待配对。" ;;
+      ready) log "插件健康：ready，已就绪。" ;;
+      legacy) log "插件健康：旧版 ok=true，未提供分项就绪状态。" ;;
+    esac
+    print_docker_access_urls
+    log "持久化目录：$AGY_DIR/state，运行身份：$ST_IDENTITY"
+    hint "打开桥接控制台，粘贴 agy-node://v1/... 配对串，选择「保存并启用」。"
+    report_host_probe_hint "$(probe_host_http_code "http://127.0.0.1:${ST_PORT}/")"
+    print_init_st_summary
+    return 0
+  fi
 
   local agy_ver
   agy_ver="$(docker exec "$container" agy --version 2>/dev/null || true)"
@@ -1522,7 +1808,7 @@ refresh_repo_for_update() {
   UPDATE_REPO_ROOT=""
   UPDATE_CANCELLED=0
   [ "$ACTION" = "update" ] || return 0
-  [ -z "$BUNDLE_DIR" ] && [ -z "$BUNDLE_URL" ] || return 0
+  [ "$DOCKER_BRIDGE_MODE" = full ] && [ -z "$BUNDLE_DIR$BUNDLE_URL$BUNDLE_FILE" ] || return 0
 
   local script_dir=""
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -1710,8 +1996,11 @@ refresh_repo_for_update() {
 }
 
 cmd_enable_or_update() {
-  check_host_arch
-  prompt_proxy_if_needed
+  if [ "$DOCKER_BRIDGE_MODE" = full ]; then
+    check_host_arch
+    prompt_proxy_if_needed
+    [ -z "$BUNDLE_SHA256" ] || [ -n "$BUNDLE_FILE$BUNDLE_URL" ] || die "--bundle-sha256 需要指定归档"
+  fi
   validate_docker_urls
   refresh_repo_for_update
   if [ "$UPDATE_CANCELLED" -eq 1 ]; then
@@ -1719,28 +2008,43 @@ cmd_enable_or_update() {
     return 0
   fi
   sync_bundle_files
+  if [ "$ACTION" = update ] && [ "$BRIDGE_ENABLED" = 0 ]; then
+    save_meta
+    log "已更新插件文件，桥接仍处于停用状态。"
+    return 0
+  fi
   check_duplicate_ui_extension
+  local overlay="$AGY_DIR/docker-compose.agy.yml"
+  if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+    prepare_remote_state
+    generate_remote_overlay
+    if [ "$ACTION" = update ]; then
+      "${COMPOSE_CMD[@]}" -f "$overlay" up -d --no-build --no-deps --force-recreate "$SERVICE_NAME"
+    else
+      "${COMPOSE_CMD[@]}" -f "$overlay" up -d --no-build --no-deps "$SERVICE_NAME"
+    fi
+    BRIDGE_ENABLED=1
+    save_meta
+    log "remote-only 已部署 $(format_version_label "$BUNDLE_VERSION" "$BUNDLE_COMMIT")"
+    verify_stack
+    return 0
+  fi
+
   generate_dockerfile
   generate_overlay_compose
-  save_meta
-
   if [ "$DO_PULL" -eq 1 ]; then
     log "正在拉取最新基础镜像：${BASE_IMAGE}"
     docker pull "$BASE_IMAGE"
   fi
 
   log "正在构建并叠加启动容器..."
-  if [ -n "$UNWRITABLE_HOME_TMP" ] && ! grep -Eq '\$\{?HOME\b' "$ORIG_COMPOSE" 2>/dev/null; then
-    HOME="$UNWRITABLE_HOME_TMP" "${COMPOSE_CMD[@]}" \
-      -f "$ORIG_COMPOSE" \
-      -f "${AGY_DIR}/docker-compose.agy.yml" \
-      up -d --build
+  if [ -n "$UNWRITABLE_HOME_TMP" ] && ! grep -Eq '\$\{?HOME\b' "${COMPOSE_FILES[@]}" 2>/dev/null; then
+    HOME="$UNWRITABLE_HOME_TMP" "${COMPOSE_CMD[@]}" -f "$overlay" up -d --build
   else
-    "${COMPOSE_CMD[@]}" \
-      -f "$ORIG_COMPOSE" \
-      -f "${AGY_DIR}/docker-compose.agy.yml" \
-      up -d --build
+    "${COMPOSE_CMD[@]}" -f "$overlay" up -d --build
   fi
+  BRIDGE_ENABLED=1
+  save_meta
 
   # #11：update 场景必须显式重启容器。
   #
@@ -1786,26 +2090,39 @@ cmd_enable_or_update() {
   fi
 }
 
-cmd_disable() {
-  log "正在暂停 Antigravity Tavern Bridge 并切回原官方镜像..."
-  "${COMPOSE_CMD[@]}" -f "$ORIG_COMPOSE" up -d --no-build
+restore_original_compose() {
+  if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+    "${COMPOSE_CMD[@]}" up -d --no-build --no-deps "$SERVICE_NAME"
+  else
+    "${COMPOSE_CMD[@]}" up -d --no-build
+  fi
   cleanup_empty_mountpoints
+  BRIDGE_ENABLED=0
+  if [ -d "$AGY_DIR" ]; then save_meta; fi
+}
+
+cmd_disable() {
+  log "正在暂停 Antigravity Tavern Bridge 并恢复原 Compose..."
+  restore_original_compose
   log "已切回原官方容器，随时可运行 enable 恢复。"
 }
 
 cmd_uninstall() {
   log "正在卸载 Antigravity Tavern Bridge 并还原原官方容器..."
-  "${COMPOSE_CMD[@]}" -f "$ORIG_COMPOSE" up -d --no-build
-  cleanup_empty_mountpoints
+  restore_original_compose
 
-  if docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then
+  if [ "$DOCKER_BRIDGE_MODE" = full ] && docker image inspect "$LOCAL_IMAGE" >/dev/null 2>&1; then
     docker image rm -f "$LOCAL_IMAGE" >/dev/null 2>&1 || true
     log "已移除本地包装镜像：${LOCAL_IMAGE}"
   fi
 
   local should_purge="$DO_PURGE"
   if [ "$should_purge" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && { [ -t 0 ] || [ "$FORCE_MENU" -eq 1 ]; }; then
-    printf '[agy-docker] 是否同时删除 %s（含 Google 登录态与用量账本）？[y/N]: ' "$AGY_DIR"
+    if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+      printf '[agy-docker] 是否同时删除 %s（含远端节点配置、提示词编排与用量账本）？[y/N]: ' "$AGY_DIR"
+    else
+      printf '[agy-docker] 是否同时删除 %s（含 Google 登录态与用量账本）？[y/N]: ' "$AGY_DIR"
+    fi
     local ans=""
     read -r ans || true
     case "$ans" in
@@ -1833,6 +2150,24 @@ cmd_status() {
     cur_status="$(docker inspect "$container" --format '{{.State.Status}}' 2>/dev/null || echo '(未知)')"
   fi
 
+  if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+    log "容器：$container ($cur_status) | 模式：remote-only | BRIDGE_ENABLED=$BRIDGE_ENABLED"
+    log "插件版本：$(format_version_label "$BUNDLE_VERSION" "$BUNDLE_COMMIT") | 持久化目录：$AGY_DIR/state"
+    if [ "$BRIDGE_ENABLED" = 0 ]; then
+      log "桥接已暂停"
+    else
+      local summary
+      summary="$(probe_plugin_health_in_container "$container" || true)"
+      case "$summary" in
+        401|403) report_host_probe_hint "$summary" ;;
+        needs-node) log "插件健康：needs-node，待配对" ;;
+        legacy) log "插件健康：旧版 ok=true，节点状态未知" ;;
+        *) log "插件健康：${summary:-不可达}" ;;
+      esac
+    fi
+    return 0
+  fi
+
   local agy_ver="(未安装/未启用)"
   if [ "$cur_status" = "running" ]; then
     agy_ver="$(docker exec "$container" agy --version 2>/dev/null || echo '(不可用)')"
@@ -1844,14 +2179,14 @@ cmd_status() {
   if [ -z "$health" ]; then
     local fallback_body=""
     fallback_body="$(curl -fsS --max-time 3 "http://127.0.0.1:${ST_PORT}${HEALTH_PATH}" 2>/dev/null || true)"
-    if [ -n "$fallback_body" ]; then
-      health="$fallback_body"
+    if [[ "$fallback_body" =~ \"ok\"[[:space:]]*:[[:space:]]*true ]]; then
+      health='{"ok":true}'
     else
       local host_code=""
       host_code="$(probe_host_http_code "http://127.0.0.1:${ST_PORT}/")"
       case "$host_code" in
-        403) health="(不可达，但容器内自检通过；宿主机被默认 whitelistMode: true 白名单拦截，请把局域网/网桥 IP 加入 config/config.yaml 的 whitelist 或改用 basicAuthMode: true)" ;;
-        401) health="(不可达，但容器内自检通过；宿主机被 basicAuthMode 密码保护拦截，浏览器访问时输入酒馆账号密码即可)" ;;
+        403) health="(不可达，宿主机被默认 whitelistMode: true 白名单拦截，请把局域网/网桥 IP 加入 config/config.yaml 的 whitelist 或改用 basicAuthMode: true)" ;;
+        401) health="(不可达，宿主机被 basicAuthMode 密码保护拦截，浏览器访问时输入酒馆账号密码即可)" ;;
         *) health="(不可达)" ;;
       esac
     fi
@@ -1878,7 +2213,9 @@ show_interactive_menu() {
 
   local agy_dir_display="${AGY_DIR:-（未检测到酒馆）}"
   local bridge_state="未安装"
-  if [ "$cur_img" = "$LOCAL_IMAGE" ] && [ "$cur_status" = "running" ]; then
+  if [ "$DOCKER_BRIDGE_MODE" = remote-only ]; then
+    if [ "$BRIDGE_ENABLED" = 1 ]; then bridge_state="纯远端插件模式（已开启）"; else bridge_state="纯远端插件模式（已暂停）"; fi
+  elif [ "$cur_img" = "$LOCAL_IMAGE" ] && [ "$cur_status" = "running" ]; then
     bridge_state="已开启（全挂载运行中）"
   elif [ -n "${AGY_DIR:-}" ] && [ -d "${AGY_DIR}/home" ]; then
     bridge_state="已暂停（登录态与账本已保留）"
@@ -1921,6 +2258,16 @@ show_interactive_menu() {
     case "$choice" in
       1)
         ACTION="enable"
+        printf '  1) 完整模式（在容器内安装 agy CLI，本机直接运行，默认）\n'
+        printf '  2) 纯远端插件模式（免 agy、不重建镜像、沿用官方酒馆镜像；国内 NAS 无代理推荐）\n'
+        local mode=""
+        printf '请选择安装模式 [默认 1]: '
+        read -r mode || mode=""
+        case "$mode" in
+          1|"") REQUESTED_MODE=full ;;
+          2) REQUESTED_MODE=remote-only ;;
+          *) warn "请输入 1 或 2"; continue ;;
+        esac
         return 0
         ;;
       2)
@@ -1929,7 +2276,7 @@ show_interactive_menu() {
         ;;
       3)
         ACTION="update"
-        if [ "$DO_PULL" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
+        if [ "$DOCKER_BRIDGE_MODE" = full ] && [ "$DO_PULL" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ]; then
           printf '[agy-docker] 是否同时拉取最新官方 SillyTavern 基础镜像？[y/N]: '
           local pull_ans=""
           read -r pull_ans || true
@@ -2569,11 +2916,19 @@ main() {
     command -v docker >/dev/null 2>&1 || die "未检测到 docker 命令，请在运行 Docker 的 NAS 宿主机执行本脚本。"
     ensure_writable_docker_config
     # 菜单展示前仅做轻量无害探测，避免纯新机器想选「4) 远端运行节点」时被强制要求初始化酒馆
+    local menu_dir="$ST_DIR"
     if [ -z "$CONTAINER_NAME" ]; then
-      CONTAINER_NAME="$(docker ps -a --format '{{.Names}}' 2>/dev/null | grep -i 'sillytavern' | head -n 1 || true)"
+      local matches
+      matches="$(list_st_candidates || true)"
+      if [[ "$matches" != *$'\n'* ]]; then CONTAINER_NAME="$matches"; fi
     fi
-    if [ -z "${AGY_DIR:-}" ] && [ -n "$ST_DIR" ]; then
-      AGY_DIR="${ST_DIR}/agy-bridge"
+    if [ -z "$menu_dir" ] && [ -n "$CONTAINER_NAME" ]; then
+      menu_dir="$(docker inspect "$CONTAINER_NAME" --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null || true)"
+    fi
+    if [ -n "$menu_dir" ]; then
+      AGY_DIR="$menu_dir/agy-bridge"
+      META_FILE="$AGY_DIR/meta.env"
+      load_meta_if_exists menu
     fi
     show_interactive_menu
   fi

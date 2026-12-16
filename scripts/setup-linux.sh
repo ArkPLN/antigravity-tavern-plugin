@@ -9,6 +9,8 @@ GLOBAL_PLUGIN_DIR="$HOME/.gemini/config/plugins/$PLUGIN_ID"
 MANAGED_PLUGIN_DATA="$HOME/.gemini/antigravity/plugin_data/$PLUGIN_ID"
 CLI_PLUGIN_DATA="$HOME/.gemini/antigravity-cli/plugin_data/$PLUGIN_ID"
 EXTERNAL_REGISTRY_FILE="$MANAGED_PLUGIN_DATA/external-st-roots.txt"
+INSTALL_PROFILE="$MANAGED_PLUGIN_DATA/install-profile.json"
+CLIENT_MODE=""
 
 REPO_URL="${AGY_TAVERN_REPO_URL:-$DEFAULT_REPO_URL}"
 INSTALL_DIR="${AGY_TAVERN_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
@@ -64,6 +66,8 @@ Antigravity Tavern Linux 一键安装脚本
                               与 --mode node 组合时仅卸载 agy-tavern-node 服务与仓库。
   --pair                      配合 --mode node 使用：在当前终端打印一次性配对串 agy-node://v1/...（绝不写入日志）。
   --start                     headless 模式安装完成后立即前台启动。
+  --skip-agy                  仅安装酒馆客户端，跳过本机 agy 安装与验证，更新沿用此选择。
+  --with-agy                  恢复完整客户端安装，安装或复用本机 agy。
   --non-interactive, -y       不进行任何交互，模式默认 headless。
   -h, --help                  显示本帮助并退出。
 
@@ -140,6 +144,12 @@ parse_args() {
         fi
         shift ;;
       --start) START_NOW=1; shift ;;
+      --skip-agy|--with-agy)
+        local requested="full"
+        if [ "$1" = "--skip-agy" ]; then requested="remote-only"; fi
+        [ -z "$CLIENT_MODE" ] || [ "$CLIENT_MODE" = "$requested" ] || die "不能同时指定 --skip-agy 和 --with-agy"
+        CLIENT_MODE="$requested"
+        shift ;;
       --non-interactive|-y) NON_INTERACTIVE=1; shift ;;
       -h|--help) usage; exit 0 ;;
       --) shift; break ;;
@@ -375,8 +385,8 @@ resolve_mode() {
   local choice=""
   read -r choice || choice=""
   case "$choice" in
-    1|"") MODE="systemd" ;;
-    2) MODE="external" ;;
+    1|"") MODE="systemd"; prompt_client_mode ;;
+    2) MODE="external"; prompt_client_mode ;;
     3) MODE="toggle" ;;
     4)
       MODE="node"
@@ -503,7 +513,59 @@ find_agy() {
   return 1
 }
 
-ensure_agy() {
+resolve_client_mode() {
+  [ -z "$CLIENT_MODE" ] || return 0
+  CLIENT_MODE="full"
+  if [ -f "$INSTALL_PROFILE" ]; then
+    if ! command -v node >/dev/null 2>&1; then
+      setup_proxy
+      ensure_basic_tools
+      ensure_node
+    fi
+    CLIENT_MODE="$(node -e '
+      const profile = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+      if (profile.schemaVersion === 1 && typeof profile.clientMode === "string") console.log(profile.clientMode);
+    ' "$INSTALL_PROFILE" 2>/dev/null)" || CLIENT_MODE=""
+    case "$CLIENT_MODE" in
+      full|remote-only) ;;
+      *) die "无法读取安装偏好 $INSTALL_PROFILE，请检查文件或指定 --skip-agy / --with-agy。" ;;
+    esac
+  fi
+}
+
+prompt_client_mode() {
+  [ -z "$CLIENT_MODE" ] || return 0
+  resolve_client_mode
+  local choice="" default=1
+  if [ "$CLIENT_MODE" = "remote-only" ]; then
+    default=2
+    printf '\n  1) 本机安装/复用 agy CLI（恢复完整安装）\n'
+  else
+    printf '\n  1) 本机安装/复用 agy CLI（完整安装，默认）\n'
+  fi
+  printf '  2) 仅装酒馆控制台插件（跳过本机 agy，用于连接已部署的远端运行节点）\n'
+  printf '请选择安装方式 [回车使用 %s]: ' "$default"
+  read -r choice || die "已取消安装。"
+  case "$choice" in
+    "") ;;
+    1) CLIENT_MODE="full" ;;
+    2) CLIENT_MODE="remote-only" ;;
+    *) die "请输入 1 或 2。" ;;
+  esac
+}
+
+save_install_profile() {
+  local tmp
+  mkdir -p "$MANAGED_PLUGIN_DATA"
+  tmp="$(mktemp "$INSTALL_PROFILE.XXXXXX")"
+  if ! printf '{"schemaVersion":1,"clientMode":"%s"}\n' "$CLIENT_MODE" > "$tmp" ||
+     ! mv -fT "$tmp" "$INSTALL_PROFILE"; then
+    rm -f "$tmp"
+    die "无法保存安装偏好：$INSTALL_PROFILE"
+  fi
+}
+
+try_ensure_agy() {
   # 官方安装器默认写入 ~/.local/bin 或 ~/.agy/bin；立刻补进当前进程 PATH。
   export PATH="$HOME/.local/bin:$HOME/.agy/bin:$PATH"
   local agy_bin=""
@@ -511,23 +573,47 @@ ensure_agy() {
   if [ -z "$agy_bin" ]; then
     step "安装 Antigravity CLI (agy)"
     if ! curl -fsSL https://antigravity.google/cli/install.sh | bash; then
-      die "Antigravity CLI 安装失败，请检查网络或 --proxy 设置。"
+      warn "Antigravity CLI 安装失败，请检查网络或 --proxy 设置。"
+      return 1
     fi
     export PATH="$HOME/.local/bin:$HOME/.agy/bin:$PATH"
     agy_bin="$(find_agy || true)"
   fi
-  [ -n "$agy_bin" ] || die "安装完成后仍未找到 agy（已检查 PATH、~/.local/bin、~/.agy/bin）。"
+  if [ -z "$agy_bin" ]; then
+    warn "安装完成后仍未找到 agy（已检查 PATH、~/.local/bin、~/.agy/bin）。"
+    return 1
+  fi
   case ":$PATH:" in
     *":$(dirname "$agy_bin"):"*) ;;
     *) export PATH="$(dirname "$agy_bin"):$PATH" ;;
   esac
   # 当前 Shell 内立即验证，用户无需重开终端。
-  if ! agy --version >/dev/null 2>&1; then
-    die "agy 已找到（$agy_bin），但 agy --version 执行失败，请检查安装完整性。"
-  fi
   local version=""
-  version="$(agy --version 2>/dev/null | head -n 1 || true)"
+  if ! version="$(agy --version 2>/dev/null)"; then
+    warn "agy 已找到（$agy_bin），但 agy --version 执行失败，请检查安装完整性。"
+    return 1
+  fi
+  version="${version%%$'\n'*}"
   ok "Antigravity CLI 已就绪：${version:-$agy_bin}"
+}
+
+ensure_agy() {
+  try_ensure_agy || die "远端运行节点需要可用的本机 agy。"
+}
+
+ensure_client_agy() {
+  resolve_client_mode
+  if [ "$CLIENT_MODE" = "remote-only" ]; then return 0; fi
+  if try_ensure_agy; then return 0; fi
+  if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+    local answer=""
+    printf '是否跳过本机 agy，改为纯远端客户端模式继续安装？[y/N] '
+    read -r answer || answer=""
+    case "$answer" in
+      y|Y|yes|YES) CLIENT_MODE="remote-only"; return 0 ;;
+    esac
+  fi
+  die "本机 agy 安装或验证失败。仅连接远端节点可追加 --skip-agy。"
 }
 
 strip_path_quotes() {
@@ -550,62 +636,113 @@ strip_path_quotes() {
 
 is_sillytavern_root() {
   local dir="$1"
-  [ -d "$dir" ] || return 1
-  if [ -f "$dir/package.json" ] && grep -Eqi '"name"[[:space:]]*:[[:space:]]*"sillytavern"' "$dir/package.json"; then
+  # Check the package name before Node is installed. Ignore nested objects
+  # and quoted braces when tracking the top-level JSON keys.
+  if [[ -f "$dir/package.json" ]] && awk '
+    {
+      while (match($0, /"([^"\\]|\\.)*"|[][{}:,]/)) {
+        token = substr($0, RSTART, RLENGTH)
+        $0 = substr($0, RSTART + RLENGTH)
+        if (token == "{" || token == "[") depth++
+        else if (token == "}" || token == "]") depth--
+        else if (depth == 1 && prev == ":" && key == "\"name\"") {
+          found = (tolower(token) == "\"sillytavern\"")
+          exit
+        }
+        key = prev
+        prev = token
+      }
+    }
+    END { exit !found }
+  ' "$dir/package.json" 2>/dev/null; then
     return 0
   fi
-  if [ -f "$dir/server.js" ] && [ -d "$dir/public" ] && { [ -d "$dir/data" ] || [ -d "$dir/default" ]; }; then
-    return 0
-  fi
-  return 1
+  [[ -f "$dir/server.js" && -d "$dir/public" && ( -d "$dir/data" || -d "$dir/default" ) &&
+     ( -d "$dir/public/scripts" || -f "$dir/default/config.yaml" || -f "$dir/config.yaml" ||
+       -f "$dir/start.sh" || -d "$dir/src/endpoints" ) ]]
 }
 
 DISCOVERED_ST_DIRS=()
+ST_SCRIPT_DIR=""
+st_source="${BASH_SOURCE[0]:-}"
+if [[ -n "$st_source" && "$st_source" != /dev/* && "$st_source" != '<stdin>' && -f "$st_source" ]]; then
+  [[ "$st_source" = /* ]] || st_source="$PWD/$st_source"
+  ST_SCRIPT_DIR="$(CDPATH= cd -- "${st_source%/*}/" 2>/dev/null && pwd -P || true)"
+fi
+unset st_source
 
 add_st_candidate() {
-  local candidate="$1"
-  [ -d "$candidate" ] || return 0
-  local abs=""
-  abs="$(cd "$candidate" 2>/dev/null && pwd -P || true)"
-  [ -n "$abs" ] || return 0
-  local managed_st="$MANAGED_PLUGIN_DATA/sillytavern"
-  if [ "$abs" = "$managed_st" ] || { [ -d "$managed_st" ] && [ "$abs" -ef "$managed_st" ]; }; then return 0; fi
-  local existing=""
+  local candidate="$1" abs existing managed_st="$MANAGED_PLUGIN_DATA/sillytavern"
+  [[ -n "$candidate" ]] && is_sillytavern_root "$candidate" || return 0
+  abs="$(CDPATH= cd -- "$candidate" 2>/dev/null && pwd -P)" || return 0
+  [[ "$abs" != "$managed_st" && ! "$abs" -ef "$managed_st" ]] || return 0
   for existing in "${DISCOVERED_ST_DIRS[@]}"; do
-    if [ "$existing" = "$abs" ] || [ "$existing" -ef "$abs" ]; then return 0; fi
+    [[ "$existing" != "$abs" && ! "$existing" -ef "$abs" ]] || return 0
   done
-  if is_sillytavern_root "$abs"; then
-    DISCOVERED_ST_DIRS+=("$abs")
-  fi
+  DISCOVERED_ST_DIRS+=("$abs")
+}
+
+scan_st_children() {
+  local parent="$1" wrappers="${2:-0}" child base count=0
+  [[ -d "$parent" && ! -L "$parent" ]] || return 0
+  case "${parent##*/}" in .*|node_modules|System32|Windows) return 0 ;; esac
+  for child in "$parent"/*; do
+    base="${child##*/}"
+    [[ "$base" != .* && "$base" != node_modules && -d "$child" ]] || continue
+    (( ++count <= 80 )) || break
+    add_st_candidate "$child"
+    if [[ "$wrappers" == 1 && "${base,,}" =~ silly|tavern|launcher ]]; then
+      scan_st_children "$child"
+    fi
+  done
+}
+
+scan_st_anchor() {
+  local anchor="$1" dir="$1" level
+  [[ -n "$anchor" ]] || return 0
+  for ((level=0; level<=4; level++)); do
+    add_st_candidate "$dir"
+    [[ "$dir" != / ]] || break
+    dir="${dir%/*}"
+    dir="${dir:-/}"
+  done
+  scan_st_children "$anchor"
+}
+
+scan_st_processes() {
+  local proc comm arg proc_root="${1:-/proc}"
+  [[ -r "$proc_root" ]] || return 0
+  for proc in "$proc_root"/[0-9]*; do
+    [[ -O "$proc" && -r "$proc/cmdline" ]] || continue
+    IFS= read -r comm 2>/dev/null < "$proc/comm" || continue
+    [[ "$comm" == node || "$comm" == nodejs ]] || continue
+    while IFS= read -r -d '' arg; do
+      [[ "${arg##*/}" == server.js ]] || continue
+      if [[ "$arg" == /* ]]; then add_st_candidate "${arg%/*}/"; fi
+      add_st_candidate "$proc/cwd"
+    done 2>/dev/null < "$proc/cmdline" || true
+  done
 }
 
 discover_sillytavern_dirs() {
   DISCOVERED_ST_DIRS=()
-  local c=""
-  for c in \
-    "$PWD" \
-    "$PWD/SillyTavern" \
-    "$HOME/SillyTavern" \
-    "$HOME/sillytavern" \
-    "/opt/SillyTavern" \
-    "/opt/sillytavern" \
-    "/srv/SillyTavern" \
-    "/srv/sillytavern"; do
-    add_st_candidate "$c"
-  done
-  if [ -d "$HOME" ]; then
-    local child="" base="" lower=""
-    for child in "$HOME"/*; do
-      [ -d "$child" ] || continue
-      base="$(basename "$child")"
-      lower="$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')"
-      case "$lower" in
-        *silly*|*tavern*)
-          add_st_candidate "$child"
-          add_st_candidate "$child/SillyTavern"
-          add_st_candidate "$child/sillytavern"
-          ;;
-      esac
+  local dir enhanced=0
+  if [[ "$NON_INTERACTIVE" == 0 && -t 0 && "${AGY_TAVERN_ST_DISCOVERY:-}" != isolated ]]; then
+    enhanced=1
+  fi
+  scan_st_anchor "$PWD"
+  if (( enhanced )); then scan_st_processes; fi
+  if [[ -f "$EXTERNAL_REGISTRY_FILE" && -r "$EXTERNAL_REGISTRY_FILE" ]]; then
+    while IFS= read -r dir || [[ -n "$dir" ]]; do
+      dir="${dir%$'\r'}"
+      if [[ "$dir" == /* ]]; then add_st_candidate "$dir"; fi
+    done < "$EXTERNAL_REGISTRY_FILE"
+  fi
+  scan_st_anchor "$ST_SCRIPT_DIR"
+  scan_st_children "$HOME" 1
+  if (( enhanced )); then
+    for dir in "$HOME"/{apps,AI,tools,Downloads,projects,services} /opt /srv /var/www; do
+      scan_st_children "$dir" 1
     done
   fi
 }
@@ -661,7 +798,8 @@ resolve_external_st_root() {
 
   [ -n "$ST_ROOT" ] || die "external 模式必须提供 --st-root <dir>"
   [ -d "$ST_ROOT" ] || die "外部酒馆目录不存在：$ST_ROOT"
-  ST_ROOT="$(cd "$ST_ROOT" && pwd -P)"
+  ST_ROOT="$(CDPATH= cd -- "$ST_ROOT" && pwd -P)"
+  [[ ! "$ST_ROOT" -ef "$MANAGED_PLUGIN_DATA/sillytavern" ]] || die "不能将托管酒馆作为外部酒馆接入。"
   if ! is_sillytavern_root "$ST_ROOT"; then
     warn "该目录未检测到典型 SillyTavern 标识（package.json / server.js），将继续尝试按标准目录结构注入插件：$ST_ROOT"
   fi
@@ -677,8 +815,50 @@ record_external_st_root() {
   printf '%s\n' "$target" >> "$EXTERNAL_REGISTRY_FILE"
 }
 
+EXTERNAL_ENABLE_PLUGINS_CONSENT=""
+
+confirm_external_enable_server_plugins() {
+  local st_root="$1"
+  local cfg=""
+  EXTERNAL_ENABLE_PLUGINS_CONSENT=""
+  if [ -f "$st_root/config.yaml" ]; then
+    cfg="$st_root/config.yaml"
+  elif [ -f "$st_root/config/config.yaml" ]; then
+    cfg="$st_root/config/config.yaml"
+  else
+    EXTERNAL_ENABLE_PLUGINS_CONSENT="missing"
+    return 0
+  fi
+
+  if grep -Eq '^[[:space:]]*enableServerPlugins[[:space:]]*:[[:space:]]*true([[:space:]]|$|#)' "$cfg"; then
+    EXTERNAL_ENABLE_PLUGINS_CONSENT="already"
+    ok "已检测到现有酒馆 config.yaml 已开启 enableServerPlugins: true。"
+    return 0
+  fi
+
+  if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+    EXTERNAL_ENABLE_PLUGINS_CONSENT="noninteractive"
+    return 0
+  fi
+
+  printf '检测到现有酒馆 config.yaml 未开启 enableServerPlugins: true，是否自动备份为 config.yaml.agy-bak 并开启？[Y/n]: '
+  local ans=""
+  read -r ans || ans=""
+  case "$ans" in
+    ""|y|Y|yes|YES)
+      EXTERNAL_ENABLE_PLUGINS_CONSENT="yes"
+      info "已确认：部署完成后将自动备份 config.yaml 并开启 enableServerPlugins: true。"
+      ;;
+    *)
+      EXTERNAL_ENABLE_PLUGINS_CONSENT="no"
+      warn "已保持 config.yaml 原样不变；请手动开启 enableServerPlugins: true 后重启酒馆。"
+      ;;
+  esac
+}
+
 ensure_external_enable_server_plugins() {
   local st_root="$1"
+  local consent="${2:-${EXTERNAL_ENABLE_PLUGINS_CONSENT:-}}"
   local cfg=""
   if [ -f "$st_root/config.yaml" ]; then
     cfg="$st_root/config.yaml"
@@ -689,44 +869,53 @@ ensure_external_enable_server_plugins() {
     return 0
   fi
 
+  if [ "$consent" = "already" ]; then
+    return 0
+  fi
+  if [ "$consent" = "no" ]; then
+    return 0
+  fi
+
   if grep -Eq '^[[:space:]]*enableServerPlugins[[:space:]]*:[[:space:]]*true([[:space:]]|$|#)' "$cfg"; then
     ok "已检测到现有酒馆 config.yaml 已开启 enableServerPlugins: true。"
     return 0
   fi
 
-  if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
-    warn "检测到 config.yaml 未开启 enableServerPlugins: true，请手动改为 true 后重启酒馆。"
-    return 0
+  if [ "$consent" != "yes" ]; then
+    if [ "$consent" = "noninteractive" ] || [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+      warn "检测到 config.yaml 未开启 enableServerPlugins: true，请手动改为 true 后重启酒馆。"
+      return 0
+    fi
+    printf '检测到现有酒馆 config.yaml 未开启 enableServerPlugins: true，是否自动备份为 config.yaml.agy-bak 并开启？[Y/n]: '
+    local ans=""
+    read -r ans || ans=""
+    case "$ans" in
+      ""|y|Y|yes|YES) ;;
+      *)
+        warn "已保持 config.yaml 原样不变；请手动开启 enableServerPlugins: true 后重启酒馆。"
+        return 0
+        ;;
+    esac
   fi
 
-  printf '检测到现有酒馆 config.yaml 未开启 enableServerPlugins: true，是否自动备份为 config.yaml.agy-bak 并开启？[Y/n]: '
-  local ans=""
-  read -r ans || ans=""
-  case "$ans" in
-    ""|y|Y|yes|YES)
-      local bak="${cfg}.agy-bak"
-      cp -f "$cfg" "$bak"
-      local tmp="${cfg}.agy-tmp.$$"
-      if grep -Eq '^[[:space:]]*enableServerPlugins[[:space:]]*:' "$cfg"; then
-        awk '
-          /^[[:space:]]*enableServerPlugins[[:space:]]*:/ {
-            match($0, /^[[:space:]]*/)
-            print substr($0, 1, RLENGTH) "enableServerPlugins: true"
-            next
-          }
-          { print }
-        ' "$cfg" > "$tmp"
-      else
-        cat "$cfg" > "$tmp"
-        printf '\nenableServerPlugins: true\n' >> "$tmp"
-      fi
-      mv -f "$tmp" "$cfg"
-      ok "已备份原配置至 $bak，并开启 enableServerPlugins: true。"
-      ;;
-    *)
-      warn "已保持 config.yaml 原样不变；请手动开启 enableServerPlugins: true 后重启酒馆。"
-      ;;
-  esac
+  local bak="${cfg}.agy-bak"
+  cp -f "$cfg" "$bak"
+  local tmp="${cfg}.agy-tmp.$$"
+  if grep -Eq '^[[:space:]]*enableServerPlugins[[:space:]]*:' "$cfg"; then
+    awk '
+      /^[[:space:]]*enableServerPlugins[[:space:]]*:/ {
+        match($0, /^[[:space:]]*/)
+        print substr($0, 1, RLENGTH) "enableServerPlugins: true"
+        next
+      }
+      { print }
+    ' "$cfg" > "$tmp"
+  else
+    cat "$cfg" > "$tmp"
+    printf '\nenableServerPlugins: true\n' >> "$tmp"
+  fi
+  mv -f "$tmp" "$cfg"
+  ok "已备份原配置至 $bak，并开启 enableServerPlugins: true。"
 }
 
 ensure_repo() {
@@ -839,6 +1028,14 @@ read_live_st_port() {
   printf '%s' "${PORT:-18765}"
 }
 
+print_client_guide() {
+  if [ "$CLIENT_MODE" = "remote-only" ]; then
+    info "打开酒馆 → 控制台 → 控制中心，点击「+ 添加远端节点」，粘贴远端节点提供的 agy-node://v1/... 配对串。"
+  else
+    info "首次登录：浏览器打开上方地址 -> 进入插件控制中心点击「网页登录」完成 Google 账号授权即可开聊。"
+  fi
+}
+
 print_access_info() {
   local actual_port="${1:-${PORT:-18765}}"
   local show_host="$HOST"
@@ -854,7 +1051,7 @@ print_access_info() {
   elif [ "$HOST" = "0.0.0.0" ]; then
     info "远程/局域网访问地址：http://<服务器IP>:${actual_port}/"
   fi
-  info "首次登录：浏览器打开上方地址 -> 进入插件控制中心点击「网页登录」完成 Google 账号授权即可开聊。"
+  if [ "$MODE" != "toggle" ]; then print_client_guide; fi
 }
 
 print_managed_paths() {
@@ -876,22 +1073,15 @@ print_headless_guide() {
 启动方式（前台）：
   $INSTALL_DIR/start-tavern.sh
 
-首次网页登录：
-  1. 浏览器打开 http://$guide_host:$guide_port/
-  2. 插件已自动开启默认 ACP 模式并自动连接 API。
-  3. 点击插件控制中心的「网页登录」完成个人 Google 账号授权即可开聊。
+浏览器打开 http://$guide_host:$guide_port/
 EOF
+  print_client_guide
   print_managed_paths
 }
 
 mode_headless() {
   run_install_only
   write_start_script
-  if [ "$START_NOW" -eq 1 ]; then
-    print_managed_paths
-    step "前台启动 agy-tavern（Ctrl+C 停止）"
-    exec "$INSTALL_DIR/start-tavern.sh"
-  fi
   print_headless_guide
   ok "headless 模式安装完成"
 }
@@ -1024,22 +1214,20 @@ mode_systemd() {
 
 mode_external() {
   step "导出插件到现有酒馆：$ST_ROOT"
-  if ! ( cd "$INSTALL_DIR" && node scripts/export-st-bundle.mjs --st-root "$ST_ROOT" ); then
+  if ! ( cd "$INSTALL_DIR" && node scripts/export-st-bundle.mjs --st-root "$ST_ROOT" --quiet ); then
     die "导出插件失败，请检查上方日志。"
   fi
   record_external_st_root "$ST_ROOT"
-  ensure_external_enable_server_plugins "$ST_ROOT"
+  ensure_external_enable_server_plugins "$ST_ROOT" "$EXTERNAL_ENABLE_PLUGINS_CONSENT"
   local ext_port=""
   ext_port="$(read_external_st_port "$ST_ROOT")"
   cat <<EOF
 
 导出完成。请重启外部 SillyTavern 使插件生效：
   - 服务端插件：$ST_ROOT/plugins/agy-tavern-bridge/index.mjs
-  - 前端扩展：  $ST_ROOT/data/default-user/extensions/agy-tavern-bridge-ui
   - 酒馆访问地址：http://127.0.0.1:${ext_port}/（重启现有酒馆后打开）
-  1. 停止当前 SillyTavern 进程并重新启动；
-  2. 浏览器打开 http://127.0.0.1:${ext_port}/ 进入插件控制中心，点击「网页登录」完成个人 Google 账号授权即可开聊。
 EOF
+  print_client_guide
   ok "external 模式导出完成"
 }
 
@@ -1140,7 +1328,13 @@ mode_uninstall() {
   local st_dir=""
   for st_dir in "${ext_roots[@]}"; do
     if remove_path_if_present "$st_dir/plugins/agy-tavern-bridge"; then removed_any=1; fi
-    if remove_path_if_present "$st_dir/data/default-user/extensions/agy-tavern-bridge-ui"; then removed_any=1; fi
+    local user_ui="$st_dir/data/default-user/extensions/agy-tavern-bridge-ui"
+    local global_ui="$st_dir/public/scripts/extensions/third-party/agy-tavern-bridge-ui"
+    if [ -d "$user_ui" ] && [ -d "$global_ui" ]; then
+      warn "检测到重复 UI 副本，无法确认安装位置，请手动清理：$user_ui 和 $global_ui"
+    elif remove_path_if_present "$user_ui" || remove_path_if_present "$global_ui"; then
+      removed_any=1
+    fi
   done
   if remove_path_if_present "$EXTERNAL_REGISTRY_FILE"; then removed_any=1; fi
 
@@ -1355,7 +1549,8 @@ has_existing_remote_node() {
 }
 
 has_existing_st_bridge() {
-  if [ -d "$GLOBAL_PLUGIN_DIR" ] || [ -f "$HOME/.config/systemd/user/agy-tavern.service" ] || [ -d "$MANAGED_PLUGIN_DATA/sillytavern" ]; then
+  if [ -d "$GLOBAL_PLUGIN_DIR" ] || [ -f "$HOME/.config/systemd/user/agy-tavern.service" ] ||
+     [ -d "$MANAGED_PLUGIN_DATA/sillytavern" ] || [ -d "$CLI_PLUGIN_DATA/sillytavern" ]; then
     return 0
   fi
   if [ -s "$EXTERNAL_REGISTRY_FILE" ]; then
@@ -1365,7 +1560,8 @@ has_existing_st_bridge() {
 }
 
 mode_update() {
-  if ! has_existing_st_bridge && has_existing_remote_node; then
+  resolve_client_mode
+  if [ -z "$ST_ROOT" ] && [ "$CLIENT_MODE" != "remote-only" ] && ! has_existing_st_bridge && has_existing_remote_node; then
     info "检测到当前主机仅部署了远端运行节点（未安装 SillyTavern 桥接插件），自动切换为远端节点极速更新..."
     mode_node_update
     return 0
@@ -1381,7 +1577,6 @@ mode_update() {
 
   ensure_basic_tools
   ensure_node
-  ensure_agy
 
   step "正在检查本地版本与远程仓库最新版本..."
   local local_ver="" local_sha="" local_label="" deployed_ver=""
@@ -1481,6 +1676,7 @@ mode_update() {
     fi
   fi
 
+  ensure_client_agy
   if [ -d "$INSTALL_DIR/.git" ]; then
     step "拉取最新代码：$INSTALL_DIR"
     if ! git -C "$INSTALL_DIR" pull --ff-only; then
@@ -1494,7 +1690,9 @@ mode_update() {
   local updated_global=0
 
   # 1. Antigravity 全局插件目录（如有）
-  if [ -d "$GLOBAL_PLUGIN_DIR" ]; then
+  if [ -d "$GLOBAL_PLUGIN_DIR" ] && [ "$CLIENT_MODE" = "remote-only" ]; then
+    info "纯远端更新模式已跳过桌面插件部署，仅更新酒馆插件。"
+  elif [ -d "$GLOBAL_PLUGIN_DIR" ]; then
     step "同步 Antigravity 全局插件目录：$GLOBAL_PLUGIN_DIR"
     if ! ( cd "$INSTALL_DIR" && npm run deploy ); then
       die "npm run deploy 失败，请检查上方日志。"
@@ -1577,7 +1775,7 @@ mode_update() {
       continue
     fi
     step "同步已接入的外部酒馆：$st_dir"
-    if ! ( cd "$INSTALL_DIR" && node scripts/export-st-bundle.mjs --st-root "$st_dir" ); then
+    if ! ( cd "$INSTALL_DIR" && node scripts/export-st-bundle.mjs --st-root "$st_dir" --quiet ); then
       die "导出插件到外部酒馆失败：$st_dir"
     fi
     ok "已完成外部酒馆插件更新：$st_dir（请重启该酒馆使其生效）。"
@@ -1594,6 +1792,8 @@ mode_update() {
 
   if [ "$updated_any" -eq 0 ]; then
     warn "插件仓库已完成拉取与编译，但未检测到已部署目标；如需部署请重新运行脚本选择 1 或 2。"
+  else
+    save_install_profile
   fi
   printf '\n'
   ok "================ 插件更新成功 ================"
@@ -2505,6 +2705,7 @@ main() {
 
   if [ "$MODE" = "external" ]; then
     resolve_external_st_root
+    confirm_external_enable_server_plugins "$ST_ROOT"
   else
     resolve_standalone_port
   fi
@@ -2518,7 +2719,7 @@ main() {
   if [ -n "$PORT" ]; then info "监听：$HOST:$PORT"; else info "监听：$HOST（端口由 Launcher 自动选择）"; fi
   ensure_basic_tools
   ensure_node
-  ensure_agy
+  ensure_client_agy
   ensure_repo
   build_repo
   case "$MODE" in
@@ -2527,6 +2728,11 @@ main() {
     external) mode_external ;;
     *) die "未知模式：$MODE" ;;
   esac
+  save_install_profile
+  if [ "$MODE" = "headless" ] && [ "$START_NOW" -eq 1 ]; then
+    step "前台启动 agy-tavern（Ctrl+C 停止）"
+    exec "$INSTALL_DIR/start-tavern.sh"
+  fi
 }
 
 main "$@"

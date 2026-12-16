@@ -38,7 +38,7 @@ import {
 import { AuxPaneBridge } from './aux-pane-bridge.js';
 // 分支 A（ACP 模式）的完全独立前端：同一处静态引入只服务于 boot() 首跳调用的
 // bootAcpMode + resolveBootEngineMode，绝不把 ACP 逻辑混进安全模式的执行链路。
-import { bootAcpMode, resolveBootEngineMode } from './acp-bootstrap.js';
+import { bootAcpMode, mountServerPluginMissingNotice, probeServerPluginNotMounted, resolveBootEngineMode } from './acp-bootstrap.js';
 import {
   createConsoleModal,
   type ConsoleModalClient,
@@ -678,6 +678,14 @@ let heartbeatTimer: number | null = null;
 let autoBindStarted = false;
 let bridgeReadyInFlight: Promise<boolean> | null = null;
 let initialized = false;
+/**
+ * 页面级全局单实例保护键（挂在 `globalThis` 上）。
+ *
+ * 防止用户目录（`data/<user>/extensions`）与全局目录（`public/scripts/extensions/third-party`）
+ * 双份扩展意外并存时，两份独立模块各自拥有模块级 `initialized`，导致重复注册事件监听、
+ * 重复挂载状态栏或重复触发生成。
+ */
+const GLOBAL_UI_INIT_GUARD_KEY = Symbol.for('agy.tavern.bridge.ui.initialized.v1');
 /**
  * 已明确观测到的开关值。
  *
@@ -6687,29 +6695,45 @@ function disposeAudioKeepalive(): void {
  * - 分支 B（engineMode === 'safe'，默认）：运行原汁原味的安全模式前端。
  */
 async function bootstrap(): Promise<void> {
-  if (initialized) return;
+  const globalGuardTarget = globalThis as Record<PropertyKey, unknown>;
+  if (initialized || globalGuardTarget[GLOBAL_UI_INIT_GUARD_KEY] === true) return;
   initialized = true;
-
-  // 首跳分叉：先读引擎模式，任何失败一律安全回落 `safe`。
-  const bootMode = await resolveBootEngineMode(client);
-  if (bootMode.engineMode === 'acp') {
-    // 分支 A：全新的独立极简 ACP 前端，运行完立即 return。
-    sendTrace('boot_branch_acp');
-    // 真实酒馆冷启动时 SillyTavern.getContext() 与 #send_form 都尚未就绪：
-    // 此时开跑会让 ACP 状态栏挂错锚点、GENERATION_STARTED / CHAT_CHANGED 永远
-    // 绑不上，手势预登记随之抢跑失效。必须先等这两个就绪信号再启动。
-    // 两者都做安全兜底：超时只记录告警，绝不抛错阻断整页（原生直聊优先）。
-    try {
-      await waitForContext();
-    } catch (error) {
-      console.warn('[agy-tavern-bridge] acp wait for ST context timed out', error);
+  globalGuardTarget[GLOBAL_UI_INIT_GUARD_KEY] = true;
+  try {
+    // 首跳分叉：先读引擎模式，任何失败一律安全回落 `safe`。
+    const bootMode = await resolveBootEngineMode(client);
+    if (
+      bootMode.engineMode === 'safe' &&
+      !bootMode.acpAvailable &&
+      typeof probeServerPluginNotMounted === 'function' &&
+      (await probeServerPluginNotMounted())
+    ) {
+      sendTrace('boot_server_plugin_404');
+      try {
+        await waitForSelector('#send_form');
+      } catch {
+        // 超时回落挂载到 document.body，绝不阻塞酒馆原生使用。
+      }
+      mountServerPluginMissingNotice(document);
+      return;
     }
-    try {
-      await waitForSelector('#send_form');
-    } catch (error) {
-      console.warn('[agy-tavern-bridge] acp wait for #send_form timed out', error);
-    }
-    try {
+    if (bootMode.engineMode === 'acp') {
+      // 分支 A：全新的独立极简 ACP 前端，运行完立即 return。
+      sendTrace('boot_branch_acp');
+      // 真实酒馆冷启动时 SillyTavern.getContext() 与 #send_form 都尚未就绪：
+      // 此时开跑会让 ACP 状态栏挂错锚点、GENERATION_STARTED / CHAT_CHANGED 永远
+      // 绑不上，手势预登记随之抢跑失效。必须先等这两个就绪信号再启动。
+      // 两者都做安全兜底：超时只记录告警，绝不抛错阻断整页（原生直聊优先）。
+      try {
+        await waitForContext();
+      } catch (error) {
+        console.warn('[agy-tavern-bridge] acp wait for ST context timed out', error);
+      }
+      try {
+        await waitForSelector('#send_form');
+      } catch (error) {
+        console.warn('[agy-tavern-bridge] acp wait for #send_form timed out', error);
+      }
       // ACP 模式必须使用全新、零安全模式回调的独立 BridgeClient：
       // 严禁复用顶层挂载了 handleBackgroundLlmRejected / notifyCardTriggerCaptured 等
       // 安全模式回调的 client，彻底杜绝安全模式 !go 捕获条与状态回调串台。
@@ -6739,364 +6763,366 @@ async function bootstrap(): Promise<void> {
       window.addEventListener('pagehide', onAcpPageHide);
       window.addEventListener('beforeunload', () => handle.dispose());
       window.addEventListener('pageshow', onAcpPageShow);
-    } catch (error) {
-      console.error('[agy-tavern-bridge] acp bootstrap failed', error);
+      return;
     }
-    return;
-  }
-  // 分支 B：安全模式（原汁原味，零 ACP 混搭）。
-  sendTrace('boot_branch_safe', { acpAvailable: bootMode.acpAvailable });
+    // 分支 B：安全模式（原汁原味，零 ACP 混搭）。
+    sendTrace('boot_branch_safe', { acpAvailable: bootMode.acpAvailable });
 
-  // Launcher 的「浏览器打开 / 重新打开酒馆」会给本页附带一次性 `agy_takeover=1`：
-  // 最早期消费它（抹除 URL 参数 + 置位内存标记），保证后续手动 F5 刷新不再重复
-  // 触发接管，同时让整个启动过程都以「本页要抢主控」为最高优先级前提。
-  installExplicitTakeover();
+    // Launcher 的「浏览器打开 / 重新打开酒馆」会给本页附带一次性 `agy_takeover=1`：
+    // 最早期消费它（抹除 URL 参数 + 置位内存标记），保证后续手动 F5 刷新不再重复
+    // 触发接管，同时让整个启动过程都以「本页要抢主控」为最高优先级前提。
+    installExplicitTakeover();
 
-  // Task 18 模块 1A：先建控制器（读取已记住的保活偏好 → `armed`），
-  // 再挂载面板，保证首个 `setAudioKeepaliveState` 就是最终状态。
-  //
-  const keepalive = installAudioKeepalive();
-  window.addEventListener('pagehide', disposeAudioKeepalive);
-  window.addEventListener('beforeunload', disposeAudioKeepalive);
-  // 页面卸载期浏览器主动中止的 generate 绝不误报 /ui/turn-error（见 pageUnloading）。
-  installPageUnloadGuard();
+    // Task 18 模块 1A：先建控制器（读取已记住的保活偏好 → `armed`），
+    // 再挂载面板，保证首个 `setAudioKeepaliveState` 就是最终状态。
+    //
+    const keepalive = installAudioKeepalive();
+    window.addEventListener('pagehide', disposeAudioKeepalive);
+    window.addEventListener('beforeunload', disposeAudioKeepalive);
+    // 页面卸载期浏览器主动中止的 generate 绝不误报 /ui/turn-error（见 pageUnloading）。
+    installPageUnloadGuard();
 
-  // Step 14-Fix2：尽早安装写盘闸门（首屏配置写入之前即生效）。
-  installWriteGuard();
-  // Step 14-Fix3：加载就绪门禁尽早安装（DOM 轮询 + 10s 兜底），
-  // 拿到 ST context 后再补挂 APP_READY，确保加载期绝不误标陈旧 / 自我重载。
-  installPageReadyGate(null);
+    // Step 14-Fix2：尽早安装写盘闸门（首屏配置写入之前即生效）。
+    installWriteGuard();
+    // Step 14-Fix3：加载就绪门禁尽早安装（DOM 轮询 + 10s 兜底），
+    // 拿到 ST context 后再补挂 APP_READY，确保加载期绝不误标陈旧 / 自我重载。
+    installPageReadyGate(null);
 
-  const context = await waitForContext();
-  await waitForSelector('#send_form');
+    const context = await waitForContext();
+    await waitForSelector('#send_form');
 
-  // 补挂 APP_READY：ST 加载页真正结束的主信号。
-  installPageReadyGate(context);
+    // 补挂 APP_READY：ST 加载页真正结束的主信号。
+    installPageReadyGate(context);
 
-  auxPaneBridge.install();
-  installSendLock({
-    onCardActionCaptured: (action) => reportPendingCardActionCaptured(action),
-    onCardActionCleared: () => reportPendingCardActionCleared(),
-    /**
-     * 是否拦截 `.swipe_right` 新增并行生成（overswipe）。
-     *
-     * 只有「最后一条非 system 消息 = 开场白之后的助手楼层」且已经停在**最后一页**
-     * 时才拦截为新生成；其余全部放行酒馆原生切换：
-     * - 浏览已有并行版本（`1/3` → `2/3`）；
-     * - 浏览角色开场白的多版本（`mesIndex === 0`）；
-     * - 点击非末尾楼层。
-     */
-    shouldInterceptSwipeRight: (trigger) => {
-      const mesElement = trigger.closest?.('.mes') ?? null;
-      const rawMesId = mesElement?.getAttribute('mesid');
-      if (rawMesId === null || rawMesId === undefined) return false;
-      const mesId = Number(rawMesId);
-      if (!Number.isFinite(mesId) || mesId < 0) return false;
-      const tail = readTailSwipeState(getContext());
-      return (
-        tail.tailIsAssistant &&
-        mesId === tail.mesIndex &&
-        tail.mesIndex > 0 &&
-        tail.tailSwipeIndex >= tail.tailSwipeCount - 1
-      );
-    },
-    onAuxUserAction: (event, action, text) => {
-      // 路由红线：发送目标严格只认本页真实绑定的 `hostConversationId`，
-      // 绝不调用会回退到全局旧 `activeConversationId` 的 `currentUiConversationId()`：
-      // 空白 `+` 页必须走「一步开新档」，已有会话页必须命中本会话自身。
-      const cid = hostBound ? hostConversationId.trim() : '';
-      if (!cid) {
-        // 空白 `+` 页：只有 `send` 允许一步开新档，重抽 / 滑动 / 续写无会话可依附。
-        if (action !== 'send') {
-          toast('info', '请先点击状态栏「开启桥接」并发送首句');
+    auxPaneBridge.install();
+    installSendLock({
+      onCardActionCaptured: (action) => reportPendingCardActionCaptured(action),
+      onCardActionCleared: () => reportPendingCardActionCleared(),
+      /**
+       * 是否拦截 `.swipe_right` 新增并行生成（overswipe）。
+       *
+       * 只有「最后一条非 system 消息 = 开场白之后的助手楼层」且已经停在**最后一页**
+       * 时才拦截为新生成；其余全部放行酒馆原生切换：
+       * - 浏览已有并行版本（`1/3` → `2/3`）；
+       * - 浏览角色开场白的多版本（`mesIndex === 0`）；
+       * - 点击非末尾楼层。
+       */
+      shouldInterceptSwipeRight: (trigger) => {
+        const mesElement = trigger.closest?.('.mes') ?? null;
+        const rawMesId = mesElement?.getAttribute('mesid');
+        if (rawMesId === null || rawMesId === undefined) return false;
+        const mesId = Number(rawMesId);
+        if (!Number.isFinite(mesId) || mesId < 0) return false;
+        const tail = readTailSwipeState(getContext());
+        return (
+          tail.tailIsAssistant &&
+          mesId === tail.mesIndex &&
+          tail.mesIndex > 0 &&
+          tail.tailSwipeIndex >= tail.tailSwipeCount - 1
+        );
+      },
+      onAuxUserAction: (event, action, text) => {
+        // 路由红线：发送目标严格只认本页真实绑定的 `hostConversationId`，
+        // 绝不调用会回退到全局旧 `activeConversationId` 的 `currentUiConversationId()`：
+        // 空白 `+` 页必须走「一步开新档」，已有会话页必须命中本会话自身。
+        const cid = hostBound ? hostConversationId.trim() : '';
+        if (!cid) {
+          // 空白 `+` 页：只有 `send` 允许一步开新档，重抽 / 滑动 / 续写无会话可依附。
+          if (action !== 'send') {
+            toast('info', '请先点击状态栏「开启桥接」并发送首句');
+            return false;
+          }
+          const title =
+            currentPendingBind?.charName ||
+            readCurrentChatIdentity().characterName ||
+            'Tavern';
+          const result = auxPaneBridge.dispatchUserAction({
+            event,
+            action,
+            userText: text,
+            conversationId: cid,
+            startNewConversation: true,
+            title,
+          });
+          if (!result.dispatched && result.reason === 'turn_in_flight') {
+            toast('info', '当前回合正在生成中，请等待本轮完成');
+          }
+          if (!result.dispatched && result.reason === 'start_not_pending') {
+            // 空白 `+` 页未预约：明确引导先开启桥接，绝不静默创建未绑定对话。
+            toast('info', '请先点击状态栏「开启桥接」再发送首句');
+          }
+          // 停用模型拦截的用户提示由 onStaleModelBlocked 统一给出，此处不重复弹窗。
+          return result.dispatched;
+        }
+        if (!appEnabled) {
+          // 已有会话页但本会话尚未开启桥接：绝不发 `agy-aux-send`，也绝不占回合锁。
+          toast('info', '请先点击状态栏「开启桥接」再发送');
           return false;
         }
-        const title =
-          currentPendingBind?.charName ||
-          readCurrentChatIdentity().characterName ||
-          'Tavern';
+        if (pausedByMismatch) {
+          // 暂停态发送保护：聊天不一致已被服务端暂停时，直接引导用户先切回原
+          // 绑定聊天或重新绑定，绝不发 `agy-aux-send`、绝不占回合锁。
+          toast('warning', '当前会话因聊天不一致已暂停，请先切回原绑定聊天或重新绑定');
+          return false;
+        }
+        // 末尾助手楼层的并行 Swipe 状态随代发请求透传给壳页：服务端据此
+        // 精确识别「并行 Swipe」与 Case C（玩家已在最后一页点 `>`）。
+        const tail = readTailSwipeState(getContext());
         const result = auxPaneBridge.dispatchUserAction({
           event,
           action,
           userText: text,
           conversationId: cid,
-          startNewConversation: true,
-          title,
+          ...(tail.tailIsAssistant
+            ? { tailSwipeCount: tail.tailSwipeCount, tailSwipeIndex: tail.tailSwipeIndex }
+            : {}),
         });
         if (!result.dispatched && result.reason === 'turn_in_flight') {
           toast('info', '当前回合正在生成中，请等待本轮完成');
         }
-        if (!result.dispatched && result.reason === 'start_not_pending') {
-          // 空白 `+` 页未预约：明确引导先开启桥接，绝不静默创建未绑定对话。
-          toast('info', '请先点击状态栏「开启桥接」再发送首句');
-        }
-        // 停用模型拦截的用户提示由 onStaleModelBlocked 统一给出，此处不重复弹窗。
         return result.dispatched;
-      }
-      if (!appEnabled) {
-        // 已有会话页但本会话尚未开启桥接：绝不发 `agy-aux-send`，也绝不占回合锁。
-        toast('info', '请先点击状态栏「开启桥接」再发送');
-        return false;
-      }
-      if (pausedByMismatch) {
-        // 暂停态发送保护：聊天不一致已被服务端暂停时，直接引导用户先切回原
-        // 绑定聊天或重新绑定，绝不发 `agy-aux-send`、绝不占回合锁。
-        toast('warning', '当前会话因聊天不一致已暂停，请先切回原绑定聊天或重新绑定');
-        return false;
-      }
-      // 末尾助手楼层的并行 Swipe 状态随代发请求透传给壳页：服务端据此
-      // 精确识别「并行 Swipe」与 Case C（玩家已在最后一页点 `>`）。
-      const tail = readTailSwipeState(getContext());
-      const result = auxPaneBridge.dispatchUserAction({
-        event,
-        action,
-        userText: text,
-        conversationId: cid,
-        ...(tail.tailIsAssistant
-          ? { tailSwipeCount: tail.tailSwipeCount, tailSwipeIndex: tail.tailSwipeIndex }
-          : {}),
-      });
-      if (!result.dispatched && result.reason === 'turn_in_flight') {
-        toast('info', '当前回合正在生成中，请等待本轮完成');
-      }
-      return result.dispatched;
-    },
-  });
-  /**
-   * 「用量与控制台」弹窗（安全模式统一入口）。
-   *
-   * 危险操作一律 5 秒原地二次点击确认；官方额度只在人类手动点击时单次请求，
-   * 绝不后台轮询。
-   */
-  try {
-    consoleModal = createConsoleModal({
-      document,
-      client: client as unknown as ConsoleModalClient,
-      toast: (message: string) => toast('warning', message),
-      engineMode: 'safe',
-      lockedByEnv: describeEngineModeSwitchBlocked({ lockedByEnv: true }) !== '',
-      canRestartService: false,
-      onSwitchMode: (mode) => {
-        if (mode === 'acp') void onSwitchToAcpMode();
       },
-      onClearUsage: () => client.clearAcpUsage(),
-      onRestartService: () => client.restartService(),
     });
-    document.body.append(consoleModal.root as HTMLElement);
-  } catch {
-    // 弹窗挂载失败绝不影响状态栏主链路。
-    consoleModal = null;
-  }
-
-  bar = mountStatusBar({
-    onToggle: () => void onToggle(),
-    onBind: () => void onBind(),
-    onRestoreApi: () => void onRestoreApi(),
-    onSync: () => void onRequestSync(),
-    onToggleArmNextSession: () => void onToggleArmNextSession(),
-    // 0 模型消耗：为当前酒馆聊天创建全新干净的 AGY 会话并自动切换绑定。
-    onFreshSession: () => void onFreshSession(),
-    // 会话模型下拉菜单：选择即保存全局默认模型（新建 / 换新会话时生效）。
-    onSelectModel: (modelId) => void onSelectModel(modelId),
-    // 极简模式切换入口：确认后走 `POST /ui/engine-mode` 并整页重载进入 ACP 分支。
-    onSwitchEngineMode: (confirm) => {
-      if (confirm === true) void onSwitchToAcpMode();
-    },
-    // W4 统一入口：「控制台」开关按钮按上次记忆页签切换开合（首次默认控制中心）。
-    onOpenConsole: () => {
-      consoleModal?.toggle();
-    },
-    onWidescreen: () => void onOpenWidescreen(),
-    // Step 14-Fix：静默待机态显式接管主控。
-    onClaimLeader: () => requestLeaderClaim({ force: true, notify: true }),
-    // Task 18 模块 1A：同步调用控制器，绝不先 await（移动端手势校验）。
-    onToggleAudioKeepalive: () => {
-      keepalive.toggleFromGesture();
-    },
-  });
-  bar.setAudioKeepaliveState(keepalive.getState());
-  // 统一入口：先按首跳快照渲染一次弹窗状态，再异步刷新可用态。
-  consoleModal?.updateState({
-    engineMode: 'safe',
-    lockedByEnv: bootMode.lockedByEnv === true,
-    canRestartService: bootMode.canRestartService === true,
-  });
-  bar.setEngineModeSwitchState?.({});
-  void refreshEngineModeAvailability();
-  // 显式接管窗口内首帧绝不显示待机遮罩（抢主控由状态刷新链路立刻完成）。
-  if (!shouldSkipStandbyOverlay()) {
-    bar.setStandby(!isLeader, { deferred: leaderDeferred });
-  }
-  installLeaderClaimTriggers();
-  installLauncherReloadListener();  // Step 13D-Fix：反向归属已合并进桥接条唯一状态胶囊，不再挂载独立底栏。
-  // 首屏先把当前聊天身份记录下来，避免第一次 APP_READY 误判为「切换」。
-  lastChatIdentityKey = hasOpenChat(context)
-    ? `${currentCharacterName(context)}::${currentChatId(context)}`
-    : '';
-  bgRejectPill = mountBackgroundRejectPill(bar.root, {
-    onOpen: () => showLatestBackgroundRejectNotice(),
-    onDismiss: () => bgRejectTracker.dismiss(),
-  });
-  // 徽标挂载前若已收到拦截事件，恢复累计次数与提示。
-  if (bgRejectTracker.badgeVisible) {
-    bgRejectPill.show(
-      bgRejectTracker.rejectedCount,
-      bgRejectTracker.noticeText,
-    );
-  }
-  bar.setEnabled(false);
-  bar.setPhase('starting');
-  refreshLayerBadge();
-  // 首屏先按已保存值渲染「默认模型 + 已保存值」，再异步拉取可用模型列表；
-  // 远端不可用时静默保持现状，绝不阻断状态栏主链路。
-  syncModelSelect();
-  void loadAvailableModels();
-  refreshProfileLabel();
-
-  bindGenerationEvents(context);
-  installWelcomeDiagnostics(context);
-
-  client.on('_open', () => {
-    if (appEnabled) setPhase(generating ? 'waiting' : 'ready');
-    else setPhase('off');
-    // SSE 首连完成即可复核显式接管：命中时立刻抢主控，绝不停在待机遮罩上。
-    maybeRunExplicitTakeover('stream_open');
-  });
-  client.on('_error', () => {
-    if (appEnabled) setPhase('reconnecting');
-  });
-  client.on('HELLO', (payload, envelope) => {
-    void onHello(payload as BridgeHelloPayload, envelope);
-  });
-  client.on('STATUS_UPDATE', (payload, envelope) => {
-    const statusPayload = payload as {
-      pendingBind?: PendingBindSnapshot | null;
-      remoteLan?: boolean;
-      activeConversationId?: string;
-      boundConversationId?: string;
-      boundCharacterName?: string;
-      boundConversationTitle?: string;
-    } | null;
-    const hadPendingBind = currentPendingBind !== null;
-    if (statusPayload && 'pendingBind' in statusPayload) {
-      currentPendingBind = statusPayload.pendingBind ?? null;
-      bar?.setPendingBind(currentPendingBind);
-    }
-    // Step 4 双保险：pendingBind 刚被新建对话认领且本页签在 Aux Pane 内时，
-    // 同步本地会话 ID 并主动触发 toggleConversation 切焦点到新建对话。
-    if (
-      hadPendingBind &&
-      statusPayload &&
-      statusPayload.pendingBind === null &&
-      auxPaneBridge.isHostCapable()
-    ) {
-      const claimedCid = String(
-        statusPayload.boundConversationId ||
-          statusPayload.activeConversationId ||
-          '',
-      ).trim();
-      if (claimedCid && claimedCid !== currentUiConversationId()) {
-        adoptBoundConversationId(claimedCid);
-        handoffYieldedUntil = Date.now() + 15_000;
-        client.sendHeartbeatNow({ ...buildHeartbeatPayload(), visible: false }, 0);
-        auxPaneBridge.requestToggleConversation(claimedCid);
-      }
-    }
-    // Step 4：远程 NAS 酒馆 + 桌面端 Aux Pane 单向中继改名（零端口暴露）。
-    if (statusPayload?.remoteLan === true && auxPaneBridge.isHostCapable()) {
-      const relayCid = String(statusPayload.activeConversationId ?? '').trim();
-      const relayTitle = String(
-        statusPayload.boundConversationTitle || statusPayload.boundCharacterName || '',
-      ).trim();
-      const relayKey = `${relayCid}|${relayTitle}`;
-      if (relayCid && relayTitle && relayKey !== lastRelayedRenameKey) {
-        lastRelayedRenameKey = relayKey;
-        auxPaneBridge.requestLocalRename(relayCid, relayTitle);
-      }
-    }
-    if (statusPayload && 'contextUsage' in statusPayload) {
-      consoleModal?.updateState({
-        contextUsage: normalizeAcpContextUsage(
-          (statusPayload as { contextUsage?: unknown }).contextUsage,
-        ),
+    /**
+     * 「用量与控制台」弹窗（安全模式统一入口）。
+     *
+     * 危险操作一律 5 秒原地二次点击确认；官方额度只在人类手动点击时单次请求，
+     * 绝不后台轮询。
+     */
+    try {
+      consoleModal = createConsoleModal({
+        document,
+        client: client as unknown as ConsoleModalClient,
+        toast: (message: string) => toast('warning', message),
+        engineMode: 'safe',
+        lockedByEnv: describeEngineModeSwitchBlocked({ lockedByEnv: true }) !== '',
+        canRestartService: false,
+        onSwitchMode: (mode) => {
+          if (mode === 'acp') void onSwitchToAcpMode();
+        },
+        onClearUsage: () => client.clearAcpUsage(),
+        onRestartService: () => client.restartService(),
       });
+      document.body.append(consoleModal.root as HTMLElement);
+    } catch {
+      // 弹窗挂载失败绝不影响状态栏主链路。
+      consoleModal = null;
     }
-    if (
-      statusPayload &&
-      typeof (statusPayload as { canRestartService?: unknown }).canRestartService ===
-        'boolean'
-    ) {
-      consoleModal?.updateState({
-        canRestartService:
-          (statusPayload as { canRestartService?: boolean }).canRestartService ===
-          true,
-      });
+
+    bar = mountStatusBar({
+      onToggle: () => void onToggle(),
+      onBind: () => void onBind(),
+      onRestoreApi: () => void onRestoreApi(),
+      onSync: () => void onRequestSync(),
+      onToggleArmNextSession: () => void onToggleArmNextSession(),
+      // 0 模型消耗：为当前酒馆聊天创建全新干净的 AGY 会话并自动切换绑定。
+      onFreshSession: () => void onFreshSession(),
+      // 会话模型下拉菜单：选择即保存全局默认模型（新建 / 换新会话时生效）。
+      onSelectModel: (modelId) => void onSelectModel(modelId),
+      // 极简模式切换入口：确认后走 `POST /ui/engine-mode` 并整页重载进入 ACP 分支。
+      onSwitchEngineMode: (confirm) => {
+        if (confirm === true) void onSwitchToAcpMode();
+      },
+      // W4 统一入口：「控制台」开关按钮按上次记忆页签切换开合（首次默认控制中心）。
+      onOpenConsole: () => {
+        consoleModal?.toggle();
+      },
+      onWidescreen: () => void onOpenWidescreen(),
+      // Step 14-Fix：静默待机态显式接管主控。
+      onClaimLeader: () => requestLeaderClaim({ force: true, notify: true }),
+      // Task 18 模块 1A：同步调用控制器，绝不先 await（移动端手势校验）。
+      onToggleAudioKeepalive: () => {
+        keepalive.toggleFromGesture();
+      },
+    });
+    bar.setAudioKeepaliveState(keepalive.getState());
+    // 统一入口：先按首跳快照渲染一次弹窗状态，再异步刷新可用态。
+    consoleModal?.updateState({
+      engineMode: 'safe',
+      lockedByEnv: bootMode.lockedByEnv === true,
+      canRestartService: bootMode.canRestartService === true,
+    });
+    bar.setEngineModeSwitchState?.({});
+    void refreshEngineModeAvailability();
+    // 显式接管窗口内首帧绝不显示待机遮罩（抢主控由状态刷新链路立刻完成）。
+    if (!shouldSkipStandbyOverlay()) {
+      bar.setStandby(!isLeader, { deferred: leaderDeferred });
     }
-    onStatusUpdate(payload, envelope);
-  });
-  client.on('PREPARE_TURN', (payload, envelope) => {
-    updateLastEventId(envelope);
-    armMaximizeWaitAlert();
-    void handlePrepareTurn(payload as PrepareTurnPayload);
-  });
-  client.on('TURN_COMPLETED', (payload, envelope) => {
-    updateLastEventId(envelope);
-    clearMaximizeWaitAlert();
-    auxPaneBridge.releaseTurnLock();
-    handleTurnCompleted(payload as TurnCompletedPayload);
-  });
-  client.on('TURN_ABORTED', (payload, envelope) => {
-    updateLastEventId(envelope);
-    clearMaximizeWaitAlert();
-    auxPaneBridge.releaseTurnLock();
-    handleTurnAborted(payload as TurnAbortedPayload);
-  });
-  client.on('HOOK_ALERT', (payload, envelope) => {
-    updateLastEventId(envelope);
-    clearMaximizeWaitAlert();
-    // 缺省 / 普通异常停摆告警照常释放回合锁；「运行中 60 秒无新输出提醒」
-    // 显式带 releaseLock: false 时只提醒用户检查确认弹窗，绝不提前解锁，
-    // 否则长文卡顿期间玩家再点一次就会并发生成出第二轮。
-    if ((payload as { releaseLock?: boolean } | null)?.releaseLock !== false) {
+    installLeaderClaimTriggers();
+    installLauncherReloadListener();  // Step 13D-Fix：反向归属已合并进桥接条唯一状态胶囊，不再挂载独立底栏。
+    // 首屏先把当前聊天身份记录下来，避免第一次 APP_READY 误判为「切换」。
+    lastChatIdentityKey = hasOpenChat(context)
+      ? `${currentCharacterName(context)}::${currentChatId(context)}`
+      : '';
+    bgRejectPill = mountBackgroundRejectPill(bar.root, {
+      onOpen: () => showLatestBackgroundRejectNotice(),
+      onDismiss: () => bgRejectTracker.dismiss(),
+    });
+    // 徽标挂载前若已收到拦截事件，恢复累计次数与提示。
+    if (bgRejectTracker.badgeVisible) {
+      bgRejectPill.show(
+        bgRejectTracker.rejectedCount,
+        bgRejectTracker.noticeText,
+      );
+    }
+    bar.setEnabled(false);
+    bar.setPhase('starting');
+    refreshLayerBadge();
+    // 首屏先按已保存值渲染「默认模型 + 已保存值」，再异步拉取可用模型列表；
+    // 远端不可用时静默保持现状，绝不阻断状态栏主链路。
+    syncModelSelect();
+    void loadAvailableModels();
+    refreshProfileLabel();
+
+    bindGenerationEvents(context);
+    installWelcomeDiagnostics(context);
+
+    client.on('_open', () => {
+      if (appEnabled) setPhase(generating ? 'waiting' : 'ready');
+      else setPhase('off');
+      // SSE 首连完成即可复核显式接管：命中时立刻抢主控，绝不停在待机遮罩上。
+      maybeRunExplicitTakeover('stream_open');
+    });
+    client.on('_error', () => {
+      if (appEnabled) setPhase('reconnecting');
+    });
+    client.on('HELLO', (payload, envelope) => {
+      void onHello(payload as BridgeHelloPayload, envelope);
+    });
+    client.on('STATUS_UPDATE', (payload, envelope) => {
+      const statusPayload = payload as {
+        pendingBind?: PendingBindSnapshot | null;
+        remoteLan?: boolean;
+        activeConversationId?: string;
+        boundConversationId?: string;
+        boundCharacterName?: string;
+        boundConversationTitle?: string;
+      } | null;
+      const hadPendingBind = currentPendingBind !== null;
+      if (statusPayload && 'pendingBind' in statusPayload) {
+        currentPendingBind = statusPayload.pendingBind ?? null;
+        bar?.setPendingBind(currentPendingBind);
+      }
+      // Step 4 双保险：pendingBind 刚被新建对话认领且本页签在 Aux Pane 内时，
+      // 同步本地会话 ID 并主动触发 toggleConversation 切焦点到新建对话。
+      if (
+        hadPendingBind &&
+        statusPayload &&
+        statusPayload.pendingBind === null &&
+        auxPaneBridge.isHostCapable()
+      ) {
+        const claimedCid = String(
+          statusPayload.boundConversationId ||
+            statusPayload.activeConversationId ||
+            '',
+        ).trim();
+        if (claimedCid && claimedCid !== currentUiConversationId()) {
+          adoptBoundConversationId(claimedCid);
+          handoffYieldedUntil = Date.now() + 15_000;
+          client.sendHeartbeatNow({ ...buildHeartbeatPayload(), visible: false }, 0);
+          auxPaneBridge.requestToggleConversation(claimedCid);
+        }
+      }
+      // Step 4：远程 NAS 酒馆 + 桌面端 Aux Pane 单向中继改名（零端口暴露）。
+      if (statusPayload?.remoteLan === true && auxPaneBridge.isHostCapable()) {
+        const relayCid = String(statusPayload.activeConversationId ?? '').trim();
+        const relayTitle = String(
+          statusPayload.boundConversationTitle || statusPayload.boundCharacterName || '',
+        ).trim();
+        const relayKey = `${relayCid}|${relayTitle}`;
+        if (relayCid && relayTitle && relayKey !== lastRelayedRenameKey) {
+          lastRelayedRenameKey = relayKey;
+          auxPaneBridge.requestLocalRename(relayCid, relayTitle);
+        }
+      }
+      if (statusPayload && 'contextUsage' in statusPayload) {
+        consoleModal?.updateState({
+          contextUsage: normalizeAcpContextUsage(
+            (statusPayload as { contextUsage?: unknown }).contextUsage,
+          ),
+        });
+      }
+      if (
+        statusPayload &&
+        typeof (statusPayload as { canRestartService?: unknown }).canRestartService ===
+          'boolean'
+      ) {
+        consoleModal?.updateState({
+          canRestartService:
+            (statusPayload as { canRestartService?: boolean }).canRestartService ===
+            true,
+        });
+      }
+      onStatusUpdate(payload, envelope);
+    });
+    client.on('PREPARE_TURN', (payload, envelope) => {
+      updateLastEventId(envelope);
+      armMaximizeWaitAlert();
+      void handlePrepareTurn(payload as PrepareTurnPayload);
+    });
+    client.on('TURN_COMPLETED', (payload, envelope) => {
+      updateLastEventId(envelope);
+      clearMaximizeWaitAlert();
       auxPaneBridge.releaseTurnLock();
+      handleTurnCompleted(payload as TurnCompletedPayload);
+    });
+    client.on('TURN_ABORTED', (payload, envelope) => {
+      updateLastEventId(envelope);
+      clearMaximizeWaitAlert();
+      auxPaneBridge.releaseTurnLock();
+      handleTurnAborted(payload as TurnAbortedPayload);
+    });
+    client.on('HOOK_ALERT', (payload, envelope) => {
+      updateLastEventId(envelope);
+      clearMaximizeWaitAlert();
+      // 缺省 / 普通异常停摆告警照常释放回合锁；「运行中 60 秒无新输出提醒」
+      // 显式带 releaseLock: false 时只提醒用户检查确认弹窗，绝不提前解锁，
+      // 否则长文卡顿期间玩家再点一次就会并发生成出第二轮。
+      if ((payload as { releaseLock?: boolean } | null)?.releaseLock !== false) {
+        auxPaneBridge.releaseTurnLock();
+      }
+      const alert = payload as { message?: string } | null;
+      const msg = String(alert?.message ?? 'Hook 捕获异常中断，请检查 Antigravity 对话区');
+      bar?.setDetail(msg);
+      toast('warning', msg);
+    });
+
+    installEngineModeChangedListener();
+    client.connect({ clientId, conversationId: hostConversationId, hostBound });
+    startHeartbeat();
+
+    // Step 14-Fix2：若本页是「接管重载」后的新页（≤8s 内写入过 reclaim 键），
+    // 首轮即申请一次自动主控（固定 `onlyIfLeaderHidden: true`，仅在无存活主控
+    // 时成功；绝不强踢存活主控——含后台隐藏的主控），确保不再与旧页互相抢权
+    // 形成重载死循环。
+    if (reloadedForReclaim) {
+      startupLeaderClaimPending = false;
+      claimLeaderAfterReclaim();
+      // 兜底解冻：无论 claim 结果如何，最多 8s 后必须解除重载冻结，
+      // 根治 `reloadingForTakeover` 永久写盘冻结的风险。
+      window.setTimeout(() => {
+        if (!reloadingForTakeover) return;
+        reloadingForTakeover = false;
+        sendTrace('reclaim_freeze_released', { reason: 'watchdog' });
+      }, RECLAIM_TTL_MS);
     }
-    const alert = payload as { message?: string } | null;
-    const msg = String(alert?.message ?? 'Hook 捕获异常中断，请检查 Antigravity 对话区');
-    bar?.setDetail(msg);
-    toast('warning', msg);
-  });
 
-  installEngineModeChangedListener();
-  client.connect({ clientId, conversationId: hostConversationId, hostBound });
-  startHeartbeat();
+    // 欢迎页 / Recent Chats / 角色聊天打开完全交给 ST 原生逻辑。
+    void loadInitialUiConfig();
 
-  // Step 14-Fix2：若本页是「接管重载」后的新页（≤8s 内写入过 reclaim 键），
-  // 首轮即申请一次自动主控（固定 `onlyIfLeaderHidden: true`，仅在无存活主控
-  // 时成功；绝不强踢存活主控——含后台隐藏的主控），确保不再与旧页互相抢权
-  // 形成重载死循环。
-  if (reloadedForReclaim) {
-    startupLeaderClaimPending = false;
-    claimLeaderAfterReclaim();
-    // 兜底解冻：无论 claim 结果如何，最多 8s 后必须解除重载冻结，
-    // 根治 `reloadingForTakeover` 永久写盘冻结的风险。
-    window.setTimeout(() => {
-      if (!reloadingForTakeover) return;
-      reloadingForTakeover = false;
-      sendTrace('reclaim_freeze_released', { reason: 'watchdog' });
-    }, RECLAIM_TTL_MS);
+    // 显式接管：拿到首份 `/ui/config` 与主控快照后立刻复核一次抢主控；
+    // 若服务端此刻仍在生成（返回 deferred），保护窗口内的后续状态刷新会继续尝试。
+    if (explicitTakeoverRequested) {
+      window.setTimeout(() => maybeRunExplicitTakeover('startup_settled'), 0);
+    }
+
+    // 若 SSE 暂未送达 HELLO，也在页面稳定后做一次静默绑定检查。
+    window.setTimeout(() => void ensureBridgeBinding(), 1_500);
+  } catch (error) {
+    initialized = false;
+    delete globalGuardTarget[GLOBAL_UI_INIT_GUARD_KEY];
+    throw error;
   }
-
-  // 欢迎页 / Recent Chats / 角色聊天打开完全交给 ST 原生逻辑。
-  void loadInitialUiConfig();
-
-  // 显式接管：拿到首份 `/ui/config` 与主控快照后立刻复核一次抢主控；
-  // 若服务端此刻仍在生成（返回 deferred），保护窗口内的后续状态刷新会继续尝试。
-  if (explicitTakeoverRequested) {
-    window.setTimeout(() => maybeRunExplicitTakeover('startup_settled'), 0);
-  }
-
-  // 若 SSE 暂未送达 HELLO，也在页面稳定后做一次静默绑定检查。
-  window.setTimeout(() => void ensureBridgeBinding(), 1_500);
 }
 
 void bootstrap().catch((error) => {

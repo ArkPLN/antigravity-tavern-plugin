@@ -68,7 +68,11 @@ export interface RemoteNodeCapabilities {
   tailDispatch: boolean;
 }
 
-export type UpdateMode = 'git' | 'docker-hot' | 'docker-readonly' | 'readonly';
+export type UpdateMode = 'git' | 'docker-hot' | 'docker-readonly' | 'release-bundle' | 'readonly';
+export function isUpdateMode(value: unknown): value is UpdateMode {
+  return value === 'git' || value === 'docker-hot' || value === 'docker-readonly' ||
+    value === 'release-bundle' || value === 'readonly';
+}
 export type RuntimePlatform = 'linux' | 'win32' | 'darwin' | 'other';
 
 export interface RemoteNodeHealthResponse {
@@ -95,6 +99,9 @@ export interface RemoteNodeUpdateCheckResponse {
   ok: boolean;
   currentVersion: string;
   currentCommit: string;
+  installedVersion?: string;
+  installedCommit?: string;
+  restartRequired?: boolean;
   latestVersion: string;
   latestCommit: string;
   updateAvailable: boolean;
@@ -116,6 +123,9 @@ export interface RemoteNodeUpdateResponse {
   previousCommit: string;
   newVersion: string;
   newCommit: string;
+  installedVersion?: string;
+  installedCommit?: string;
+  restartRequired?: boolean;
   updateMode: UpdateMode;
   message?: string;
 }
@@ -140,6 +150,9 @@ export interface SystemUpdateStatusResponse {
   ok: boolean;
   currentVersion: string;
   currentCommit: string;
+  installedVersion?: string;
+  installedCommit?: string;
+  restartRequired?: boolean;
   agyVersion: string;
   agyOutdated: boolean;
   agyCliUpdateRequired: boolean;

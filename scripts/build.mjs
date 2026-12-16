@@ -279,4 +279,18 @@ if (!onlyRemoteNode) {
 }
 assertNodeOnlyImports('dist/remote-node/index.mjs');
 
+if (!onlyRemoteNode) {
+  const metadata = {
+    schemaVersion: 1,
+    version: PLUGIN_VERSION,
+    commit: PLUGIN_COMMIT,
+    updatedAt: new Date().toISOString(),
+    channel: 'release',
+  };
+  fs.writeFileSync(
+    path.join(ROOT, 'dist', 'st-server-plugin', 'build-meta.json'),
+    JSON.stringify(metadata, null, 2) + '\n',
+  );
+}
+
 log('全部构建通过。');

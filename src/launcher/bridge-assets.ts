@@ -89,6 +89,10 @@ export function syncBridgeAssets(
   if (fs.existsSync(serverSource)) {
     const target = path.join(getStBridgePluginDirFrom(stDir), 'index.mjs');
     const copied = copyIfChanged(serverSource, target);
+    const metadata = path.join(path.dirname(serverSource), 'build-meta.json');
+    if (fs.existsSync(metadata)) {
+      copyIfChanged(metadata, path.join(path.dirname(target), 'build-meta.json'));
+    }
     result.serverPlugin = { source: serverSource, target, copied };
   } else {
     result.skippedReasons.push(`缺少 Server Plugin 构建产物：${serverSource}`);

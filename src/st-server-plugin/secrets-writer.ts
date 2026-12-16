@@ -39,6 +39,7 @@ function isJsonObject(value: unknown): value is JsonObject {
 }
 
 function secretsPathOf(tavernDataDir: string): string {
+  if (!tavernDataDir.trim()) throw new Error('SillyTavern data root unavailable');
   return path.join(tavernDataDir, 'default-user', 'secrets.json');
 }
 
@@ -65,8 +66,8 @@ function readSecretsFile(secretsPath: string): SecretsFileReadResult {
     raw = fs.readFileSync(secretsPath, 'utf8');
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    // 读不到即视为不存在（含 ENOENT / 权限等）：绝不写入。
-    return { exists: code !== 'ENOENT', parseFailed: false, parsed: {} };
+    if (code !== 'ENOENT') throw new Error('secrets.json read failed, refusing to overwrite');
+    return { exists: false, parseFailed: false, parsed: {} };
   }
   try {
     const value: unknown = JSON.parse(raw);
@@ -99,7 +100,8 @@ function readCustomEntries(parsed: SecretsFile): unknown[] {
       },
     ];
   }
-  return [];
+  if (raw === undefined || raw === '') return [];
+  throw new Error('secrets.json api_key_custom has invalid format, refusing to overwrite');
 }
 
 function entryId(entry: unknown): string | null {
@@ -211,8 +213,8 @@ export function readBridgeSecretMeta(tavernDataDir: string): {
   bridgeSecretId: string | null;
   activeCustomSecretId: string | null;
 } {
-  const secretsPath = secretsPathOf(tavernDataDir);
   try {
+    const secretsPath = secretsPathOf(tavernDataDir);
     const raw = fs.readFileSync(secretsPath, 'utf8');
     const parsed: unknown = JSON.parse(raw);
     if (!isJsonObject(parsed)) {
@@ -262,12 +264,10 @@ export function restoreUserApiKey(
     return { restoredSecretId: null, removedBridgeEntry: false };
   }
 
-  const raw = parsed[CUSTOM_KEY];
-  if (!Array.isArray(raw) && !(typeof raw === 'string' && raw.length > 0)) {
+  const entries = readCustomEntries(parsed);
+  if (!entries.length) {
     return { restoredSecretId: null, removedBridgeEntry: false };
   }
-
-  const entries = readCustomEntries(parsed);
   const targetSecretId =
     typeof options.targetSecretId === 'string' && options.targetSecretId
       ? options.targetSecretId

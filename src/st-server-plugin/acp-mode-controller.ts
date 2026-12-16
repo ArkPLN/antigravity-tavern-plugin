@@ -153,11 +153,12 @@ export function normalizeEngineMode(raw: unknown): BridgeEngineMode | '' {
 }
 
 /** 读取 JSON 对象文件（缺失 / 损坏 / 非对象一律返回 null，绝不抛错）。 */
-function readJsonObject(filePath: string): Record<string, unknown> | null {
+function readJsonObject(filePath: string, createIfMissing = false): Record<string, unknown> | null {
   let raw: string;
   try {
     raw = fs.readFileSync(filePath, 'utf8');
-  } catch {
+  } catch (error) {
+    if (createIfMissing && (error as NodeJS.ErrnoException)?.code === 'ENOENT') return {};
     return null;
   }
   try {
@@ -166,6 +167,24 @@ function readJsonObject(filePath: string): Record<string, unknown> | null {
     return parsed as Record<string, unknown>;
   } catch {
     return null;
+  }
+}
+
+// 仅 ENOENT 可新建。自举与所有配置写入口共享同一读改写保护。
+export function readBridgeConfigForMerge(target: string): Record<string, unknown> | null {
+  return readJsonObject(target, true);
+}
+
+export function mergeBridgeConfig(target: string, fields: Record<string, unknown>): boolean {
+  const existing = readBridgeConfigForMerge(target);
+  if (!existing) return false;
+  // 自举期间其他进程已补齐密钥时，不允许用本轮随机值覆盖。
+  if (fields.bridgeSecret && existing.bridgeSecret && existing.bridgeSecret !== fields.bridgeSecret) return false;
+  try {
+    writeJsonAtomicSync(target, { ...existing, ...fields }, { mode: 0o600, pretty: true });
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -209,14 +228,8 @@ export function persistEngineMode(
   const next = normalizeEngineMode(mode);
   if (!dir || !next) return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  const existing = readJsonObject(target) ?? {};
-  const payload = { ...existing, engineMode: next };
-  try {
-    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
-    return true;
-  } catch {
-    return false;
-  }
+  const payload = { engineMode: next };
+  return mergeBridgeConfig(target, payload);
 }
 
 /* ------------------------------------------------------------------ *
@@ -259,14 +272,8 @@ export function persistCompatAssistantPrefill(
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir) return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  const existing = readJsonObject(target) ?? {};
-  const payload = { ...existing, [COMPAT_ASSISTANT_PREFILL_KEY]: enabled === true };
-  try {
-    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
-    return true;
-  } catch {
-    return false;
-  }
+  const payload = { [COMPAT_ASSISTANT_PREFILL_KEY]: enabled === true };
+  return mergeBridgeConfig(target, payload);
 }
 
 /* ------------------------------------------------------------------ *
@@ -648,8 +655,7 @@ export function persistAcpPreferences(
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir || !patch || typeof patch !== 'object') return false;
   const target = path.join(dir, BRIDGE_CONFIG_FILE_NAME);
-  const existing = readJsonObject(target) ?? {};
-  const payload: Record<string, unknown> = { ...existing };
+  const payload: Record<string, unknown> = {};
   if (typeof patch.compatAssistantPrefill === 'boolean') {
     payload[COMPAT_ASSISTANT_PREFILL_KEY] = patch.compatAssistantPrefill;
   }
@@ -666,12 +672,7 @@ export function persistAcpPreferences(
   if (patch.acpKeepAlive) {
     payload[ACP_KEEP_ALIVE_KEY] = normalizeAcpKeepAliveConfig(patch.acpKeepAlive);
   }
-  try {
-    writeJsonAtomicSync(target, payload, { mode: 0o600, pretty: true });
-    return true;
-  } catch {
-    return false;
-  }
+  return mergeBridgeConfig(target, payload);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1197,6 +1198,12 @@ export class AcpModeController {
       busy = false;
     }
     const result = this.nodeRouter.switchActiveNode(nodeId, { busy });
+    this.onNodeSwitchCommitted(result);
+    return result;
+  }
+
+  /** 新增并启用与显式切换都在持久化成功后调用，避免二次写盘。 */
+  onNodeSwitchCommitted(result: ReturnType<AcpNodeRouter['switchActiveNode']>): void {
     if (result.changed) {
       this.clearActiveRemoteQuotaCache();
       try {
@@ -1229,7 +1236,6 @@ export class AcpModeController {
           // 拉取失败静默降级，用户可在界面手动刷新。
         });
     }
-    return result;
   }
 
   /** 构造向后兼容的可选节点状态字段（仅在存在注册表时附带）。 */
@@ -1258,6 +1264,9 @@ export class AcpModeController {
     minIntervalMs?: number;
   }): Promise<AcpQuotaRefreshResponse> {
     if (this.nodeRouter?.isActiveRemote()) {
+      const sequence = this.modelSwitchSequence;
+      const targetId = this.nodeRouter.getActiveNodeId();
+      const stillActive = () => sequence === this.modelSwitchSequence && this.nodeRouter?.getActiveNodeId() === targetId;
       try {
         const remoteResult = await this.nodeRouter.refreshActiveRemoteQuota();
         const quota: OfficialQuotaSnapshot = remoteResult?.quota ?? {
@@ -1266,9 +1275,9 @@ export class AcpModeController {
           fetchedAt: Date.now(),
           cooldownRemainingSec: 0,
         };
-        this.remoteQuotaSnapshot = quota;
+        if (stillActive()) this.remoteQuotaSnapshot = quota;
         const refreshed = remoteResult?.refreshed === true || quota.available === true;
-        if (refreshed) {
+        if (refreshed && stillActive()) {
           this.broadcastStatus();
         }
         return {
@@ -1287,7 +1296,7 @@ export class AcpModeController {
           cooldownRemainingSec: 0,
           error: code,
         };
-        this.remoteQuotaSnapshot = failedQuota;
+        if (stillActive()) this.remoteQuotaSnapshot = failedQuota;
         return {
           ok: false,
           refreshed: false,

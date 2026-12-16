@@ -74,6 +74,7 @@ import {
   type AcpNodeTestResponse,
   type AcpRemoteNodePublicItem,
   type AcpUsageScopeResponse,
+  type BridgeReadiness,
 } from './bridge-client.js';
 import {
   allowsRemoteWebLogin,
@@ -174,13 +175,36 @@ export const CONSOLE_NODES_REMOTE_LOGIN_TEXT = '远端终端登录';
 export const CONSOLE_NODES_REMOTE_LOGIN_HINT =
   '公网明文 HTTP 不允许网页登录，请改用内置 HTTPS 自签证书、VPN 或 SSH 隧道。';
 export const CONSOLE_NODES_EMPTY_GUIDANCE =
-  '尚未配置可用运行端，请在本机安装 agy 或前往「高级设置」添加远端节点';
+  '尚未配置运行节点：这台设备可仅运行酒馆与控制台，请粘贴远端节点生成的 agy-node://v1/... 配对串。';
+export const CONSOLE_NODES_SELECT_GUIDANCE =
+  '已保存远端节点，但当前尚未启用运行节点。请前往节点列表手动选择并启用。';
+export const CONSOLE_NODES_SELECT_CTA_TEXT = '选择运行节点';
+export const CONSOLE_NODES_REMOTE_UNREACHABLE_TEXT =
+  '当前远端节点暂不可达，请检查节点服务与网络连接。';
+export const CONSOLE_NODES_SAVE_ONLY_TEXT = '仅保存';
+export const CONSOLE_NODES_SAVE_AND_ACTIVATE_TEXT = '保存并启用';
+export const CONSOLE_NODES_SAVED_ACTIVATE_BUSY_TEXT =
+  '节点已保存，当前未启用。请在本轮生成结束后手动启用。';
+export const CONSOLE_NODES_SAVED_ACTIVATE_FAILED_TEXT =
+  '节点已保存，但未能立即启用，请在节点列表手动启用。';
+export const CONSOLE_READINESS_DEGRADED_TITLE = '服务端运行环境受限';
+export const CONSOLE_MULTI_USER_UNSUPPORTED_TEXT =
+  '当前暂不支持酒馆多用户模式（multi_user_unsupported），请切回单用户配置后重试。';
 export const CONSOLE_NODES_SWITCH_BUSY_TEXT =
   '当前有对话正在生成，请等待完成后再切换节点';
 export const CONSOLE_NODES_FOOTER_NOTE =
   '手动切换节点后，各对话下一轮会在目标节点自动重建上下文（首轮前缀缓存会重算一次），原节点会话记录保持隔离。';
 export const CONSOLE_NODES_PUBLIC_HTTP_CONFIRM_TEXT = '我知晓明文公网传输风险';
 export const CONSOLE_NODES_DELETE_ARMED_TEXT = '确认删除？';
+export const CONSOLE_NODES_EXPORT_PAIRING_TEXT = '导出配对串';
+export const CONSOLE_NODES_EXPORT_PAIRING_ARMED_TEXT = '确认导出';
+export const CONSOLE_NODES_EXPORT_PAIRING_BUSY_TEXT = '导出中…';
+export const CONSOLE_NODES_EXPORT_PAIRING_COPIED_TEXT =
+  '已复制配对串（含节点密钥，请勿转发给他人）';
+export const CONSOLE_NODES_EXPORT_PAIRING_FALLBACK_HINT =
+  '当前浏览器限制自动复制，请手动复制配对串（含节点密钥，请勿转发给他人）';
+export const CONSOLE_NODES_EXPORT_PAIRING_HIDE_TEXT = '隐藏';
+export const CONSOLE_NODES_EXPORT_PAIRING_FAILED_TEXT = '导出配对串失败，请稍后重试。';
 
 /** 首次无记忆时「控制台」开关默认落点的 Tab。 */
 const DEFAULT_CONSOLE_TAB: ConsoleTab = 'control';
@@ -2109,6 +2133,7 @@ export type ConsoleModalClient = Pick<
       | 'updateAcpNode'
       | 'deleteAcpNode'
       | 'testAcpNode'
+      | 'exportAcpNodePairing'
       | 'activateAcpNode'
       | 'setAcpUsageScope'
     >
@@ -2168,6 +2193,12 @@ export interface ConsoleModalStatePatch extends AcpVersionStatus {
   remoteNodeCount?: number;
   localAgyAvailable?: boolean;
   noAvailableNodes?: boolean;
+  /** 阶段 1 后端就绪态检查快照（脱敏）。 */
+  readiness?: BridgeReadiness | null;
+  /** 是否运行在 Docker 纯远端模式。 */
+  dockerRemoteOnly?: boolean;
+  /** 服务端是否显式返回 multi_user_unsupported（HTTP 403）。 */
+  multiUserUnsupported?: boolean;
 }
 
 /** 事件绑定目标的最小形状（Fake DOM / 真实 DOM 通吃）。 */
@@ -2281,6 +2312,8 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
    * 缺省或失败时静默降级为服务端候选列表。
    */
   listPromptScopeChats?: () => Promise<Array<{ chatKey: string; label: string }>>;
+  /** 用户显式启用节点成功后触发（用于延迟绑定场景下即时绑定酒馆 API）。 */
+  onNodeActivated?: (nodeId: string) => void | Promise<void>;
 }
 
 /** 弹窗控制器句柄。 */
@@ -2289,6 +2322,8 @@ export interface ConsoleModalHandle {
   root: HTMLElement;
   /** 打开弹窗（指定 Tab 时直达该 Tab；省略时恢复上次记忆 Tab，首次默认控制中心；收边态下会先自动展开）。 */
   open(initialTab?: ConsoleTab): void;
+  /** 打开控制台并直接弹出「添加远端节点」对话框。 */
+  openAddNode(): void;
   /** 关闭弹窗（同时隐藏边缘收起标签）。 */
   close(): void;
   /** 收起到浏览器边缘（隐藏面板，只保留边缘标签）。 */
@@ -2541,7 +2576,7 @@ export function createConsoleModal(
   let activeNodeName =
     String(options.activeNodeName ?? '').trim() || (activeNodeId ? '本地节点' : '未选择节点');
   let activeNodeType: 'local' | 'remote' = options.activeNodeType === 'remote' ? 'remote' : 'local';
-  let localNodeAvailable = options.localAgyAvailable !== false;
+  let localNodeAvailable = options.localAgyAvailable !== undefined ? options.localAgyAvailable : options.noAvailableNodes !== true;
   let activeNodeAvailable =
     activeNodeId === ''
       ? false
@@ -2550,6 +2585,9 @@ export function createConsoleModal(
         : true;
   let localNodeUnavailableReason = '';
   let noAvailableNodes = options.noAvailableNodes === true;
+  let readiness: BridgeReadiness | null = options.readiness ?? null;
+  let dockerRemoteOnly = options.dockerRemoteOnly === true;
+  let multiUserUnsupported = options.multiUserUnsupported === true;
   let localAccountEmail = '';
   let remoteNodes: AcpRemoteNodePublicItem[] = [];
   let remoteNodeCountHint = Math.max(0, Math.trunc(Number(options.remoteNodeCount) || 0));
@@ -2562,6 +2600,15 @@ export function createConsoleModal(
   let nodeDeleteArmedId = '';
   let nodeDeleteArmedUntil = 0;
   let nodeDeleteConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let nodeExportPairingArmedUntil = 0;
+  let nodeExportPairingConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let nodeExportPairingButton: HTMLButtonElement | null = null;
+  let nodeDialogRevision = 0;
+  let renderedNodeDialogRevision = -1;
+  const markNodeDialogDirty = (): void => {
+    nodeDialogRevision += 1;
+  };
+  const nodeDeleteButtons = new Map<string, HTMLButtonElement>();
   let nodeDialog: {
     mode: 'add' | 'edit';
     nodeId: string;
@@ -2575,9 +2622,11 @@ export function createConsoleModal(
     tlsCaPem: string;
     tlsCaPemTouched: boolean;
     allowInsecurePublicHttp: boolean;
-    activateAfterSave: boolean;
     saving: boolean;
     testing: boolean;
+    exportingPairing: boolean;
+    exportPairingNotice: { tone: 'ok' | 'error'; text: string } | null;
+    exportedPairingFallbackUri: string;
     error: string;
     testResult: AcpNodeTestResponse | null;
   } | null = null;
@@ -3768,6 +3817,11 @@ export function createConsoleModal(
     if (typeof status.noAvailableNodes === 'boolean') {
       noAvailableNodes = status.noAvailableNodes;
     }
+    if (status.errorType === 'multi_user_unsupported') {
+      multiUserUnsupported = true;
+    } else if (status.ok === true) {
+      multiUserUnsupported = false;
+    }
     if (activeNodeType === 'local') localAccountEmail = accountLabel;
     else {
       const node = remoteNodes.find(item => item.id === activeNodeId);
@@ -4257,11 +4311,91 @@ export function createConsoleModal(
   };
 
   /** 控制中心「账号登录」卡片（零长说明、零步骤句，输入区只保留授权码一项）。 */
+  const formatReadinessReason = (reason: string): string => {
+    switch (reason) {
+      case 'storageWritable':
+      case 'storage_unwritable': return '数据目录不可写（请检查目录权限或挂载卷）';
+      case 'secretReady':
+      case 'secret_missing': return '访问密钥尚未就绪（请检查环境变量或持久化目录权限）';
+      case 'secretPersisted':
+      case 'secret_unpersisted': return '访问密钥未能持久化写入磁盘';
+      case 'stSecretsReady':
+      case 'st_secrets_unreadable': return '未能读取酒馆密钥存储状态';
+      case 'v1Ready':
+      case 'v1_not_ready': return '本地 OpenAI 兼容接口（/v1）尚未就绪';
+      case 'registryReady':
+      case 'registry_not_ready': return '远端节点注册表初始化失败';
+      case 'acpReady':
+      case 'acp_not_ready': return '本地 ACP 引擎不可用';
+      case 'noAvailableNodes':
+      case 'no_available_nodes': return '暂无可用运行节点';
+      default: return '运行组件异常（' + reason + '）';
+    }
+  };
+
+  const renderDiagnosticBanners = (): HTMLElement[] => {
+    const banners: HTMLElement[] = [];
+    if (multiUserUnsupported) {
+      const box = createNode(
+        doc,
+        'div',
+        'agy-console-diagnostic-banner is-error',
+        CONSOLE_MULTI_USER_UNSUPPORTED_TEXT,
+      );
+      box.setAttribute('role', 'alert');
+      box.dataset.agyDiagnosticBanner = 'multi-user-unsupported';
+      banners.push(box);
+    }
+    if (readiness && readiness.status === 'degraded') {
+      const reasonsText =
+        readiness.reasons.length > 0
+          ? readiness.reasons.map(formatReadinessReason).join('；')
+          : '请检查服务端数据目录权限与运行配置后重试。';
+      const box = createNode(doc, 'div', 'agy-console-diagnostic-banner is-warn');
+      box.setAttribute('role', 'status');
+      box.dataset.agyDiagnosticBanner = 'readiness-degraded';
+      box.append(
+        createNode(doc, 'strong', 'agy-console-diagnostic-title', CONSOLE_READINESS_DEGRADED_TITLE),
+        createNode(doc, 'p', 'agy-console-diagnostic-text', reasonsText),
+      );
+      banners.push(box);
+    }
+    return banners;
+  };
+
+  const openAdvancedNodesView = (): void => {
+    if (disposed) return;
+    controlSubView = 'advanced';
+    advancedGroup = 'nodes';
+    clearUpgradeArm();
+    clearNodeRestartArm();
+    if (!statusLoaded && client?.getSystemUpdateStatus) void runUpdateAction(LOCAL_NODE_ID, 'status');
+    nodesNotice = null;
+    render({ resetScroll: true });
+    if (!nodesLoaded) void loadNodes();
+  };
+
   const renderAuthCard = (): HTMLElement => {
     const card = createNode(doc, 'section', 'agy-console-card agy-console-auth-card');
     card.dataset.agyAuthCardRoot = 'true';
     authCardNode = card;
     const hasRemoteNodes = remoteNodes.length > 0 || remoteNodeCountHint > 0;
+    const isZeroNodeState =
+      !(remoteNodes.length > 0 || activeNodeAvailable === true || localNodeAvailable === true) &&
+      (noAvailableNodes || (!localNodeAvailable && !hasRemoteNodes));
+    const isUnselectedRemoteState =
+      !isZeroNodeState && (!activeNodeId || !activeNodeAvailable);
+    const activeTestResult = activeNodeId ? nodeTestResults.get(activeNodeId) : undefined;
+    const isRemoteUnreachableState =
+      !isZeroNodeState &&
+      !isUnselectedRemoteState &&
+      activeNodeType === 'remote' &&
+      Boolean(
+        (activeTestResult && (!activeTestResult.ok || !activeTestResult.reachable)) ||
+          (authStatus.ok === false &&
+            typeof authStatus.message === 'string' &&
+            /无法连接|不可达|unreachable|timeout|连接失败/i.test(authStatus.message)),
+      );
     const endpoint = remoteNodes.find(item => item.id === activeNodeId)?.endpoint;
     const loginBlocked = activeNodeType === 'remote' && (endpoint
       ? !allowsRemoteWebLogin(endpoint)
@@ -4277,18 +4411,90 @@ export function createConsoleModal(
     header.append(
       createNode(doc, 'span', 'agy-console-card-title', CONSOLE_AUTH_CARD_TITLE),
     );
-    if (hasRemoteNodes) {
+    if (hasRemoteNodes && !isZeroNodeState) {
       const activePill = createNode(
         doc,
         'span',
         'agy-console-node-active-pill',
-        '当前节点：' + (activeNodeName || '本地节点'),
+        '当前节点：' + (activeNodeName || '未选择节点'),
       );
       activePill.dataset.agyNodePill = activeNodeId;
       header.append(activePill);
     }
     const content = createNode(doc, 'div', 'agy-console-card-body agy-console-auth-body');
     content.dataset.agyAuthCard = 'true';
+
+    const nodesBtn = createButton(
+      doc,
+      'agy-console-btn agy-console-nodes-open',
+      '',
+    );
+    nodesBtn.title = '管理运行节点、服务与在线更新、引擎与兼容选项';
+    nodesBtn.dataset.agyAction = 'open-nodes-settings';
+    nodesBtn.append(createNode(doc, 'span', undefined, CONSOLE_NODES_OPEN_TEXT));
+    if (remoteNodes.length > 0) {
+      const badge = createNode(
+        doc,
+        'span',
+        'agy-console-nodes-count-badge',
+        String(availableNodeCount),
+      );
+      badge.dataset.agyNodesCount = String(availableNodeCount);
+      nodesBtn.append(badge);
+    }
+    appendUpdateDot(nodesBtn, hasAnyOutdatedAgy(), knownIds().some(id => versions.get(id)?.updateAvailable));
+    nodesBtn.addEventListener('click', () => {
+      openAdvancedNodesView();
+    });
+
+    // 状态 1：零可用节点首屏引导卡（隐藏无目标的网页登录 / 重连 / 刷新额度 / 本地升级 agy）
+    if (isZeroNodeState) {
+      const onboarding = createNode(doc, 'div', 'agy-console-onboarding-card');
+      onboarding.dataset.agyOnboardingCard = 'zero-node';
+      onboarding.append(
+        createNode(doc, 'p', 'agy-console-node-empty-guidance', CONSOLE_NODES_EMPTY_GUIDANCE),
+      );
+      const actions = createNode(doc, 'div', 'agy-console-card-actions');
+      const addNodeBtn = createButton(
+        doc,
+        'agy-console-btn is-primary agy-console-onboarding-add',
+        CONSOLE_NODES_ADD_TEXT,
+      );
+      addNodeBtn.dataset.agyAction = 'onboarding-add-node';
+      addNodeBtn.addEventListener('click', () => {
+        openNodeDialog('add');
+      });
+      actions.append(addNodeBtn, nodesBtn);
+      onboarding.append(actions);
+      content.append(onboarding);
+      card.append(header, content);
+      return card;
+    }
+
+    // 状态 2：已配置远端节点但尚未启用任何运行节点
+    if (isUnselectedRemoteState) {
+      const selectBox = createNode(doc, 'div', 'agy-console-onboarding-card');
+      selectBox.dataset.agyOnboardingCard = 'select-node';
+      selectBox.append(
+        createNode(doc, 'p', 'agy-console-node-empty-guidance', CONSOLE_NODES_SELECT_GUIDANCE),
+      );
+      const actions = createNode(doc, 'div', 'agy-console-card-actions');
+      const selectBtn = createButton(
+        doc,
+        'agy-console-btn is-primary',
+        CONSOLE_NODES_SELECT_CTA_TEXT,
+      );
+      selectBtn.dataset.agyAction = 'onboarding-select-node';
+      selectBtn.addEventListener('click', () => {
+        openAdvancedNodesView();
+      });
+      actions.append(selectBtn, nodesBtn);
+      selectBox.append(actions);
+      content.append(selectBox);
+      card.append(header, content);
+      return card;
+    }
+
     content.append(buildAccountRow());
 
     const actions = createNode(doc, 'div', 'agy-console-card-actions');
@@ -4338,40 +4544,47 @@ export function createConsoleModal(
     });
     accountQuotaRefreshButtons.push(quotaRefresh);
 
-    const nodesBtn = createButton(
-      doc,
-      'agy-console-btn agy-console-nodes-open',
-      '',
-    );
-    nodesBtn.title = '管理运行节点、服务与在线更新、引擎与兼容选项';
-    nodesBtn.dataset.agyAction = 'open-nodes-settings';
-    nodesBtn.append(createNode(doc, 'span', undefined, CONSOLE_NODES_OPEN_TEXT));
-    if (remoteNodes.length > 0) {
-      const badge = createNode(
-        doc,
-        'span',
-        'agy-console-nodes-count-badge',
-        String(availableNodeCount),
-      );
-      badge.dataset.agyNodesCount = String(availableNodeCount);
-      nodesBtn.append(badge);
-    }
-    appendUpdateDot(nodesBtn, hasAnyOutdatedAgy(), knownIds().some(id => versions.get(id)?.updateAvailable));
-    nodesBtn.addEventListener('click', () => {
-      if (disposed) return;
-      controlSubView = 'advanced';
-      advancedGroup = 'nodes';
-      clearUpgradeArm();
-      clearNodeRestartArm();
-      if (!statusLoaded && client?.getSystemUpdateStatus) void runUpdateAction(LOCAL_NODE_ID, 'status');
-      nodesNotice = null;
-      render({ resetScroll: true });
-      if (!nodesLoaded) void loadNodes();
-    });
-
     actions.append(start, reconnect, quotaRefresh, nodesBtn);
     content.append(actions);
-    if (activeNodeId && outdated(activeNodeId)) {
+
+    // 状态 3：已选远端节点但当前不可达 -> 给出错误诊断 + 重试 / 手动切换
+    if (isRemoteUnreachableState) {
+      const unreachableBox = createNode(doc, 'div', 'agy-console-diagnostic-banner is-error');
+      unreachableBox.dataset.agyOnboardingCard = 'remote-unreachable';
+      const detail =
+        activeTestResult?.error ||
+        authStatus.message ||
+        CONSOLE_NODES_REMOTE_UNREACHABLE_TEXT;
+      unreachableBox.append(
+        createNode(doc, 'p', 'agy-console-diagnostic-text', detail),
+      );
+      const retryActions = createNode(doc, 'div', 'agy-console-card-actions');
+      const retryBtn = createButton(
+        doc,
+        'agy-console-btn',
+        nodeTestBusyIds.has(activeNodeId) ? '重试中…' : '重试',
+      );
+      retryBtn.dataset.agyAction = 'remote-retry';
+      retryBtn.disabled = nodeTestBusyIds.has(activeNodeId);
+      retryBtn.addEventListener('click', () => {
+        void handleTestNodeById(activeNodeId);
+        void loadAuthStatus();
+      });
+      const switchBtn = createButton(doc, 'agy-console-btn', '手动切换');
+      switchBtn.dataset.agyAction = 'remote-switch';
+      switchBtn.addEventListener('click', () => {
+        openAdvancedNodesView();
+      });
+      retryActions.append(retryBtn, switchBtn);
+      unreachableBox.append(retryActions);
+      content.append(unreachableBox);
+    }
+
+    if (
+      activeNodeId &&
+      outdated(activeNodeId) &&
+      !(activeNodeId === LOCAL_NODE_ID && (isLocalRemoteOnly() || !localNodeAvailable))
+    ) {
       const repair = createNode(doc, 'div', 'agy-update-banner',
         '官方 agy CLI 版本可能已过期或与服务端不兼容，请升级后重试。');
       repair.append(upgradeButton(activeNodeId, true));
@@ -4392,16 +4605,6 @@ export function createConsoleModal(
       }
     }
 
-    if (noAvailableNodes) {
-      const emptyGuide = createNode(
-        doc,
-        'p',
-        'agy-console-node-empty-guidance',
-        CONSOLE_NODES_EMPTY_GUIDANCE,
-      );
-      content.append(emptyGuide);
-    }
-
     if (!loginBlocked && isAuthRunning()) content.append(buildAuthWizard());
     const notice = buildAuthNotice();
     if (notice) content.append(notice);
@@ -4415,7 +4618,7 @@ export function createConsoleModal(
     try {
       const result = await client.getAcpAuthStatus();
       if (disposed) return;
-      if (result.ok !== true && result.state === 'idle' && !result.message) return;
+      if (result.ok !== true && result.state === 'idle' && !result.message && !result.errorType) return;
       if (result.ok === true && authNotice?.tone === 'error') {
         authNotice = null;
       }
@@ -6944,6 +7147,75 @@ export function createConsoleModal(
     }
   };
 
+  const clearNodeExportPairingArm = (): void => {
+    nodeExportPairingArmedUntil = 0;
+    if (nodeExportPairingConfirmTimer !== null) {
+      clearTimeout(nodeExportPairingConfirmTimer);
+      nodeExportPairingConfirmTimer = null;
+    }
+  };
+
+  /** 只原地更新「导出配对串」按钮文案与确认态，绝不重建弹窗 DOM（避免闪烁与吞点击）。 */
+  const paintNodeExportPairingButton = (): void => {
+    const current = now();
+    if (nodeExportPairingArmedUntil > 0 && current >= nodeExportPairingArmedUntil) {
+      clearNodeExportPairingArm();
+    }
+    const dialog = nodeDialog;
+    if (nodeExportPairingButton && dialog && dialog.mode === 'edit' && dialog.nodeId) {
+      const exportArmed = !dialog.exportingPairing && nodeExportPairingArmedUntil > current;
+      const exportRemainSec = exportArmed
+        ? Math.max(1, Math.ceil((nodeExportPairingArmedUntil - current) / 1000))
+        : 0;
+      nodeExportPairingButton.textContent = dialog.exportingPairing
+        ? CONSOLE_NODES_EXPORT_PAIRING_BUSY_TEXT
+        : exportArmed
+          ? CONSOLE_NODES_EXPORT_PAIRING_ARMED_TEXT + '(' + String(exportRemainSec) + 's)'
+          : CONSOLE_NODES_EXPORT_PAIRING_TEXT;
+      nodeExportPairingButton.dataset.armed = exportArmed ? 'true' : 'false';
+      nodeExportPairingButton.className =
+        'agy-console-btn agy-console-node-pairing-export-btn' + (exportArmed ? ' is-armed' : '');
+      nodeExportPairingButton.disabled = dialog.exportingPairing || dialog.saving;
+    }
+    scheduleNodeExportPairingTick();
+  };
+
+  const scheduleNodeExportPairingTick = (): void => {
+    if (nodeExportPairingConfirmTimer !== null) {
+      clearTimeout(nodeExportPairingConfirmTimer);
+      nodeExportPairingConfirmTimer = null;
+    }
+    if (disposed || !nodeDialog || nodeExportPairingArmedUntil === 0) return;
+    if (now() >= nodeExportPairingArmedUntil) {
+      clearNodeExportPairingArm();
+      return;
+    }
+    nodeExportPairingConfirmTimer = setTimeout(() => {
+      nodeExportPairingConfirmTimer = null;
+      if (disposed) return;
+      paintNodeExportPairingButton();
+    }, 250);
+  };
+
+  /** 只原地更新「删除远端节点」按钮文案与确认态，绝不重建列表 DOM（避免闪烁与吞点击）。 */
+  const paintNodeDeleteButtons = (): void => {
+    const current = now();
+    if (nodeDeleteArmedId && current >= nodeDeleteArmedUntil) {
+      clearNodeDeleteArm();
+    }
+    for (const [id, button] of nodeDeleteButtons) {
+      const armed = nodeDeleteArmedId === id && nodeDeleteArmedUntil > current;
+      const remainSec = armed
+        ? Math.max(1, Math.ceil((nodeDeleteArmedUntil - current) / 1000))
+        : 0;
+      button.textContent = armed
+        ? CONSOLE_NODES_DELETE_ARMED_TEXT + '(' + String(remainSec) + 's)'
+        : '删除';
+      button.dataset.armed = armed ? 'true' : 'false';
+    }
+    scheduleNodeDeleteTick();
+  };
+
   const scheduleNodeDeleteTick = (): void => {
     if (nodeDeleteConfirmTimer !== null) {
       clearTimeout(nodeDeleteConfirmTimer);
@@ -6952,17 +7224,12 @@ export function createConsoleModal(
     if (disposed || !nodeDeleteArmedId || nodeDeleteArmedUntil === 0) return;
     if (now() >= nodeDeleteArmedUntil) {
       clearNodeDeleteArm();
-      if (opened && activeTab === 'control' && controlSubView === 'advanced') render();
       return;
     }
     nodeDeleteConfirmTimer = setTimeout(() => {
       nodeDeleteConfirmTimer = null;
       if (disposed) return;
-      if (now() >= nodeDeleteArmedUntil) {
-        clearNodeDeleteArm();
-      }
-      if (opened && activeTab === 'control' && controlSubView === 'advanced') render();
-      scheduleNodeDeleteTick();
+      paintNodeDeleteButtons();
     }, 250);
   };
 
@@ -7021,7 +7288,10 @@ export function createConsoleModal(
       const response = await client.getAcpNodes();
       if (disposed) return;
       if (response.ok) {
+        multiUserUnsupported = false;
         applyNodesState(response);
+      } else if (response.errorType === 'multi_user_unsupported') {
+        multiUserUnsupported = true;
       }
     } catch {
       // 节点列表拉取失败静默保留既有状态。
@@ -7140,6 +7410,8 @@ export function createConsoleModal(
       activeNodeId = res.activeNodeId || nodeId;
       activeNodeName = res.activeNodeName || displayName;
       activeNodeType = res.activeNodeType === 'remote' ? 'remote' : 'local';
+      activeNodeAvailable = true;
+      noAvailableNodes = false;
       // 切换活跃节点后清空上一节点的过期额度显示，待用户按需手动刷新。
       quota = null;
       const msg =
@@ -7148,6 +7420,11 @@ export function createConsoleModal(
         '，下一轮将在目标节点重建上下文（首轮前缀缓存会重算一次）';
       nodesNotice = { tone: 'ok', text: msg };
       toast(msg);
+      try {
+        void options.onNodeActivated?.(activeNodeId);
+      } catch {
+        // 回调异常不影响节点激活成功态。
+      }
       void loadAuthStatus();
       if (dashboard) void loadUsage(period);
     } catch {
@@ -7166,8 +7443,7 @@ export function createConsoleModal(
     if (nodeDeleteArmedId !== nodeId || current >= nodeDeleteArmedUntil) {
       nodeDeleteArmedId = nodeId;
       nodeDeleteArmedUntil = current + CONSOLE_CONFIRM_WINDOW_MS;
-      scheduleNodeDeleteTick();
-      render();
+      paintNodeDeleteButtons();
       return;
     }
     clearNodeDeleteArm();
@@ -7261,6 +7537,7 @@ export function createConsoleModal(
   const openNodeDialog = (mode: 'add' | 'edit', item?: AcpRemoteNodePublicItem): void => {
     if (disposed) return;
     clearNodeDeleteArm();
+    clearNodeExportPairingArm();
     nodeDialog = {
       mode,
       nodeId: mode === 'edit' && item ? item.id : '',
@@ -7274,14 +7551,101 @@ export function createConsoleModal(
       tlsCaPem: '',
       tlsCaPemTouched: false,
       allowInsecurePublicHttp: mode === 'edit' && item?.allowInsecurePublicHttp === true,
-      activateAfterSave:
-        mode === 'add' && (noAvailableNodes || !activeNodeAvailable || !activeNodeId),
       saving: false,
       testing: false,
+      exportingPairing: false,
+      exportPairingNotice: null,
+      exportedPairingFallbackUri: '',
       error: '',
       testResult: null,
     };
+    markNodeDialogDirty();
     render();
+  };
+
+  const handleExportNodePairing = async (): Promise<void> => {
+    if (
+      disposed ||
+      !nodeDialog ||
+      nodeDialog.mode !== 'edit' ||
+      !nodeDialog.nodeId ||
+      nodeDialog.exportingPairing ||
+      nodeDialog.saving
+    ) {
+      return;
+    }
+    const currentNow = now();
+    if (nodeExportPairingArmedUntil <= currentNow) {
+      nodeExportPairingArmedUntil = currentNow + 5000;
+      paintNodeExportPairingButton();
+      return;
+    }
+    clearNodeExportPairingArm();
+    if (!client?.exportAcpNodePairing) {
+      nodeDialog.exportPairingNotice = {
+        tone: 'error',
+        text: CONSOLE_NODES_EXPORT_PAIRING_FAILED_TEXT,
+      };
+      markNodeDialogDirty();
+      render();
+      return;
+    }
+    const targetNodeId = nodeDialog.nodeId;
+    nodeDialog.exportingPairing = true;
+    nodeDialog.exportPairingNotice = null;
+    nodeDialog.exportedPairingFallbackUri = '';
+    markNodeDialogDirty();
+    render();
+    try {
+      const res = await client.exportAcpNodePairing(targetNodeId);
+      if (disposed || !nodeDialog || nodeDialog.mode !== 'edit' || nodeDialog.nodeId !== targetNodeId) {
+        return;
+      }
+      nodeDialog.exportingPairing = false;
+      if (!res?.ok || !res.pairingUri) {
+        nodeDialog.exportPairingNotice = {
+          tone: 'error',
+          text: res?.error || CONSOLE_NODES_EXPORT_PAIRING_FAILED_TEXT,
+        };
+        markNodeDialogDirty();
+        render();
+        return;
+      }
+      const copied = await copyTextSafe(res.pairingUri);
+      if (disposed || !nodeDialog || nodeDialog.mode !== 'edit' || nodeDialog.nodeId !== targetNodeId) {
+        return;
+      }
+      if (copied) {
+        nodeDialog.exportedPairingFallbackUri = '';
+        nodeDialog.exportPairingNotice = {
+          tone: 'ok',
+          text: CONSOLE_NODES_EXPORT_PAIRING_COPIED_TEXT,
+        };
+        toast(CONSOLE_NODES_EXPORT_PAIRING_COPIED_TEXT);
+        markNodeDialogDirty();
+        render();
+      } else {
+        nodeDialog.exportedPairingFallbackUri = res.pairingUri;
+        nodeDialog.exportPairingNotice = {
+          tone: 'ok',
+          text: CONSOLE_NODES_EXPORT_PAIRING_FALLBACK_HINT,
+        };
+        markNodeDialogDirty();
+        render();
+      }
+    } catch {
+      if (disposed || !nodeDialog || nodeDialog.mode !== 'edit' || nodeDialog.nodeId !== targetNodeId) {
+        return;
+      }
+      nodeDialog.exportingPairing = false;
+      nodeDialog.exportedPairingFallbackUri = '';
+      nodeDialog.exportPairingNotice = {
+        tone: 'error',
+        text: CONSOLE_NODES_EXPORT_PAIRING_FAILED_TEXT,
+      };
+      markNodeDialogDirty();
+      render();
+    }
   };
 
   const testNodeDialogDraft = async (): Promise<void> => {
@@ -7290,24 +7654,28 @@ export function createConsoleModal(
     if (!security.ok) {
       nodeDialog.error = security.message;
       nodeDialog.testResult = null;
+      markNodeDialogDirty();
       render();
       return;
     }
     if (security.requiresInsecureConfirm && !nodeDialog.allowInsecurePublicHttp) {
       nodeDialog.error = '公网明文 HTTP 地址存在泄露风险，请先勾选风险确认后再测试。';
       nodeDialog.testResult = null;
+      markNodeDialogDirty();
       render();
       return;
     }
     if (nodeDialog.mode === 'add' && !nodeDialog.secret.trim()) {
       nodeDialog.error = '请先填写访问密钥后再测试连接。';
       nodeDialog.testResult = null;
+      markNodeDialogDirty();
       render();
       return;
     }
     nodeDialog.testing = true;
     nodeDialog.error = '';
     nodeDialog.testResult = null;
+    markNodeDialogDirty();
     render();
     try {
       const payload: AcpNodeTestPayload = {
@@ -7331,82 +7699,160 @@ export function createConsoleModal(
         };
       }
     } finally {
-      if (nodeDialog) nodeDialog.testing = false;
+      if (nodeDialog) {
+        nodeDialog.testing = false;
+        markNodeDialogDirty();
+      }
       if (!disposed && opened) render();
     }
   };
 
-  const saveNodeDialog = async (): Promise<void> => {
+  const saveNodeDialog = async (activateAfter = false): Promise<void> => {
     if (disposed || !nodeDialog || nodeDialog.saving) return;
     const name = nodeDialog.name.trim();
     if (!name || name.length > 48) {
       nodeDialog.error = '节点名称需为 1~48 个字符。';
+      markNodeDialogDirty();
       render();
       return;
     }
     const security = classifyEndpointSecurity(nodeDialog.endpoint);
     if (!security.ok) {
       nodeDialog.error = security.message;
+      markNodeDialogDirty();
       render();
       return;
     }
     if (security.requiresInsecureConfirm && !nodeDialog.allowInsecurePublicHttp) {
       nodeDialog.error = '请先勾选「' + CONSOLE_NODES_PUBLIC_HTTP_CONFIRM_TEXT + '」后再保存。';
+      markNodeDialogDirty();
       render();
       return;
     }
     const secret = nodeDialog.secret.trim();
     if (nodeDialog.mode === 'add' && !secret) {
       nodeDialog.error = '新增远端节点必须填写访问密钥。';
+      markNodeDialogDirty();
       render();
       return;
     }
+    const savedMode = nodeDialog.mode;
+    const editedId = savedMode === 'edit' ? nodeDialog.nodeId : null;
+    const prevNodeIds = new Set(remoteNodes.map((item) => item.id));
     nodeDialog.saving = true;
     nodeDialog.error = '';
+    markNodeDialogDirty();
     render();
     try {
       const trimmedCaPem = nodeDialog.tlsCaPem.trim();
+      // 红线：新增请求绝不隐式带 `activate: true`；启用必须走严格两步串行调用。
       const payload: AcpNodeMutatePayload = {
         name,
-        ...(nodeDialog.note.trim() || nodeDialog.mode === 'edit' ? { note: nodeDialog.note.trim() } : {}),
+        ...(nodeDialog.note.trim() || savedMode === 'edit' ? { note: nodeDialog.note.trim() } : {}),
         endpoint: security.normalizedUrl,
         ...(secret ? { secret } : {}),
         ...(nodeDialog.tlsCaPath.trim()
           ? { tlsCaPath: nodeDialog.tlsCaPath.trim() }
-          : nodeDialog.mode === 'edit'
+          : savedMode === 'edit'
             ? { tlsCaPath: '' }
             : {}),
         ...(trimmedCaPem
           ? { tlsCaPem: trimmedCaPem }
-          : nodeDialog.mode === 'edit' && nodeDialog.tlsCaPemTouched
+          : savedMode === 'edit' && nodeDialog.tlsCaPemTouched
             ? { tlsCaPem: null }
             : {}),
         allowInsecurePublicHttp: security.requiresInsecureConfirm
           ? nodeDialog.allowInsecurePublicHttp
           : false,
-        ...(nodeDialog.mode === 'add' && nodeDialog.activateAfterSave ? { activate: true } : {}),
       };
       const res =
-        nodeDialog.mode === 'edit' && nodeDialog.nodeId
-          ? await client?.updateAcpNode?.(nodeDialog.nodeId, payload)
+        savedMode === 'edit' && editedId
+          ? await client?.updateAcpNode?.(editedId, payload)
           : await client?.addAcpNode?.(payload);
       if (disposed) return;
       if (!res || !res.ok) {
         if (nodeDialog) {
           nodeDialog.saving = false;
           nodeDialog.error = res?.error || '保存远端节点失败。';
+          markNodeDialogDirty();
         }
         render();
         return;
       }
-      const editedId = nodeDialog?.mode === 'edit' ? nodeDialog.nodeId : null;
       applyNodesState(res);
       if (editedId) {
         notices.delete(editedId);
         nodeTestResults.delete(editedId);
         versions.delete(editedId);
       }
-      const savedMode = nodeDialog?.mode;
+
+      // 两步串行：仅当用户明确点击「保存并启用」时，在新增成功后再串行调用激活接口。
+      if (savedMode === 'add' && activateAfter) {
+        const returnedId = typeof res.node?.id === 'string' ? res.node.id.trim() : '';
+        const savedNodeId = returnedId || (
+          remoteNodes.find((item) => !prevNodeIds.has(item.id)) ??
+          remoteNodes.find(
+            (item) => item.endpoint === security.normalizedUrl && item.name === name,
+          ) ??
+          remoteNodes[remoteNodes.length - 1]
+        )?.id || '';
+        // 先关闭对话框，避免第二步失败时用户误点再次保存造成重复创建节点。
+        clearNodeExportPairingArm();
+        nodeDialog = null;
+        if (!savedNodeId || !client?.activateAcpNode) {
+          nodesNotice = { tone: 'error', text: CONSOLE_NODES_SAVED_ACTIVATE_FAILED_TEXT };
+          toast(CONSOLE_NODES_SAVED_ACTIVATE_FAILED_TEXT);
+          render();
+          return;
+        }
+        try {
+          const actRes = await client.activateAcpNode(savedNodeId);
+          if (disposed) return;
+          if (actRes.busy || actRes.errorCode === 'REMOTE_NODE_SWITCH_BUSY') {
+            nodesNotice = { tone: 'error', text: CONSOLE_NODES_SAVED_ACTIVATE_BUSY_TEXT };
+            toast(CONSOLE_NODES_SAVED_ACTIVATE_BUSY_TEXT);
+            render();
+            return;
+          }
+          if (!actRes.ok) {
+            const failMsg = actRes.error
+              ? '节点已保存，但未能立即启用：' + actRes.error
+              : CONSOLE_NODES_SAVED_ACTIVATE_FAILED_TEXT;
+            nodesNotice = { tone: 'error', text: failMsg };
+            toast(failMsg);
+            render();
+            return;
+          }
+          resetNodeLogin();
+          activeNodeId = actRes.activeNodeId || savedNodeId;
+          activeNodeName = actRes.activeNodeName || res.node?.name || name;
+          activeNodeType = actRes.activeNodeType === 'remote' ? 'remote' : 'local';
+          activeNodeAvailable = true;
+          noAvailableNodes = false;
+          quota = null;
+          const okMsg = '已添加并启用远端节点 ' + activeNodeName + '。';
+          nodesNotice = { tone: 'ok', text: okMsg };
+          toast(okMsg);
+          try {
+            void options.onNodeActivated?.(activeNodeId);
+          } catch {
+            // 回调异常不影响启用成功态。
+          }
+          void loadAuthStatus();
+          if (dashboard) void loadUsage(period);
+          render();
+          return;
+        } catch {
+          if (!disposed) {
+            nodesNotice = { tone: 'error', text: CONSOLE_NODES_SAVED_ACTIVATE_FAILED_TEXT };
+            toast(CONSOLE_NODES_SAVED_ACTIVATE_FAILED_TEXT);
+            render();
+          }
+          return;
+        }
+      }
+
+      clearNodeExportPairingArm();
       nodeDialog = null;
       nodesNotice = {
         tone: 'ok',
@@ -7417,6 +7863,7 @@ export function createConsoleModal(
       if (!disposed && nodeDialog) {
         nodeDialog.saving = false;
         nodeDialog.error = '保存远端节点失败，请稍后重试。';
+        markNodeDialogDirty();
         render();
       }
     }
@@ -7444,11 +7891,42 @@ export function createConsoleModal(
 
     // 0. 粘贴一键配对串
     const pairingBox = createNode(doc, 'div', 'agy-console-node-pairing-box');
-    const pairingLabel = createNode(doc, 'label', 'agy-console-node-field');
-    pairingLabel.append(
-      createNode(doc, 'span', 'agy-console-prompt-dialog-text', '粘贴一键配对串'),
+    const pairingHead = createNode(doc, 'div', 'agy-console-node-pairing-head');
+    const pairingTitleLabel = createNode(
+      doc,
+      'label',
+      'agy-console-prompt-dialog-text',
+      '粘贴一键配对串',
     );
+    pairingTitleLabel.htmlFor = 'agy-console-node-pairing-input';
+    pairingHead.append(pairingTitleLabel);
+    if (dialog.mode === 'edit' && dialog.nodeId) {
+      const currentNow = now();
+      const exportArmed = !dialog.exportingPairing && nodeExportPairingArmedUntil > currentNow;
+      const exportRemainSec = exportArmed
+        ? Math.max(1, Math.ceil((nodeExportPairingArmedUntil - currentNow) / 1000))
+        : 0;
+      const exportBtnText = dialog.exportingPairing
+        ? CONSOLE_NODES_EXPORT_PAIRING_BUSY_TEXT
+        : exportArmed
+          ? CONSOLE_NODES_EXPORT_PAIRING_ARMED_TEXT + '(' + String(exportRemainSec) + 's)'
+          : CONSOLE_NODES_EXPORT_PAIRING_TEXT;
+      const exportBtn = createButton(
+        doc,
+        'agy-console-btn agy-console-node-pairing-export-btn' + (exportArmed ? ' is-armed' : ''),
+        exportBtnText,
+      );
+      exportBtn.dataset.agyAction = 'node-dialog-export-pairing';
+      exportBtn.dataset.armed = exportArmed ? 'true' : 'false';
+      exportBtn.disabled = dialog.exportingPairing || dialog.saving;
+      exportBtn.addEventListener('click', () => {
+        void handleExportNodePairing();
+      });
+      nodeExportPairingButton = exportBtn;
+      pairingHead.append(exportBtn);
+    }
     const pairingInput = createNode(doc, 'input', 'agy-console-prompt-dialog-input');
+    pairingInput.id = 'agy-console-node-pairing-input';
     pairingInput.type = 'text';
     pairingInput.placeholder = '粘贴节点一键配对串（agy-node://v1/...），自动填充配置并测试连接';
     pairingInput.value = dialog.pairingUri;
@@ -7524,8 +8002,61 @@ export function createConsoleModal(
     pairingInput.addEventListener('input', () => {
       applyPairingUri(pairingInput.value);
     });
-    pairingLabel.append(pairingInput);
-    pairingBox.append(pairingLabel, pairingErrEl, caBadgeRow);
+    pairingBox.append(pairingHead, pairingInput, pairingErrEl, caBadgeRow);
+    if (dialog.exportPairingNotice) {
+      const exportNoticeEl = createNode(
+        doc,
+        'div',
+        'agy-console-node-pairing-export-notice ' +
+          (dialog.exportPairingNotice.tone === 'ok' ? 'is-ok' : 'is-error'),
+        dialog.exportPairingNotice.text,
+      );
+      exportNoticeEl.dataset.agyNodePairingExportNotice = 'true';
+      exportNoticeEl.setAttribute('aria-live', 'polite');
+      pairingBox.append(exportNoticeEl);
+    }
+    if (dialog.mode === 'edit' && dialog.exportedPairingFallbackUri) {
+      const fallbackRow = createNode(doc, 'div', 'agy-console-node-pairing-export-fallback');
+      const fallbackInput = createNode(
+        doc,
+        'input',
+        'agy-console-prompt-dialog-input agy-console-node-pairing-export-input',
+      );
+      fallbackInput.type = 'text';
+      fallbackInput.readOnly = true;
+      fallbackInput.setAttribute('readonly', 'true');
+      fallbackInput.autocomplete = 'off';
+      fallbackInput.spellcheck = false;
+      fallbackInput.value = dialog.exportedPairingFallbackUri;
+      fallbackInput.dataset.agyNodeExportedPairing = 'true';
+      fallbackInput.addEventListener('focus', () => {
+        try {
+          fallbackInput.select?.();
+        } catch {
+          // 忽略测试桩缺少 select
+        }
+      });
+      const hideBtn = createButton(
+        doc,
+        'agy-console-btn agy-console-node-pairing-hide-btn',
+        CONSOLE_NODES_EXPORT_PAIRING_HIDE_TEXT,
+      );
+      hideBtn.dataset.agyAction = 'node-dialog-hide-exported-pairing';
+      hideBtn.addEventListener('click', () => {
+        if (!nodeDialog) return;
+        nodeDialog.exportedPairingFallbackUri = '';
+        nodeDialog.exportPairingNotice = null;
+        markNodeDialogDirty();
+        render();
+      });
+      fallbackRow.append(fallbackInput, hideBtn);
+      pairingBox.append(fallbackRow);
+      try {
+        fallbackInput.select?.();
+      } catch {
+        // 忽略测试桩缺少 select
+      }
+    }
     card.append(pairingBox);
 
     // 1. 节点名称
@@ -7574,6 +8105,7 @@ export function createConsoleModal(
         nodeDialog.allowInsecurePublicHttp = false;
       }
       if (prevPublic !== nextPublic || (nextCheck && !nextCheck.ok)) {
+        markNodeDialogDirty();
         render();
       }
     });
@@ -7609,6 +8141,7 @@ export function createConsoleModal(
       checkInput.addEventListener('change', () => {
         if (!nodeDialog) return;
         nodeDialog.allowInsecurePublicHttp = Boolean(checkInput.checked);
+        markNodeDialogDirty();
         render();
       });
       checkLabel.append(
@@ -7659,23 +8192,6 @@ export function createConsoleModal(
     caLabel.append(caInput);
     card.append(caLabel);
 
-    if (dialog.mode === 'add') {
-      const activateLabel = createNode(doc, 'label', 'agy-console-node-public-http-check');
-      const activateInput = createNode(doc, 'input');
-      activateInput.type = 'checkbox';
-      activateInput.checked = dialog.activateAfterSave;
-      activateInput.dataset.agyNodeField = 'activateAfterSave';
-      activateInput.addEventListener('change', () => {
-        if (!nodeDialog) return;
-        nodeDialog.activateAfterSave = Boolean(activateInput.checked);
-      });
-      activateLabel.append(
-        activateInput,
-        createNode(doc, 'span', undefined, '保存后立即启用此节点'),
-      );
-      card.append(activateLabel);
-    }
-
     // 测试连接结果回显
     if (dialog.testResult) {
       const testBox = createNode(
@@ -7713,6 +8229,7 @@ export function createConsoleModal(
     cancelBtn.dataset.agyAction = 'node-dialog-cancel';
     cancelBtn.disabled = dialog.saving;
     cancelBtn.addEventListener('click', () => {
+      clearNodeExportPairingArm();
       nodeDialog = null;
       render();
     });
@@ -7725,23 +8242,45 @@ export function createConsoleModal(
           endpointCheck.requiresInsecureConfirm &&
           !dialog.allowInsecurePublicHttp,
       );
+    const highlightActivate =
+      dialog.mode === 'add' && (noAvailableNodes || !activeNodeAvailable || !activeNodeId);
     const saveBtn = createButton(
       doc,
-      'agy-console-btn is-primary',
-      dialog.saving ? '保存中…' : '保存',
+      'agy-console-btn' + (highlightActivate ? '' : ' is-primary'),
+      dialog.saving
+        ? '保存中…'
+        : dialog.mode === 'add'
+          ? CONSOLE_NODES_SAVE_ONLY_TEXT
+          : '保存',
     );
     saveBtn.dataset.agyAction = 'node-dialog-save';
     saveBtn.disabled = dialog.saving || dialog.testing || saveBlockedBySecurity;
     saveBtn.addEventListener('click', () => {
-      void saveNodeDialog();
+      void saveNodeDialog(false);
     });
 
-    actions.append(testBtn, cancelBtn, saveBtn);
+    if (dialog.mode === 'add') {
+      const saveActivateBtn = createButton(
+        doc,
+        'agy-console-btn' + (highlightActivate ? ' is-primary' : ''),
+        dialog.saving ? '保存中…' : CONSOLE_NODES_SAVE_AND_ACTIVATE_TEXT,
+      );
+      saveActivateBtn.dataset.agyAction = 'node-dialog-save-activate';
+      saveActivateBtn.disabled = dialog.saving || dialog.testing || saveBlockedBySecurity;
+      saveActivateBtn.addEventListener('click', () => {
+        void saveNodeDialog(true);
+      });
+      actions.append(testBtn, cancelBtn, saveBtn, saveActivateBtn);
+    } else {
+      actions.append(testBtn, cancelBtn, saveBtn);
+    }
     card.append(actions);
     return card;
   };
 
-  type VersionInfo = Partial<RemoteNodeUpdateCheckResponse & SystemUpdateStatusResponse>;
+  type VersionInfo = Partial<
+    RemoteNodeUpdateCheckResponse & SystemUpdateStatusResponse & { dockerRemoteOnly?: boolean }
+  >;
   type UpdateAction = 'status' | 'check' | 'update' | 'upgrade' | 'restart' | 'node-restart';
   const versions = new Map<string, VersionInfo>();
   const pending = new Map<string, UpdateAction>();
@@ -7751,6 +8290,8 @@ export function createConsoleModal(
   const cancelRecovery = new Map<string, () => void>();
   let statusLoaded = false;
   let updateEpoch = 0;
+  const isLocalRemoteOnly = (): boolean =>
+    dockerRemoteOnly || versions.get(LOCAL_NODE_ID)?.dockerRemoteOnly === true;
   const knownIds = () => [LOCAL_NODE_ID, ...remoteNodes.map(n => n.id)];
   const outdated = (id: string) => {
     const info = versions.get(id);
@@ -7774,7 +8315,13 @@ export function createConsoleModal(
     if (patch.agyVersion) info.agyVersion = patch.agyVersion;
     if (patch.pluginVersion) info.currentVersion = patch.pluginVersion;
     if (patch.pluginCommit) info.currentCommit = patch.pluginCommit;
-    if (patch.updateMode) info.updateMode = patch.updateMode;
+    if (patch.installedVersion !== undefined) info.installedVersion = patch.installedVersion;
+    if (patch.installedCommit !== undefined) info.installedCommit = patch.installedCommit;
+    if (typeof patch.restartRequired === 'boolean') info.restartRequired = patch.restartRequired;
+    if (patch.updateMode) {
+      info.updateMode = patch.updateMode;
+      if (!patch.updateMode.endsWith('readonly')) info.manualCommand = undefined;
+    }
     if (patch.minRecommendedAgyVersion !== undefined) info.minRecommendedAgyVersion = patch.minRecommendedAgyVersion;
     const changed = (Object.keys(info) as (keyof VersionInfo)[]).some(key => info[key] !== versions.get(measured)?.[key]);
     if (measured && changed) versions.set(measured, info);
@@ -7798,8 +8345,11 @@ export function createConsoleModal(
   const environment = (id: string) => {
     const info = versions.get(id);
     if (publicHttp(id)) return '公网明文 HTTP';
+    if (info?.updateMode === 'release-bundle') return '发布包';
     if (info?.updateMode === 'docker-hot') return 'NAS Docker 热更';
-    if (info?.updateMode === 'docker-readonly') return 'Docker 旧底座';
+    if (info?.updateMode === 'docker-readonly') {
+      return id === LOCAL_NODE_ID && isLocalRemoteOnly() ? 'Docker · 宿主机更新' : 'Docker 旧底座';
+    }
     if (info?.updateMode === 'readonly') return '只读目录';
     if (info?.platform === 'win32') return 'Windows 裸机';
     if (info?.platform === 'linux') return 'Linux systemd';
@@ -7861,9 +8411,10 @@ export function createConsoleModal(
 
   const runUpdateAction = async (id: string, action: Exclude<UpdateAction, 'restart'>) => {
     if (!opened || disposed || pending.has(id)) return;
-    if (action === 'update' && readOnly(id)) return;
-    if (publicHttp(id)) return;
     const local = id === LOCAL_NODE_ID;
+    const currentInfo = versions.get(id);
+    if (action === 'update' && (readOnly(id) || (local && !currentInfo?.updateMode) || currentInfo?.restartRequired === true)) return;
+    if (publicHttp(id)) return;
     if (action === 'node-restart' && local && (!canRestartService || restarting)) return;
     const epoch = updateEpoch;
     const manualLocal = local && action === 'node-restart';
@@ -7883,7 +8434,21 @@ export function createConsoleModal(
           : local ? await client?.checkSystemUpdate?.() : await client?.checkRemoteNodeUpdate?.(id);
         if (!current() || !response) return;
         if (!response.ok) throw response;
-        versions.set(id, { ...versions.get(id), ...response });
+        const nextInfo: VersionInfo = {
+          ...versions.get(id),
+          ...response,
+          manualCommand: response.manualCommand,
+          installedVersion: response.installedVersion,
+          installedCommit: response.installedCommit,
+          restartRequired: response.restartRequired === true,
+        };
+        if (!nextInfo.updateMode?.endsWith('readonly')) {
+          nextInfo.manualCommand = undefined;
+        }
+        versions.set(id, nextInfo);
+        if ('dockerRemoteOnly' in response && typeof response.dockerRemoteOnly === 'boolean') {
+          dockerRemoteOnly = response.dockerRemoteOnly;
+        }
         if (action === 'status') {
           statusLoaded = true;
           if ('canRestartService' in response && typeof response.canRestartService === 'boolean') {
@@ -7968,30 +8533,74 @@ export function createConsoleModal(
           syncNodeVersions(id, recovery.health);
         }
       }
-      versions.set(id, { ...versions.get(id), currentVersion: result.newVersion,
-        currentCommit: result.newCommit, updateMode: result.updateMode, updateAvailable: false });
+      const prevInfo = versions.get(id);
+      const pendingRestart = result.restartRequired === true;
+      const keepRunningVersion = pendingRestart || result.updateMode === 'release-bundle';
+      versions.set(id, {
+        ...prevInfo,
+        currentVersion: keepRunningVersion ? (prevInfo?.currentVersion ?? result.previousVersion) : result.newVersion,
+        currentCommit: keepRunningVersion ? (prevInfo?.currentCommit ?? result.previousCommit) : result.newCommit,
+        ...(pendingRestart
+          ? {
+              installedVersion: result.installedVersion || result.newVersion,
+              installedCommit: result.installedCommit || result.newCommit,
+              restartRequired: true,
+            }
+          : {
+              installedVersion: undefined,
+              installedCommit: undefined,
+              restartRequired: false,
+            }),
+        updateMode: result.updateMode ?? prevInfo?.updateMode,
+        manualCommand: undefined,
+        updateAvailable: false,
+      });
       const message = result.message || (!result.updated ? '已是最新' : result.restarting
         ? '更新完成，服务已恢复。' : '更新完成，请重启服务。');
-      notices.set(id, { text: message + (local && result.updated ? '请刷新页面。' : ''), error: false });
+      const needsRefreshSuffix = local && result.updated && !message.includes('刷新');
+      notices.set(id, { text: message + (needsRefreshSuffix ? '请刷新页面。' : ''), error: false });
     } catch (err) {
       if (!current()) return;
       const failure = err as { code?: string; message?: string; status?: number; rolledBack?: boolean;
         details?: { rolledBack?: boolean; manualCommand?: string } } | undefined;
       const rawMsg = typeof failure?.message === 'string' ? failure.message.trim() : '';
+      const releaseErrorFallbacks: Record<string, string> = {
+        RELEASE_NOT_AVAILABLE: '官方仓库暂无可用的正式 Release 版本。',
+        RELEASE_ASSET_MISSING: '官方最新 Release 缺少插件包或校验文件，请稍后再试。',
+        RELEASE_RATE_LIMITED: 'GitHub API 请求频率受限，请稍后再试。',
+        RELEASE_DOWNLOAD_FAILED: '下载官方发布包失败，请检查网络连接或代理设置。',
+        RELEASE_CHECKSUM_MISMATCH: '官方发布包 SHA-256 校验失败，已中止更新。',
+        RELEASE_ARCHIVE_INVALID: '官方发布包格式或完整性校验失败，已中止更新。',
+        RELEASE_DEPLOYMENT_INVALID: '当前安装目录不符合标准纯插件包结构或不可写，无法执行在线更新。',
+        RELEASE_PUBLISH_FAILED: '写入更新文件失败，已回滚至原版本。',
+        UPDATE_RESTORE_FAILED: '文件恢复不完整，已保留备份，请检查目录权限。',
+      };
       let text = '';
       if (
-        failure?.code === 'REMOTE_NODE_RESTART_UNSUPPORTED_LEGACY' ||
-        (action === 'node-restart' && (failure?.status === 404 || /^not found$/i.test(rawMsg)))
+        !local && (
+          failure?.code === 'REMOTE_NODE_RESTART_UNSUPPORTED_LEGACY' ||
+          (action === 'node-restart' && (failure?.status === 404 || /^not found$/i.test(rawMsg)))
+        )
       ) {
         text = '该远端节点版本较旧，尚未支持网页远程重启，请先更新该节点。';
-      } else if (failure?.status === 404 || failure?.code === 'REMOTE_NODE_UPDATE_UNSUPPORTED_LEGACY' || /^not found$/i.test(rawMsg)) {
+      } else if (
+        !local && (
+          failure?.status === 404 || failure?.code === 'REMOTE_NODE_UPDATE_UNSUPPORTED_LEGACY' || /^not found$/i.test(rawMsg)
+        )
+      ) {
         text = '该远端节点版本较旧，尚未支持网页在线更新，请先在节点机执行一次脚本更新。';
       } else if (
-        failure?.code === 'REMOTE_NODE_UNREACHABLE' ||
-        failure?.code === 'REMOTE_NODE_TIMEOUT' ||
-        /Remote node is unreachable|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|Failed to communicate with remote node/i.test(rawMsg)
+        !local && (
+          failure?.code === 'REMOTE_NODE_UNREACHABLE' ||
+          failure?.code === 'REMOTE_NODE_TIMEOUT' ||
+          /Remote node is unreachable|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|Failed to communicate with remote node/i.test(rawMsg)
+        )
       ) {
         text = '无法连接该远端节点，请检查节点是否已启动以及 IP/端口配置。';
+      } else if (failure?.code && releaseErrorFallbacks[failure.code]) {
+        text = rawMsg || releaseErrorFallbacks[failure.code]!;
+      } else if (local && (failure?.status === 404 || /^not found$/i.test(rawMsg))) {
+        text = '本机插件接口不可用或版本过旧，请重启酒馆或更新插件后重试。';
       } else {
         text = rawMsg || (failure?.status === 409 ? '当前服务忙碌，请稍后重试。' : '请求失败，请稍后重试。');
       }
@@ -8014,10 +8623,16 @@ export function createConsoleModal(
   const tag = (text: string, tone = '') => createNode(doc, 'span', 'agy-update-tag ' + tone, text);
   const versionText = (version?: string, commit?: string) =>
     (version ? 'v' + version.replace(/^v/, '') : '待检查') + (commit ? ' (' + commit.slice(0, 7) + ')' : '');
-  const agyTag = (id: string) => tag('agy ' + (versions.get(id)?.agyVersion || '待检查') +
-    (outdated(id) ? ' · 过旧' : ''), outdated(id) ? 'is-warn' : '');
+  const agyTag = (id: string) =>
+    id === LOCAL_NODE_ID && isLocalRemoteOnly()
+      ? tag('仅远端模式')
+      : tag('agy ' + (versions.get(id)?.agyVersion || '待检查') +
+        (outdated(id) ? ' · 过旧' : ''), outdated(id) ? 'is-warn' : '');
   const statusTag = (id: string) => {
     const info = versions.get(id);
+    if (info?.restartRequired) {
+      return tag('已安装 ' + versionText(info.installedVersion || info.currentVersion) + '，等待重启酒馆', 'is-ok');
+    }
     if (info?.updateAvailable) return tag('可更新 → ' + versionText(info.latestVersion), 'is-new');
     return info?.updateAvailable === false ? tag('已是最新', 'is-ok') : tag('尚未检查');
   };
@@ -8067,12 +8682,15 @@ export function createConsoleModal(
   };
   const updateButton = (id: string) => {
     const local = id === LOCAL_NODE_ID;
-    const available = versions.get(id)?.updateAvailable;
+    const info = versions.get(id);
+    const available = info?.updateAvailable;
+    const pendingRestart = info?.restartRequired === true;
+    const localModeUnknown = local && !info?.updateMode;
     const label = local ? '更新插件' : '更新节点';
-    const button = createButton(doc, 'agy-console-btn' + (available ? ' is-primary' : ''), label);
+    const button = createButton(doc, 'agy-console-btn' + (available && !pendingRestart ? ' is-primary' : ''), label);
     button.dataset.agyAction = local ? 'update-plugin' : 'update-node';
     button.dataset.nodeId = id;
-    button.disabled = pending.has(id) || readOnly(id) || publicHttp(id) ||
+    button.disabled = pending.has(id) || readOnly(id) || localModeUnknown || pendingRestart || publicHttp(id) ||
       !(local ? client?.triggerSystemUpdate : client?.triggerRemoteNodeUpdate);
     button.addEventListener('click', () => void runUpdateAction(id, 'update'));
     return button;
@@ -8096,7 +8714,8 @@ export function createConsoleModal(
     const button = createButton(doc, 'agy-console-btn' + (outdated(id) ? ' is-warn-outline' : ''), '');
     button.dataset.agyAction = repair ? 'repair-agy' : 'upgrade-agy';
     button.dataset.nodeId = id;
-    button.disabled = pending.has(id) || publicHttp(id) ||
+    const localBlocked = id === LOCAL_NODE_ID && (isLocalRemoteOnly() || !localNodeAvailable);
+    button.disabled = pending.has(id) || publicHttp(id) || localBlocked ||
       !(id === LOCAL_NODE_ID ? client?.upgradeSystemAgy : client?.upgradeRemoteNodeAgy);
     const paint = () => {
       const seconds = upgradeArm?.id === id ? Math.ceil((upgradeArm.until - now()) / 1000) : 0;
@@ -8184,20 +8803,44 @@ export function createConsoleModal(
     return button;
   };
 
-  const appendNodeUpdate = (parent: HTMLElement, id: string) => {
+  const appendNodeUpdate = (parent: HTMLElement, id: string, opts: { compactUninstalledLocal?: boolean } = {}) => {
     const info = versions.get(id);
+    const compactLocal = opts.compactUninstalledLocal === true && id === LOCAL_NODE_ID;
     const strip = createNode(doc, 'div', 'agy-console-node-version-strip');
-    strip.append(createNode(doc, 'span', 'agy-update-meta',
-      (id === LOCAL_NODE_ID ? '插件 ' : '节点 ') + versionText(info?.currentVersion, info?.currentCommit)),
-      tag(environment(id)), agyTag(id), statusTag(id));
+    if (compactLocal) {
+      strip.append(
+        createNode(doc, 'span', 'agy-update-meta', '插件 ' + versionText(info?.currentVersion, info?.currentCommit)),
+        tag(environment(id)),
+      );
+      if (isLocalRemoteOnly()) strip.append(tag('仅远端模式'));
+      if (info?.restartRequired || info?.updateAvailable !== undefined) strip.append(statusTag(id));
+    } else {
+      strip.append(createNode(doc, 'span', 'agy-update-meta',
+        (id === LOCAL_NODE_ID ? '插件 ' : '节点 ') + versionText(info?.currentVersion, info?.currentCommit)),
+        tag(environment(id)), agyTag(id), statusTag(id));
+    }
     parent.append(strip);
     if (publicHttp(id)) {
       parent.append(createNode(doc, 'div', 'agy-console-error',
         '安全拦截：公网明文 HTTP 节点禁止远程更新或升级 agy，请改用 HTTPS 自签证书或 Tailscale。'));
     } else if (readOnly(id)) {
-      const hint = createNode(doc, 'div', 'agy-update-banner', '当前目录只读，请在宿主机执行更新命令。');
-      hint.append(copyCommand(id, '复制命令'));
-      parent.append(hint);
+      if (info?.updateMode === 'docker-readonly') {
+        if (compactLocal) {
+          parent.append(createNode(doc, 'div', 'agy-update-banner', 'Docker 宿主机更新模式，请在宿主机执行更新命令。'));
+        } else {
+          const hint = createNode(doc, 'div', 'agy-update-banner', '当前目录只读，请在宿主机执行更新命令。');
+          hint.append(copyCommand(id, '复制命令'));
+          parent.append(hint);
+        }
+      } else if (info?.manualCommand || id !== LOCAL_NODE_ID) {
+        if (compactLocal) {
+          parent.append(createNode(doc, 'div', 'agy-update-banner', '当前目录只读，请在宿主机执行更新命令。'));
+        } else {
+          const hint = createNode(doc, 'div', 'agy-update-banner', '当前目录只读，请在宿主机执行更新命令。');
+          hint.append(copyCommand(id, '复制命令'));
+          parent.append(hint);
+        }
+      }
     }
     appendUpdateFeedback(parent, id);
   };
@@ -8264,7 +8907,12 @@ export function createConsoleModal(
       wrap.append(notice);
     }
 
-    if (noAvailableNodes) {
+    const showZeroNodeBanner =
+      noAvailableNodes &&
+      remoteNodes.length === 0 &&
+      !activeNodeAvailable &&
+      !localNodeAvailable;
+    if (showZeroNodeBanner) {
       wrap.append(
         createNode(doc, 'p', 'agy-console-node-empty-guidance', CONSOLE_NODES_EMPTY_GUIDANCE),
       );
@@ -8281,13 +8929,13 @@ export function createConsoleModal(
 
     const list = createNode(doc, 'div', 'agy-console-nodes-list');
 
-    // 1. 内置本地节点卡片
+    // 1. 内置本地节点卡片（本机未安装 agy 时瘦身为紧凑极简状态行）
     const localCard = createNode(
       doc,
       'section',
       'agy-console-card agy-console-node-card' +
         (activeNodeId === LOCAL_NODE_ID ? ' is-active' : '') +
-        (!localNodeAvailable ? ' is-unavailable' : ''),
+        (!localNodeAvailable ? ' is-unavailable is-compact-uninstalled' : ''),
     );
     localCard.dataset.agyNodeId = LOCAL_NODE_ID;
     const localHead = createNode(doc, 'div', 'agy-console-card-head agy-console-card-head-between');
@@ -8297,7 +8945,7 @@ export function createConsoleModal(
       createNode(doc, 'span', 'agy-console-node-type-tag is-local', '本地'),
     );
     const localStatusText = !localNodeAvailable
-      ? '未检测到 agy'
+      ? '本地未安装'
       : activeNodeId === LOCAL_NODE_ID
         ? '当前使用中'
         : '可用';
@@ -8312,55 +8960,75 @@ export function createConsoleModal(
     );
     const localBody = createNode(doc, 'div', 'agy-console-card-body');
     if (localAccountEmail) localBody.append(createNode(doc, 'p', 'agy-console-node-email', localAccountEmail));
-    appendNodeUpdate(localBody, LOCAL_NODE_ID);
-    const localTest = nodeTestResults.get(LOCAL_NODE_ID);
-    if (localTest) {
-      localBody.append(
-        createNode(
-          doc,
-          'p',
-          'agy-console-node-test-line ' + (localTest.ok ? 'is-ok' : 'is-error'),
-          formatNodeTestStatusText(localTest),
-        ),
+    appendNodeUpdate(localBody, LOCAL_NODE_ID, { compactUninstalledLocal: !localNodeAvailable });
+    if (!localNodeAvailable) {
+      const localInfo = versions.get(LOCAL_NODE_ID);
+      const compactButtons: HTMLElement[] = [];
+      const localUpdateBtn = updateButton(LOCAL_NODE_ID);
+      if (!localUpdateBtn.disabled) compactButtons.push(localUpdateBtn);
+      const localRestartBtn = restartNodeButton(LOCAL_NODE_ID);
+      if (!localRestartBtn.disabled) compactButtons.push(localRestartBtn);
+      const manualCmd = String(localInfo?.manualCommand ?? '').trim();
+      if (manualCmd || localInfo?.updateMode === 'docker-readonly') {
+        compactButtons.push(copyCommand(LOCAL_NODE_ID, '复制更新命令', manualCmd || undefined));
+      }
+      if (compactButtons.length > 0) {
+        const localActions = createNode(doc, 'div', 'agy-console-card-actions');
+        localActions.append(...compactButtons);
+        localBody.append(localActions);
+      }
+    } else {
+      const localTest = nodeTestResults.get(LOCAL_NODE_ID);
+      if (localTest) {
+        localBody.append(
+          createNode(
+            doc,
+            'p',
+            'agy-console-node-test-line ' + (localTest.ok ? 'is-ok' : 'is-error'),
+            formatNodeTestStatusText(localTest),
+          ),
+        );
+      }
+      const localActions = createNode(doc, 'div', 'agy-console-card-actions');
+      const localTestBtn = createButton(
+        doc,
+        'agy-console-btn',
+        nodeTestBusyIds.has(LOCAL_NODE_ID) ? '测试中…' : '测试',
       );
-    } else if (!localNodeAvailable && localNodeUnavailableReason) {
-      localBody.append(
-        createNode(doc, 'p', 'agy-console-muted', '原因：' + localNodeUnavailableReason),
+      localTestBtn.dataset.agyAction = 'node-test';
+      localTestBtn.dataset.nodeId = LOCAL_NODE_ID;
+      localTestBtn.disabled = nodeTestBusyIds.has(LOCAL_NODE_ID);
+      localTestBtn.addEventListener('click', () => {
+        void handleTestNodeById(LOCAL_NODE_ID);
+      });
+
+      const localSwitchBtn = createButton(
+        doc,
+        'agy-console-btn' + (activeNodeId === LOCAL_NODE_ID ? '' : ' is-primary'),
+        nodeSwitchBusyId === LOCAL_NODE_ID
+          ? '切换中…'
+          : activeNodeId === LOCAL_NODE_ID
+            ? '当前使用中'
+            : '切换',
       );
+      localSwitchBtn.dataset.agyAction = 'node-activate';
+      localSwitchBtn.dataset.nodeId = LOCAL_NODE_ID;
+      localSwitchBtn.disabled =
+        activeNodeId === LOCAL_NODE_ID || !localNodeAvailable || Boolean(nodeSwitchBusyId);
+      localSwitchBtn.addEventListener('click', () => {
+        void handleActivateNode(LOCAL_NODE_ID, '本地节点');
+      });
+
+      const hideLocalAgyUpgrade = isLocalRemoteOnly();
+      if (hideLocalAgyUpgrade) {
+        localActions.append(localTestBtn, localSwitchBtn, updateButton(LOCAL_NODE_ID),
+          restartNodeButton(LOCAL_NODE_ID));
+      } else {
+        localActions.append(localTestBtn, localSwitchBtn, updateButton(LOCAL_NODE_ID),
+          upgradeButton(LOCAL_NODE_ID), restartNodeButton(LOCAL_NODE_ID));
+      }
+      localBody.append(localActions);
     }
-    const localActions = createNode(doc, 'div', 'agy-console-card-actions');
-    const localTestBtn = createButton(
-      doc,
-      'agy-console-btn',
-      nodeTestBusyIds.has(LOCAL_NODE_ID) ? '测试中…' : '测试',
-    );
-    localTestBtn.dataset.agyAction = 'node-test';
-    localTestBtn.dataset.nodeId = LOCAL_NODE_ID;
-    localTestBtn.disabled = nodeTestBusyIds.has(LOCAL_NODE_ID);
-    localTestBtn.addEventListener('click', () => {
-      void handleTestNodeById(LOCAL_NODE_ID);
-    });
-
-    const localSwitchBtn = createButton(
-      doc,
-      'agy-console-btn' + (activeNodeId === LOCAL_NODE_ID ? '' : ' is-primary'),
-      nodeSwitchBusyId === LOCAL_NODE_ID
-        ? '切换中…'
-        : activeNodeId === LOCAL_NODE_ID
-          ? '当前使用中'
-          : '切换',
-    );
-    localSwitchBtn.dataset.agyAction = 'node-activate';
-    localSwitchBtn.dataset.nodeId = LOCAL_NODE_ID;
-    localSwitchBtn.disabled =
-      activeNodeId === LOCAL_NODE_ID || !localNodeAvailable || Boolean(nodeSwitchBusyId);
-    localSwitchBtn.addEventListener('click', () => {
-      void handleActivateNode(LOCAL_NODE_ID, '本地节点');
-    });
-
-    localActions.append(localTestBtn, localSwitchBtn, updateButton(LOCAL_NODE_ID),
-      upgradeButton(LOCAL_NODE_ID), restartNodeButton(LOCAL_NODE_ID));
-    localBody.append(localActions);
     localCard.append(localHead, localBody);
     list.append(localCard);
 
@@ -8472,6 +9140,7 @@ export function createConsoleModal(
       deleteBtn.addEventListener('click', () => {
         void handleDeleteRemoteNode(item.id);
       });
+      nodeDeleteButtons.set(item.id, deleteBtn);
 
       cardActions.append(
         testBtn,
@@ -8504,6 +9173,7 @@ export function createConsoleModal(
       return;
     }
     body.append(
+      ...renderDiagnosticBanners(),
       renderSessionCard(),
       renderAuthCard(),
       renderSessionPolicyCard(),
@@ -11124,15 +11794,25 @@ export function createConsoleModal(
   };
 
   const renderPromptOverlay = (): void => {
+    const activeNodeDialog = nodeDialog;
+    if (
+      activeNodeDialog &&
+      renderedNodeDialogRevision === nodeDialogRevision &&
+      promptOverlay.dataset.open === 'true'
+    ) {
+      paintNodeExportPairingButton();
+      return;
+    }
     promptDialogCountNode = null;
     promptDialogErrorNode = null;
+    nodeExportPairingButton = null;
+    renderedNodeDialogRevision = -1;
     promptOverlay.replaceChildren();
     const dialog = promptDialog;
     const toolDialog = promptToolDialog;
     const toolImport = promptToolImportDialog;
     const unsaved = promptUnsavedOpen;
     const passthrough = promptPassthroughConfirm;
-    const activeNodeDialog = nodeDialog;
     const visible =
       Boolean(activeNodeDialog) ||
       Boolean(passthrough) ||
@@ -11148,6 +11828,7 @@ export function createConsoleModal(
     );
     if (activeNodeDialog) {
       promptOverlay.append(renderNodeDialogCard(activeNodeDialog));
+      renderedNodeDialogRevision = nodeDialogRevision;
     } else if (passthrough) {
       promptOverlay.append(renderPromptPassthroughConfirmCard(passthrough));
     } else if (unsaved) {
@@ -12685,6 +13366,7 @@ export function createConsoleModal(
     const prevScrollTop =
       Number((body as unknown as { scrollTop?: number }).scrollTop) || 0;
     clearButton = null;
+    nodeDeleteButtons.clear();
     quotaRefreshButton = null;
     quotaRefreshButtons = [];
     accountQuotaRefreshButtons = [];
@@ -12852,6 +13534,7 @@ export function createConsoleModal(
     if (key !== 'Escape' && key !== 'Esc') return;
     if (nodeDialog) {
       if (!nodeDialog.saving) {
+        clearNodeExportPairingArm();
         nodeDialog = null;
         try {
           event.preventDefault?.();
@@ -13014,6 +13697,7 @@ export function createConsoleModal(
     clearPromptScopeResetArm();
     clearPromptToolDeleteArm();
     clearNodeDeleteArm();
+    clearNodeExportPairingArm();
     nodeDialog = null;
     nodesNotice = null;
     authNotice = null;
@@ -13120,6 +13804,11 @@ export function createConsoleModal(
   return {
     root: backdrop,
     open,
+    openAddNode: () => {
+      if (disposed) return;
+      open('control');
+      openNodeDialog('add');
+    },
     close,
     dock,
     undock,
@@ -13272,7 +13961,23 @@ export function createConsoleModal(
         localNodeAvailable = patch.localAgyAvailable;
       }
       if (typeof patch.noAvailableNodes === 'boolean') {
-        noAvailableNodes = patch.noAvailableNodes;
+        if (
+          patch.noAvailableNodes &&
+          (remoteNodes.length > 0 || activeNodeAvailable === true || localNodeAvailable === true)
+        ) {
+          noAvailableNodes = false;
+        } else {
+          noAvailableNodes = patch.noAvailableNodes;
+        }
+      }
+      if (patch.readiness !== undefined) {
+        readiness = patch.readiness ?? null;
+      }
+      if (typeof patch.dockerRemoteOnly === 'boolean') {
+        dockerRemoteOnly = patch.dockerRemoteOnly;
+      }
+      if (typeof patch.multiUserUnsupported === 'boolean') {
+        multiUserUnsupported = patch.multiUserUnsupported;
       }
       // 重绘会用全新节点替换旧树，正在编辑的输入框会被摘掉。
       // 必须先把草稿写回、重新聚焦到新节点上，绝不打断人类的输入。
@@ -13315,6 +14020,7 @@ export function createConsoleModal(
       clearPromptScopeResetArm();
       clearPromptToolDeleteArm();
       clearNodeDeleteArm();
+      clearNodeExportPairingArm();
       clearUpgradeArm();
       leaveNodeView();
       nodeDialog = null;

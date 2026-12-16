@@ -11,13 +11,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
+import { writeTextAtomicSync } from '../shared/atomic-fs.js';
 import {
   LOCAL_NODE_ID,
   RESERVED_REMOTE_NODE_IDS,
   USAGE_NODE_SCOPE_ACTIVE,
   USAGE_NODE_SCOPE_ALL,
   classifyEndpointSecurity,
+  encodeRemoteNodePairingUri,
   isPublicHttpEndpoint,
   type RemoteNodeUpdateCheckResponse,
   type RemoteNodeUpdateResponse,
@@ -304,28 +305,44 @@ function validateOptionalTlsCaPem(raw: unknown): string | undefined {
 
 function writeManagedCaPemAtomicSync(dataDir: string, nodeId: string, pem: string): string {
   const certsDir = path.join(path.resolve(dataDir), REMOTE_NODE_CERTS_DIR_NAME);
-  fs.mkdirSync(certsDir, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(certsDir, 0o700);
-  } catch {
-    // Best-effort permission enforcement
-  }
   const safeNodeId = path.basename(nodeId);
   const targetPath = path.join(certsDir, `${safeNodeId}.pem`);
   const tmpPath = path.join(certsDir, `.${safeNodeId}.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmpPath, `${pem}\n`, { encoding: 'utf8', mode: 0o600 });
+  let committed = false;
   try {
-    fs.chmodSync(tmpPath, 0o600);
+    fs.mkdirSync(certsDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(certsDir, 0o700);
+    } catch {
+      // Best-effort permission enforcement
+    }
+    fs.writeFileSync(tmpPath, `${pem}\n`, { encoding: 'utf8', mode: 0o600 });
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // Best-effort
+    }
+    fs.renameSync(tmpPath, targetPath);
+    committed = true;
+    try {
+      fs.chmodSync(targetPath, 0o600);
+    } catch {
+      // Best-effort
+    }
+    return targetPath;
   } catch {
-    // Best-effort
+    throw new AcpNodeRegistryError('REMOTE_NODE_STORE_WRITE_FAILED', '节点 CA 证书写入失败，配置未生效。', 500);
+  } finally {
+    if (!committed) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.warn('[agy-tavern-bridge] 无法清理节点 CA 临时文件');
+        }
+      }
+    }
   }
-  fs.renameSync(tmpPath, targetPath);
-  try {
-    fs.chmodSync(targetPath, 0o600);
-  } catch {
-    // Best-effort
-  }
-  return targetPath;
 }
 
 function cleanupManagedCaPemIfOwned(dataDir: string, tlsCaPath: string | undefined): void {
@@ -444,6 +461,7 @@ export class AcpNodeRegistry {
   private readonly probeLocalAgyFn: () => boolean;
   private readonly onSecretsChanged?: (secrets: string[]) => void;
 
+  private storedJson: string | null;
   private clientInstanceId: string;
   private activeNodeId: string;
   private usageNodeScope: string;
@@ -462,28 +480,25 @@ export class AcpNodeRegistry {
       options.probeLocalAgy ?? (() => probeLocalAgyAvailable({ acpCommand: options.acpCommand }));
     this.onSecretsChanged = options.onSecretsChanged;
 
+    this.storedJson = this.readStore();
     let parsed: Record<string, unknown> | null = null;
-    let shouldPersist = false;
-
-    if (fs.existsSync(this.filePath)) {
+    if (this.storedJson !== null) {
       try {
-        const raw = fs.readFileSync(this.filePath, 'utf8');
-        const json: unknown = JSON.parse(raw);
-        if (json && typeof json === 'object' && !Array.isArray(json)) {
-          parsed = json as Record<string, unknown>;
-        } else {
-          shouldPersist = true;
-        }
+        parsed = JSON.parse(this.storedJson);
       } catch {
-        shouldPersist = true;
+        throw this.invalidStore();
       }
-    } else {
-      shouldPersist = true;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+          (parsed.version !== undefined && parsed.version !== ACP_NODES_STORE_VERSION) ||
+          !Array.isArray(parsed.remoteNodes) ||
+          (parsed.activeNodeId !== undefined && typeof parsed.activeNodeId !== 'string')) {
+        throw this.invalidStore();
+      }
     }
-
-    const { nodes, changed: nodesChanged } = sanitizeStoredRemoteNodes(parsed?.remoteNodes);
+    const { nodes, changed } = sanitizeStoredRemoteNodes(parsed?.remoteNodes);
+    if (changed) throw this.invalidStore();
     this.remoteNodes = nodes;
-    if (nodesChanged) shouldPersist = true;
+    let shouldPersist = !parsed;
 
     const rawClientId = parsed?.clientInstanceId;
     const normalizedClientId = normalizeClientInstanceId(rawClientId);
@@ -543,15 +558,42 @@ export class AcpNodeRegistry {
     }
   }
 
-  private persist(): void {
+  private invalidStore(): AcpNodeRegistryError {
+    return new AcpNodeRegistryError('REMOTE_NODE_STORE_INVALID', '节点文件不可读或格式损坏，已拒绝覆盖。', 500);
+  }
+
+  private readStore(): string | null {
+    try {
+      return fs.readFileSync(this.filePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+      throw this.invalidStore();
+    }
+  }
+
+  // 先提交候选状态，再发布到内存。运行中被替换、损坏或不可读的文件也不能覆盖。
+  private persist(next: Partial<Pick<AcpNodesStoreData, 'activeNodeId' | 'usageNodeScope' | 'remoteNodes'>> = {}): void {
+    if (this.readStore() !== this.storedJson) {
+      throw new AcpNodeRegistryError('REMOTE_NODE_STORE_CHANGED', '节点文件已在外部变更，请重新加载。', 409);
+    }
     const data: AcpNodesStoreData = {
       version: ACP_NODES_STORE_VERSION,
       clientInstanceId: this.clientInstanceId,
       activeNodeId: this.activeNodeId,
       usageNodeScope: this.usageNodeScope,
-      remoteNodes: this.remoteNodes.map((n) => ({ ...n })),
+      remoteNodes: this.remoteNodes,
+      ...next,
     };
-    writeJsonAtomicSync(this.filePath, data, { mode: 0o600, pretty: true });
+    const json = JSON.stringify(data, null, 2) + '\n';
+    try {
+      writeTextAtomicSync(this.filePath, json, { mode: 0o600 });
+    } catch {
+      throw new AcpNodeRegistryError('REMOTE_NODE_STORE_WRITE_FAILED', '节点文件写入失败，配置未生效。', 500);
+    }
+    this.storedJson = json;
+    this.activeNodeId = data.activeNodeId;
+    this.usageNodeScope = data.usageNodeScope;
+    this.remoteNodes = data.remoteNodes;
   }
 
   private notifySecretsChanged(): void {
@@ -626,13 +668,21 @@ export class AcpNodeRegistry {
       ? { key: this.draftKey(record), email, testedAt: Date.now() } : undefined;
   }
 
-  private applyTestedDraft(record: RemoteNodeRecord): void {
-    const draft = this.testedDraft;
-    if (!draft || draft.key !== this.draftKey(record)) return;
-    this.testedDraft = undefined;
-    if (Date.now() - draft.testedAt > 300_000) return;
-    record.lastKnownEmail = draft.email;
-    this.authenticatedNodes.add(record.id);
+  private persistRemoteNode(record: RemoteNodeRecord, activate = false): void {
+    const previous = this.getRemoteNode(record.id);
+    const changed = !previous || previous.endpoint !== record.endpoint || previous.secret !== record.secret;
+    const draft = changed && this.testedDraft?.key === this.draftKey(record) ? this.testedDraft : null;
+    if (draft && Date.now() - draft.testedAt <= 300_000) record.lastKnownEmail = draft.email;
+    this.persist({
+      remoteNodes: !previous ? [...this.remoteNodes, record] : this.remoteNodes.map(n => n.id === record.id ? record : n),
+      ...(activate ? { activeNodeId: record.id } : {}),
+    });
+    if (draft) this.testedDraft = undefined;
+    if (changed) {
+      if (record.lastKnownEmail) this.authenticatedNodes.add(record.id);
+      else this.authenticatedNodes.delete(record.id);
+    }
+    this.notifySecretsChanged();
   }
 
   // Display metadata must not invalidate the client's configuration timestamp.
@@ -643,9 +693,12 @@ export class AcpNodeRegistry {
     const record = this.remoteNodes.find(node => node.id === id);
     const value = signedOut ? '' : displayEmail(email);
     if (!record || (!value && !signedOut && !clear) || value === (record.lastKnownEmail ?? '')) return;
-    if (value) record.lastKnownEmail = value;
-    else delete record.lastKnownEmail;
-    try { this.persist(); } catch { /* Display cache is best effort. */ }
+    const next = { ...record };
+    if (value) next.lastKnownEmail = value;
+    else delete next.lastKnownEmail;
+    try {
+      this.persist({ remoteNodes: this.remoteNodes.map(n => n === record ? next : n) });
+    } catch { /* Display cache is best effort. */ }
   }
 
   listRemoteNodes(): RemoteNodeRecord[] {
@@ -739,14 +792,12 @@ export class AcpNodeRegistry {
       updatedAt: now,
     };
 
-    this.applyTestedDraft(record);
-    this.remoteNodes.push(record);
-    // 严格纯手动切换：仅当用户显式勾选 activate: true 时才激活新节点。
-    if (input?.activate === true) {
-      this.activeNodeId = record.id;
+    try {
+      this.persistRemoteNode(record, input.activate === true);
+    } catch (error) {
+      if (tlsCaPem) cleanupManagedCaPemIfOwned(this.getDataDir(), tlsCaPath);
+      throw error;
     }
-    this.persist();
-    this.notifySecretsChanged();
     return redactRemoteNode(record);
   }
 
@@ -772,19 +823,24 @@ export class AcpNodeRegistry {
         : existing.secret;
 
     let tlsCaPath = existing.tlsCaPath;
+    let previousPem: string | undefined;
+    let wrotePem = false;
     if (patch.tlsCaPem !== undefined) {
       const nextPem = validateOptionalTlsCaPem(patch.tlsCaPem);
       if (nextPem) {
+        const managedPath = path.resolve(this.getDataDir(), REMOTE_NODE_CERTS_DIR_NAME, path.basename(id) + '.pem');
+        try {
+          previousPem = fs.readFileSync(managedPath, 'utf8');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw this.invalidStore();
+        }
         tlsCaPath = writeManagedCaPemAtomicSync(this.getDataDir(), existing.id, nextPem);
+        wrotePem = true;
       } else {
-        cleanupManagedCaPemIfOwned(this.getDataDir(), existing.tlsCaPath);
         tlsCaPath = patch.tlsCaPath !== undefined ? validateTlsCaPath(patch.tlsCaPath) : undefined;
       }
     } else if (patch.tlsCaPath !== undefined) {
       const nextPath = validateTlsCaPath(patch.tlsCaPath);
-      if (!nextPath) {
-        cleanupManagedCaPemIfOwned(this.getDataDir(), existing.tlsCaPath);
-      }
       tlsCaPath = nextPath;
     }
 
@@ -802,13 +858,16 @@ export class AcpNodeRegistry {
       updatedAt: Date.now(),
     };
 
-    if (normalizedUrl !== existing.endpoint || secret !== existing.secret) {
-      this.authenticatedNodes.delete(id);
-      this.applyTestedDraft(updated);
+    try {
+      this.persistRemoteNode(updated);
+    } catch (error) {
+      if (wrotePem) {
+        if (previousPem === undefined) cleanupManagedCaPemIfOwned(this.getDataDir(), tlsCaPath);
+        else writeManagedCaPemAtomicSync(this.getDataDir(), id, previousPem.trimEnd());
+      }
+      throw error;
     }
-    this.remoteNodes[idx] = updated;
-    this.persist();
-    this.notifySecretsChanged();
+    if (existing.tlsCaPath !== tlsCaPath) cleanupManagedCaPemIfOwned(this.getDataDir(), existing.tlsCaPath);
     return redactRemoteNode(updated);
   }
 
@@ -821,19 +880,14 @@ export class AcpNodeRegistry {
     if (idx < 0) {
       throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '未找到指定的远端节点。', 404);
     }
+    const removed = this.remoteNodes[idx]!;
+    this.persist({
+      remoteNodes: this.remoteNodes.filter(n => n.id !== id),
+      activeNodeId: this.activeNodeId === id ? UNSELECTED_NODE_ID : this.activeNodeId,
+      usageNodeScope: this.usageNodeScope === id ? USAGE_NODE_SCOPE_ACTIVE : this.usageNodeScope,
+    });
     this.authenticatedNodes.delete(id);
-    const [removed] = this.remoteNodes.splice(idx, 1);
-    cleanupManagedCaPemIfOwned(this.getDataDir(), removed?.tlsCaPath);
-
-    if (this.activeNodeId === id) {
-      this.activeNodeId = UNSELECTED_NODE_ID;
-    }
-
-    if (this.usageNodeScope === id) {
-      this.usageNodeScope = USAGE_NODE_SCOPE_ACTIVE;
-    }
-
-    this.persist();
+    cleanupManagedCaPemIfOwned(this.getDataDir(), removed.tlsCaPath);
     this.notifySecretsChanged();
     return {
       deleted: true,
@@ -842,13 +896,71 @@ export class AcpNodeRegistry {
     };
   }
 
+  /**
+   * 按需导出已保存远端节点的完整 `agy-node://v1/...` 配对串（含内置 CA PEM）。
+   * 仅由显式导出端点调用，绝不出现在常规节点列表或状态接口中。
+   */
+  exportRemoteNodePairingUri(id: string): {
+    id: string;
+    pairingUri: string;
+    hasCaPem: boolean;
+  } {
+    const cleanId = String(id ?? '').trim();
+    const record = this.remoteNodes.find((n) => n.id === cleanId);
+    if (!record) {
+      throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '未找到指定的远端节点。', 404);
+    }
+    let caPem: string | undefined;
+    if (record.tlsCaPath) {
+      let rawPem: string;
+      try {
+        rawPem = fs.readFileSync(record.tlsCaPath, 'utf8').trim();
+      } catch {
+        throw new AcpNodeRegistryError(
+          'REMOTE_NODE_TLS_CA_UNREADABLE',
+          '节点配置的 TLS CA 证书文件缺失或不可读，已拒绝导出配对串。',
+          422,
+        );
+      }
+      if (!rawPem) {
+        throw new AcpNodeRegistryError(
+          'REMOTE_NODE_INVALID_TLS_CA',
+          '节点配置的 TLS CA 证书内容为空，已拒绝导出配对串。',
+          422,
+        );
+      }
+      const caCheck = validateTlsCaPem(rawPem);
+      if (!caCheck.ok) {
+        throw new AcpNodeRegistryError('REMOTE_NODE_INVALID_TLS_CA', caCheck.message, 422);
+      }
+      caPem = caCheck.normalizedPem;
+    }
+    const encoded = encodeRemoteNodePairingUri({
+      name: record.name,
+      endpoint: record.endpoint,
+      secret: record.secret,
+      ...(caPem ? { caPem } : {}),
+    });
+    if (!encoded.ok) {
+      throw new AcpNodeRegistryError(
+        encoded.code || 'REMOTE_NODE_PAIRING_EXPORT_FAILED',
+        encoded.message || '生成节点配对串失败。',
+        400,
+      );
+    }
+    return {
+      id: record.id,
+      pairingUri: encoded.uri,
+      hasCaPem: Boolean(caPem),
+    };
+  }
+
   setActiveNodeId(nodeId: string): ActiveNodeInfo {
     const trimmed = String(nodeId ?? '').trim();
     if (trimmed !== LOCAL_NODE_ID && !this.remoteNodes.some((n) => n.id === trimmed)) {
       throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '目标运行节点不存在。', 404);
     }
-    this.activeNodeId = trimmed;
-    this.persist();
+    this.persist({ activeNodeId: trimmed });
     return this.getActiveNodeInfo();
   }
 
@@ -862,8 +974,7 @@ export class AcpNodeRegistry {
     if (!valid) {
       throw new AcpNodeRegistryError('REMOTE_NODE_INVALID_SCOPE', '无效的用量统计节点筛选范围。', 400);
     }
-    this.usageNodeScope = trimmed;
-    this.persist();
+    this.persist({ usageNodeScope: trimmed });
     return this.usageNodeScope;
   }
 

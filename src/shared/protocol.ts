@@ -3,6 +3,7 @@
  *
  * 注意：本文件仅含类型与纯数据定义，运行时零副作用，可被打包进任何入口。
  */
+import type { UpdateMode } from './remote-node-protocol.js';
 
 /** Launcher 对外暴露的运行态（绝不含 bridgeSecret 以外的敏感字段）。 */
 export interface RuntimeInfo {
@@ -59,7 +60,10 @@ export interface AcpVersionStatus {
   readonly agyCliUpdateRequired?: boolean;
   readonly minRecommendedAgyVersion?: string;
   readonly pluginCommit?: string;
-  readonly updateMode?: 'git' | 'docker-hot' | 'docker-readonly' | 'readonly';
+  readonly installedVersion?: string;
+  readonly installedCommit?: string;
+  readonly restartRequired?: boolean;
+  readonly updateMode?: UpdateMode;
 }
 
 /** GET /ui/acp/status 的轻量快照。 */
@@ -1113,7 +1117,10 @@ export interface StatusUpdatePayload {
   readonly agyCliUpdateRequired?: boolean;
   readonly minRecommendedAgyVersion?: string;
   readonly pluginCommit?: string;
-  readonly updateMode?: 'git' | 'docker-hot' | 'docker-readonly' | 'readonly';
+  readonly installedVersion?: string;
+  readonly installedCommit?: string;
+  readonly restartRequired?: boolean;
+  readonly updateMode?: UpdateMode;
   enabled: boolean;
   conversationEnabled?: boolean;
   conversationId?: string;

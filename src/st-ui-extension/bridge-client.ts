@@ -5,14 +5,15 @@
  * - 所有事件 data 均为 `{ eventId, type, ts, payload }` 单行 JSON。
  */
 
-import type {
-  RemoteNodeUpdateCheckResponse,
-  RuntimePlatform,
-  UpdateMode,
-  RemoteNodeUpdateResponse,
-  RemoteNodeAgyUpgradeResponse,
-  RemoteNodeRestartResponse,
-  SystemUpdateStatusResponse,
+import {
+  isUpdateMode,
+  type RemoteNodeUpdateCheckResponse,
+  type RuntimePlatform,
+  type UpdateMode,
+  type RemoteNodeUpdateResponse,
+  type RemoteNodeAgyUpgradeResponse,
+  type RemoteNodeRestartResponse,
+  type SystemUpdateStatusResponse,
 } from '../shared/remote-node-protocol.js';
 import type { AcpVersionStatus, PresetSnapshot, StaleBindingNotice } from '../shared/protocol.js';
 import {
@@ -453,6 +454,8 @@ export interface AcpAuthStatusResponse extends AcpVersionStatus {
   localAgyAvailable?: boolean;
   noAvailableNodes?: boolean;
   authMode?: 'local_web' | 'remote_web' | 'remote_terminal';
+  /** 服务端显式返回的错误类型（例如多用户拒绝时的 `multi_user_unsupported`）。 */
+  errorType?: string;
 }
 
 /* ------------------------------------------------------------------ *
@@ -485,6 +488,10 @@ export interface AcpNodesStateResponse {
   usageNodeScope: string;
   remoteNodes: AcpRemoteNodePublicItem[];
   clientInstanceId?: string;
+  /** 服务端显式返回的错误类型（例如多用户拒绝时的 `multi_user_unsupported`）。 */
+  errorType?: string;
+  errorCode?: string;
+  error?: string;
 }
 
 export interface AcpNodeMutatePayload {
@@ -536,6 +543,15 @@ export interface AcpNodeActivateResponse {
   activeNodeName: string;
   activeNodeType: 'local' | 'remote';
   busy?: boolean;
+  errorCode?: string;
+  error?: string;
+}
+
+export interface AcpNodePairingExportResponse {
+  ok: boolean;
+  id?: string;
+  pairingUri?: string;
+  hasCaPem?: boolean;
   errorCode?: string;
   error?: string;
 }
@@ -1146,6 +1162,56 @@ export interface LanAccessUpdateResponse extends LanAccessStatusResponse {
  */
 export type BridgeRuntimeEnv = 'docker' | 'linux' | 'windows' | 'macos' | 'unknown';
 
+/** 后端就绪态状态枚举（由 `GET /health` 的 `readiness.status` 下发）。 */
+export type BridgeReadinessStatus = 'ready' | 'needs-node' | 'degraded';
+
+/** 后端就绪态检查快照（脱敏，绝不含密钥或路径）。 */
+export interface BridgeReadiness {
+  storageWritable: boolean;
+  secretReady: boolean;
+  secretPersisted: boolean;
+  stSecretsReady: boolean;
+  v1Ready: boolean;
+  registryReady: boolean;
+  acpReady: boolean;
+  activeNodeAvailable?: boolean;
+  requiresNodeSetup: boolean;
+  status: BridgeReadinessStatus;
+  reasons: string[];
+}
+
+/** 归一化 `GET /health` 中的 `readiness`（旧服务端缺失时返回 `undefined`）。 */
+export function normalizeBridgeReadiness(value: unknown): BridgeReadiness | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const rawStatus = typeof raw.status === 'string' ? raw.status.trim() : '';
+  const status: BridgeReadinessStatus =
+    rawStatus === 'ready' || rawStatus === 'needs-node' || rawStatus === 'degraded'
+      ? rawStatus
+      : raw.requiresNodeSetup === true
+        ? 'needs-node'
+        : 'ready';
+  const reasons = Array.isArray(raw.reasons)
+    ? raw.reasons
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0 && item.length <= 64 && /^[a-zA-Z0-9_-]+$/.test(item))
+    : [];
+  return {
+    storageWritable: raw.storageWritable !== false,
+    secretReady: raw.secretReady !== false,
+    secretPersisted: raw.secretPersisted !== false,
+    stSecretsReady: raw.stSecretsReady !== false,
+    v1Ready: raw.v1Ready !== false,
+    registryReady: raw.registryReady !== false,
+    acpReady: raw.acpReady !== false,
+    ...(typeof raw.activeNodeAvailable === 'boolean' ? { activeNodeAvailable: raw.activeNodeAvailable } : {}),
+    requiresNodeSetup: raw.requiresNodeSetup === true || status === 'needs-node',
+    status,
+    reasons,
+  };
+}
+
 /** 后端健康信息（`GET /health`）的前端归一化视图。 */
 export interface BridgeHealthInfo {
   bootId?: string;
@@ -1162,6 +1228,8 @@ export interface BridgeHealthInfo {
   paused: boolean;
   /** 服务端可选的补充模式标识（缺失时省略）。 */
   mode?: string;
+  /** 阶段 1 后端就绪态检查快照（旧服务端缺失时省略）。 */
+  readiness?: BridgeReadiness;
 }
 
 /** `POST /ui/acp/pause` 与 `POST /ui/acp/resume` 的共用响应体。 */
@@ -1192,8 +1260,12 @@ function normalizeVersionStatus(raw: Record<string, unknown>): AcpVersionStatus 
     ...(typeof raw.minRecommendedAgyVersion === 'string'
       ? { minRecommendedAgyVersion: raw.minRecommendedAgyVersion.trim() } : {}),
     ...(typeof raw.pluginCommit === 'string' ? { pluginCommit: raw.pluginCommit.trim() } : {}),
-    ...(mode === 'git' || mode === 'readonly' || mode === 'docker-hot' || mode === 'docker-readonly'
-      ? { updateMode: mode } : {}),
+    ...(typeof raw.installedVersion === 'string' && raw.installedVersion.trim()
+      ? { installedVersion: raw.installedVersion.trim() } : {}),
+    ...(typeof raw.installedCommit === 'string' && raw.installedCommit.trim()
+      ? { installedCommit: raw.installedCommit.trim() } : {}),
+    ...(typeof raw.restartRequired === 'boolean' ? { restartRequired: raw.restartRequired } : {}),
+    ...(isUpdateMode(mode) ? { updateMode: mode } : {}),
   };
 }
 
@@ -1207,6 +1279,8 @@ export interface BridgePluginStatusResponse extends AcpVersionStatus {
   acpConnected?: boolean;
   engineMode?: string;
   bridgeV1Url?: string;
+  dockerRemoteOnly?: boolean;
+  canRestartService?: boolean;
 }
 
 /** 归一化 `GET /ui/acp/status`：脏值 / 非对象一律安全收口，绝不抛错。 */
@@ -1226,6 +1300,8 @@ export function normalizeBridgePluginStatus(value: unknown): BridgePluginStatusR
     ...(typeof raw.acpConnected === 'boolean' ? { acpConnected: raw.acpConnected } : {}),
     ...(engineMode ? { engineMode } : {}),
     ...(bridgeV1Url ? { bridgeV1Url } : {}),
+    ...(typeof raw.dockerRemoteOnly === 'boolean' ? { dockerRemoteOnly: raw.dockerRemoteOnly } : {}),
+    ...(typeof raw.canRestartService === 'boolean' ? { canRestartService: raw.canRestartService } : {}),
   };
 }
 
@@ -1260,6 +1336,7 @@ export function normalizeBridgeHealthInfo(value: unknown): BridgeHealthInfo {
     typeof raw.pluginVersion === 'string' ? raw.pluginVersion.trim() : '';
   const mode = typeof raw.mode === 'string' ? raw.mode.trim() : '';
   const commit = raw.commit ?? raw.pluginCommit;
+  const readiness = normalizeBridgeReadiness(raw.readiness);
   return {
     // 严格布尔：只有服务端**明确**下发 true 才算健康。
     ok: raw.ok === true,
@@ -1271,6 +1348,7 @@ export function normalizeBridgeHealthInfo(value: unknown): BridgeHealthInfo {
     runtimeEnv: normalizeBridgeRuntimeEnv(raw.runtimeEnv),
     paused: raw.paused === true,
     ...(mode ? { mode } : {}),
+    ...(readiness ? { readiness } : {}),
   };
 }
 
@@ -2089,6 +2167,22 @@ export function normalizeAcpAuthStatusResponse(
   if (raw.authMode === 'remote_web' || raw.authMode === 'local_web' || raw.authMode === 'remote_terminal') {
     result.authMode = raw.authMode;
   }
+  const errObj =
+    raw.error && typeof raw.error === 'object' && !Array.isArray(raw.error)
+      ? (raw.error as Record<string, unknown>)
+      : null;
+  const errorType =
+    typeof errObj?.type === 'string' && errObj.type.trim()
+      ? errObj.type.trim()
+      : typeof raw.type === 'string' && raw.type.trim()
+        ? raw.type.trim()
+        : undefined;
+  if (errorType) {
+    result.errorType = errorType;
+  }
+  if (!result.message && typeof errObj?.message === 'string' && errObj.message.trim()) {
+    result.message = errObj.message.trim();
+  }
   return result;
 }
 
@@ -2419,6 +2513,30 @@ export function normalizeAcpNodesStateResponse(value: unknown): AcpNodesStateRes
     typeof stateObj.clientInstanceId === 'string' && stateObj.clientInstanceId.trim()
       ? stateObj.clientInstanceId.trim()
       : undefined;
+  const errObj =
+    top.error && typeof top.error === 'object' && !Array.isArray(top.error)
+      ? (top.error as Record<string, unknown>)
+      : null;
+  const errorType =
+    typeof errObj?.type === 'string' && errObj.type.trim()
+      ? errObj.type.trim()
+      : typeof top.type === 'string' && top.type.trim()
+        ? top.type.trim()
+        : undefined;
+  const errorCode =
+    typeof errObj?.code === 'string' && errObj.code.trim()
+      ? errObj.code.trim()
+      : typeof top.code === 'string' && top.code.trim()
+        ? top.code.trim()
+        : undefined;
+  const errorMessage =
+    typeof errObj?.message === 'string' && errObj.message.trim()
+      ? errObj.message.trim()
+      : typeof top.message === 'string' && top.message.trim()
+        ? top.message.trim()
+        : typeof top.error === 'string' && top.error.trim()
+          ? top.error.trim()
+          : undefined;
   return {
     ok: top.ok === true,
     activeNodeId,
@@ -2432,6 +2550,13 @@ export function normalizeAcpNodesStateResponse(value: unknown): AcpNodesStateRes
     usageNodeScope,
     remoteNodes,
     ...(clientInstanceId ? { clientInstanceId } : {}),
+    ...(top.ok === true
+      ? {}
+      : {
+          ...(errorType ? { errorType } : {}),
+          ...(errorCode ? { errorCode } : {}),
+          ...(errorMessage ? { error: errorMessage } : {}),
+        }),
   };
 }
 
@@ -2522,8 +2647,7 @@ export function normalizeAcpNodeTestResponse(value: unknown): AcpNodeTestRespons
     ...(localProtocolVersion !== undefined ? { localProtocolVersion } : {}),
     ...(typeof pluginVersion === 'string' && pluginVersion.trim() ? { pluginVersion: pluginVersion.trim() } : {}),
     ...(nodeVersion ? { nodeVersion } : {}),
-    ...(updateMode === 'git' || updateMode === 'docker-hot' ||
-      updateMode === 'docker-readonly' || updateMode === 'readonly' ? { updateMode } : {}),
+    ...(isUpdateMode(updateMode) ? { updateMode } : {}),
     ...(platform === 'linux' || platform === 'win32' || platform === 'darwin' ||
       platform === 'other' ? { platform } : {}),
     ...(typeof bootId === 'string' && bootId.trim() ? { bootId: bootId.trim() } : {}),
@@ -3208,6 +3332,8 @@ export interface StatusUpdatePayload extends AcpVersionStatus, BridgeLayerStatus
   localAgyAvailable?: boolean;
   noAvailableNodes?: boolean;
   authMode?: 'local_web' | 'remote_web' | 'remote_terminal';
+  /** 服务端显式返回的错误类型（例如多用户拒绝时的 `multi_user_unsupported`）。 */
+  errorType?: string;
 }
 
 /** 手动一键重同步请求体。 */
@@ -3902,10 +4028,14 @@ async function requestJson<T>(
           const error = typeof raw.error === 'object' && raw.error
             ? raw.error as Record<string, unknown> : raw;
           const code = String(error.code ?? raw.code ?? (typeof raw.error === 'string' ? raw.error : ''));
+          const errorType = typeof error.type === 'string' ? error.type.trim() : '';
           const message = String(error.message || raw.message || (response.status === 409
             ? '当前服务忙碌，请稍后重试。' : '更新请求失败（HTTP ' + response.status + '）'));
           throw Object.assign(new Error(message), {
-            code, status: response.status, details: error.details ?? raw.details,
+            code,
+            ...(errorType ? { type: errorType } : {}),
+            status: response.status,
+            details: error.details ?? raw.details,
           });
         }
         if (options.acceptErrorBody === true) {
@@ -6888,7 +7018,7 @@ export class BridgeClient {
     );
   }
 
-  getSystemUpdateStatus(): Promise<SystemUpdateStatusResponse> {
+  getSystemUpdateStatus(): Promise<SystemUpdateStatusResponse & { dockerRemoteOnly?: boolean }> {
     return this.updateRequest('system/update-status', 'GET');
   }
 
@@ -7133,6 +7263,79 @@ export class BridgeClient {
         )
           ? { errorCode: 'REMOTE_NODE_TIMEOUT', error: '测试远端节点超时，请检查节点地址、端口与防火墙' }
           : { errorCode: 'REMOTE_NODE_UNREACHABLE', error: formatBridgeRequestError(error) }),
+      };
+    }
+  }
+
+  /** 按需导出已保存远端节点的配对串（`POST /ui/acp/nodes/:id/pairing`）。 */
+  async exportAcpNodePairing(id: string): Promise<AcpNodePairingExportResponse> {
+    const cleanId = String(id ?? '').trim();
+    if (!cleanId) {
+      return {
+        ok: false,
+        errorCode: 'REMOTE_NODE_NOT_FOUND',
+        error: '未指定有效的远端节点。',
+      };
+    }
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        `/ui/acp/nodes/${encodeURIComponent(cleanId)}/pairing`,
+        { method: 'POST', body: JSON.stringify({}) },
+        { acceptErrorBody: true, timeoutMs: 10_000 },
+      );
+      const pairingUri =
+        typeof response?.pairingUri === 'string' && response.pairingUri.trim()
+          ? response.pairingUri.trim()
+          : '';
+      const ok = response?.ok === true && pairingUri.length > 0;
+      if (ok) {
+        const resId =
+          typeof response?.id === 'string' && response.id.trim()
+            ? response.id.trim()
+            : cleanId;
+        return {
+          ok: true,
+          id: resId,
+          pairingUri,
+          hasCaPem: response?.hasCaPem === true,
+        };
+      }
+      const errObj =
+        response?.error && typeof response.error === 'object' && !Array.isArray(response.error)
+          ? (response.error as Record<string, unknown>)
+          : null;
+      const errorCode =
+        typeof response?.code === 'string' && response.code.trim()
+          ? response.code.trim()
+          : typeof response?.errorCode === 'string' && response.errorCode.trim()
+            ? response.errorCode.trim()
+            : typeof errObj?.type === 'string' && errObj.type.trim()
+              ? errObj.type.trim()
+              : typeof response?.error === 'string' && response.error.trim()
+                ? response.error.trim()
+                : 'REMOTE_NODE_PAIRING_EXPORT_FAILED';
+      const error =
+        typeof response?.message === 'string' && response.message.trim()
+          ? response.message.trim()
+          : typeof errObj?.message === 'string' && errObj.message.trim()
+            ? errObj.message.trim()
+            : typeof response?.error === 'string' && response.error.trim()
+              ? response.error.trim()
+              : '导出配对串失败，请稍后重试。';
+      return {
+        ok: false,
+        errorCode,
+        error,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        errorCode: /AbortError|TimeoutError|timed?\s*out|超时/i.test(
+          String((error as { name?: unknown } | null)?.name ?? '') + ' ' + String(error),
+        )
+          ? 'REMOTE_NODE_TIMEOUT'
+          : 'REMOTE_NODE_PAIRING_EXPORT_FAILED',
+        error: formatBridgeRequestError(error),
       };
     }
   }
