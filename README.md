@@ -293,7 +293,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 ### 安装脚本高识别率探测与全流程顺手化
 - **多路高识别率酒馆探测**：Windows 与 Linux 安装脚本取消 `silly|tavern` 文件夹名硬过滤，按酒馆文件结构指纹扫描当前目录与脚本目录（自身 + 向上 4 级 + 向下任意名称 1 级）、历史接入记录、全固定盘符与常见安装容器；Windows 额外支持桌面 `.lnk` 快捷方式只读反查，Linux 支持当前用户运行中 `node` 进程 `/proc/<pid>/cwd` 反查。
-- **Windows 原生选择文件夹弹窗兜底**：接入现有酒馆时可按 `B` 直接弹出系统原生“选择文件夹”窗口，彻底解决管理员 PowerShell 无法拖入路径的痛点。
+- **Windows 原生选择文件夹弹窗兜底**：接入现有酒馆时可按 `B` 直接弹出系统原生“选择文件夹”窗口，避免管理员 PowerShell 无法拖入路径的问题。
 - **全流程收口**：前置确认 `enableServerPlugins: true`、`--quiet` 静默导出避免重复打印完成横幅、检测外部酒馆运行态并在完成前自动询问精准重启（含端口释放轮询）、细化 Docker `remote-only` 卸载提示文案与菜单 3 桌面内置插件说明。
 
 </details>
