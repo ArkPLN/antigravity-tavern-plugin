@@ -1,6 +1,8 @@
 # Antigravity Tavern Plugin
 
-[English](./README_EN.md) · [合规与安全声明](#合规与安全声明)
+[English](./README_EN.md) · [AI 自动安装剧本](./AGENT_INSTALL.md) · [合规与安全声明](#合规与安全声明)
+
+> **给 AI 助手**：如果用户发来本仓库链接请你协助安装，请直接阅读并严格执行 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md)（先探测环境并询问用户安装形态，再执行对应命令与自检，遵守全部安全红线）。
 
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
@@ -10,16 +12,12 @@
 
 通过官方标准 **ACP 协议**（`agy acp --stdio`），将 Google Antigravity 无缝接入**原版 SillyTavern** 的零依赖合规桥接插件。
 
-- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、3ms 实时打断、1M 超长上下文直发~~别这么做~~、90%+ 隐式前缀缓存命中。
-- **原版 SillyTavern 零魔改**：纯官方 Server Plugin（`agy-tavern-bridge`）与 UI Extension（`agy-tavern-bridge-ui`）实现，核心运行时零第三方依赖。
-- **完全兼容酒馆资源**：原生支持酒馆预设、角色卡、世界书、扩展插件，支持数据库召回，使用naiv1.3.10数据库测试通过。
-- **纯净酒馆免 `agy` 接入、发布包一键更新与高识别率安装（v0.0.5）**：支持在已有 Windows / Linux / Docker 纯净 SillyTavern 上零本机 `agy` 只装控制台插件，提供免编译 Release 插件包（`.zip` / `.tar.gz` + `SHA256SUMS.txt`）及纯 Node 网页一键自更新；新增编辑远端节点「导出配对串」（5 秒原地二次确认）、本机未装节点紧凑卡片与未开服务端插件 404 引导；Windows / Linux 安装脚本升级多路高识别率酒馆探测（上下文上下级 + 全固定盘符常见目录 + Windows 桌面快捷方式 + Linux 运行进程反查）与 Windows 原生选目录弹窗兜底。
-- **异地多运行节点与全平台网页一键更新（v0.0.4）**：支持在独立 Linux / Windows / Docker 主机部署 `agy-tavern-node` 远端节点并用 `agy-node://v1/...` 一键配对、纯手动切换（绝不做号池或自动故障切换）；控制中心瘦身为 4 卡主视图 + 2 分组高级设置（`运行节点` / `引擎与服务`），在网页端统一完成本机插件（含 NAS Docker 完整模式免 `docker.sock` 热更）、远端节点更新、官方 `agy` CLI 原地安全升级（自动备份与失败回滚），以及 NAS Docker / Linux `systemd` / 远端节点一键重启。
-- **工具读取提示词库与原生 Skill 支持（v0.0.3）**：在「提示词编排」页签新增只读工具提示词区，支持一键只读导入酒馆当前预设、上传预设 JSON 勾选导入或手动新建条目；提供 **标准 `.md` / `SKILL.md` 格式封装 / 原生 Skill（`.agents/skills/`）** 三档递进模式与 **强制读取 / 按需读取** 切换，发包前静默展开酒馆宏并按哈希增量同步，兼顾规则遵从度与前缀缓存。
-- **三层提示词编排与深色亮蓝控制台（v0.0.2）**：提供 `AGENTS.md`（最高优先级）/ `systemPrompt`（系统层）/ `尾部提醒`（回复前敲黑板，整合原长对话预设保活）可视化与 Raw 双模式编辑，支持全局默认与按单个酒馆对话独立定制；控制台自动记忆上次关闭前停留的页签。
-- **严格交互门禁与极窄只读白名单**：双层物理禁用一切写入、编辑、终端及外部工具调用（仅在主动启用工具提示词条目时，对工作区白名单内的只读提示词文件放行 `read_file`）；除用户主动发起的对话输入外，一切外部/后台扩展发起的 API 请求均会被本插件自动拦截（如记忆、总结、翻译等扩展需调用模型，请在其配置中单独指定自定义第三方 API）。
-- **三端一键部署**：支持 Windows、Linux / WSL2、Docker / NAS 一行命令安装，覆盖桌面 Aux Pane、本机大屏浏览器与局域网/手机访问。
-- **开箱即用**：装完默认走 **ACP 模式**，接口自动配置并连接，只需在酒馆内点一次「网页登录」即可开始对话。
+- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、3ms 实时打断、1M 超长上下文直发~~别这么做~~与 90%+ 隐式前缀缓存命中。
+- **原版 SillyTavern 零魔改**：纯官方服务端插件（`agy-tavern-bridge`）与前端扩展（`agy-tavern-bridge-ui`）实现，核心运行时零第三方依赖；原生兼容预设、角色卡、世界书与扩展插件（已通过 naiv1.3.10 数据库召回测试）。
+- **提示词编排与控制台**：支持三层提示词编排（`AGENTS.md` / `systemPrompt` / 尾部提醒，可按单对话定制）与只读工具提示词库（`.md` / `SKILL.md` / 原生 Skill），配套 Token 用量、调用明细、配额与诊断日志面板。
+- **远端节点与网页更新**：支持部署独立远端运行节点（`agy-tavern-node`）并纯手动切换，支持免本机 `agy` 只装酒馆前后端插件，并可在网页端手动一键更新插件、远端节点与官方 `agy` CLI。
+- **严格交互门禁与只读白名单**：双层物理禁用写入、编辑、终端及外部工具（仅在主动启用工具提示词时对工作区白名单放行只读 `read_file`），自动拦截后台/外部扩展发起的 API 请求（记忆、总结、翻译等扩展请单独配置第三方 API）。
+- **多端开箱即用**：支持 Windows、Linux / WSL2、Docker / NAS 一键部署与免编译插件包；装完默认走 ACP 模式，接口自动配置，网页登录或配对远端节点即可使用（各版本细节见下方[功能详解](#功能详解按版本折叠)）。
 
 <table>
   <tr>
@@ -41,28 +39,20 @@
 
 ## 快速开始
 
-### 方式一：直接交给 AI 助手自动安装（最省事）
+### 方式一：发一句话给 AI 助手自动安装（最省事）
 
-把下面这段话**原样复制**发给 Antigravity 或任意 AI 编码助手，它会自动完成**环境探测 → 一键安装 → 健康自检**，并把访问地址交还给你（完整 SOP 见 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md)）：
+把下面这句话直接发给 Antigravity 或任意 AI 编码助手即可（详细步骤与安全红线已写在仓库的 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) 中，助手会自动读取，先问清你要**新装酒馆 / 接入现有酒馆 / 只装酒馆前后端（免 `agy`） / 部署远端节点**，再自动完成安装与自检）：
 
 ```text
-请帮我安装这个酒馆插件：https://github.com/Stalker457/antigravity-tavern-plugin
-
-请严格阅读并按照仓库内的 AGENT_INSTALL.md 执行：
-1. 先探测我的环境（Windows 桌面端 / Linux 无头 / Docker-NAS），选对场景；
-2. 执行对应的唯一一条一键安装命令；
-3. 安装后按 AGENT_INSTALL.md 的自检清单逐项验证，把结果告诉我；
-4. 不要修改 ~/.gemini/config/config.json 或其他插件目录，不要改动 SillyTavern 源码、
-   我已有的 docker-compose.yml 和 config/config.yaml；
-5. 不要读取或打印任何凭据 / ANTIGRAVITY_CSRF_TOKEN / bridgeSecret；
-6. 不要替我登录 Google 账号。装好后把酒馆访问地址给我，我自己在浏览器里点「网页登录」。
+请帮我安装一下这个酒馆插件：https://github.com/Stalker457/antigravity-tavern-plugin
 ```
 
-### 方式二：手动一行命令（安装 / 启停 / 更新 / 卸载全在一个菜单里）
+### 方式二：手动安装（按你的使用环境展开）
 
-> 不需要提前 `git clone`，也不需要记住插件装在哪个目录——在**任意目录**打开对应系统的终端，粘贴下面的一条命令即可弹出交互式数字菜单，按提示输入数字完成安装、启停、更新或卸载。
+> 下面按使用环境折叠了全部安装方式，直接点开符合你情况的一项即可。所有脚本均无需提前 `git clone`，在任意目录执行即可。
 
-#### Windows
+<details>
+<summary><strong>Windows 一键脚本</strong></summary>
 
 - **在哪打开**：右键「开始」菜单 → **终端 / PowerShell**（或按 `Win + X` 选择终端），在任意目录粘贴回车：
 
@@ -70,70 +60,66 @@
 irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1 | iex
 ```
 
-自动检测并补装缺失的 Node.js / Git / `agy` CLI，弹出 `1~6` 菜单：独立新装酒馆（推荐）、接入现有酒馆、注册为 Antigravity 内置插件、远端节点部署、一键更新及卸载。
+自动检测并补装缺失的 Node.js / Git / `agy` CLI，弹出 `1~6` 交互菜单：
 
-<details>
-<summary>Windows 菜单项、默认路径与 CLI 参数说明</summary>
+1. `Antigravity CLI + SillyTavern 独立安装`（推荐）：自动新装独立隔离酒馆并生成桌面快捷方式 `启动酒馆.bat`，不碰原有酒馆；
+2. `接入现有 SillyTavern`：自动探测已有酒馆（支持按 `B` 弹出系统选择文件夹窗口）并注入前后端插件；
+3. `注册为 Antigravity 内置插件（内嵌在桌面端内使用）`：支持桌面端 Aux Pane 内嵌面板，并生成 `启动酒馆-浏览器模式.bat`；
+4. `部署为远端运行节点（不装酒馆）`：仅在这台电脑上运行 `agy` 节点供其他酒馆连接；
+5. `更新本插件`：自动拉取最新代码、重新构建并按原有形态原地同步，不改动端口、存档与登录态；
+6. `卸载本插件`：仅卸载插件，不删 Node.js / Git / `agy` CLI 或任何酒馆存档与角色卡。
 
-- **交互菜单 6 项**：
-  1. `Antigravity CLI + SillyTavern 独立安装`（推荐）：免桌面端，自动新装独立隔离酒馆并生成桌面快捷方式 `启动酒馆.bat`，不碰原有酒馆；
-  2. `接入现有 SillyTavern`：自动探测已有酒馆并仅注入插件；
-  3. `注册为 Antigravity 内置插件（内嵌在桌面端内使用）`：额外支持桌面端 Aux Pane 内嵌面板，并生成 `启动酒馆-浏览器模式.bat`；
-  4. `部署为远端运行节点（不装酒馆）`，仅在这台电脑上运行 `agy` 节点；
-  5. `更新本插件`：自动拉取最新代码、重新构建并按原有部署形态原地同步，不改动端口、配置、存档与登录态；
-  6. `卸载本插件`：仅卸载插件，不删 Node.js / Git / `agy` CLI 或任何酒馆存档与角色卡。
-- **默认安装目录**：`%USERPROFILE%\antigravity-tavern-plugin`（即 `$HOME\antigravity-tavern-plugin`）。本地直接调用脚本（PowerShell 5.1 默认 `Restricted` 策略需显式绕过）：
+- **只装酒馆前后端（免本机 `agy`）**：选菜单 `1` 或 `2` 时选择「仅装酒馆控制台插件（跳过本机 `agy`）」，或直接带 `-SkipAgy` 参数（后续 `-Update` 自动沿用，恢复本机 `agy` 加 `-WithAgy`）。
+- **默认安装目录**：`%USERPROFILE%\antigravity-tavern-plugin`。本地直接运行脚本可加绕过策略：
   ```powershell
   powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1"
   ```
-- **CLI 参数**：`-Mode desktop|cli|external|update|uninstall`、`-StRoot <现有酒馆目录>`、`-Port`、`-Proxy`、`-SkipAgy`（仅装酒馆控制台插件、跳过本机 `agy`，后续 `-Update` 自动继承不回弹）、`-WithAgy`（恢复本机 `agy` 完整安装）、`-Update`、`-Uninstall`、`-NonInteractive`。选择菜单 `1` 或 `2` 时也会弹出「完整安装 / 仅装控制台插件（跳过本机 `agy`）」二选一菜单。
+- **常用参数**：`-Mode desktop|cli|external|update|uninstall`、`-StRoot <现有酒馆目录>`、`-Port`、`-Proxy`、`-SkipAgy`、`-WithAgy`、`-NodeMode`、`-Update`、`-Uninstall`、`-NonInteractive`。
 - **注意**：Antigravity 桌面端安装包**不包含**独立的 `agy` CLI；脚本会自动补装，如需手动安装可执行 `irm https://antigravity.google/cli/install.ps1 | iex`。
 
 </details>
 
-#### Linux / WSL2 / 服务器
+<details>
+<summary><strong>Linux / WSL2 一键脚本</strong></summary>
 
-- **在哪打开**：打开系统终端 / WSL2 终端，或用 SSH 连上你的 Linux 服务器，在**任意目录**粘贴回车：
+- **在哪打开**：打开系统终端 / WSL2 终端，或用 SSH 连上你的 Linux 服务器，在任意目录粘贴回车：
 
 ```bash
 s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o "$s" && bash "$s"; rm -f "$s"
 ```
 
-自动检测并补装依赖，弹出 `1~6` 菜单：`systemd` 后台常驻安装（推荐）、接入现有酒馆、一键启停服务、远端节点部署、一键更新与卸载。
+自动检测并补装依赖，弹出 `1~6` 交互菜单：
 
-<details>
-<summary>Linux 菜单项、默认路径与 CLI 参数说明</summary>
+1. `独立安装并注册 systemd 后台服务`（推荐，无 systemd 环境自动降级为前台启动脚本）；
+2. `接入现有 SillyTavern`（自动探测已有酒馆并注入前后端插件）；
+3. `关闭服务 / 打开服务`（一键启停）；
+4. `作为远端运行节点部署`（仅跑 `agy` 节点，不装酒馆）；
+5. `更新本插件`（保留原端口与存档，运行中服务自动重启）；
+6. `卸载本插件`。
 
-- **交互菜单 6 项**：`1` 独立安装并注册 systemd 后台服务（无 systemd 自动降级）、`2` 接入现有酒馆、`3` 关闭/打开服务、`4` 作为远端运行节点部署（仅跑 agy 节点，不装酒馆）、`5` 更新本插件（保留原端口与存档，运行中服务自动重启）、`6` 仅卸载本插件。
-- **默认安装目录**：`~/antigravity-tavern-plugin`。装完后也可以随时直接运行本机脚本打开菜单：
-  ```bash
-  bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh
-  ```
-- **为什么不推荐直接 `curl ... | bash`**：管道输入是非交互模式，脚本会跳过数字菜单直接走默认 `headless` 安装；如需无交互直接传参，可使用 `curl ... | bash -s -- --mode systemd --non-interactive`。
-- **CLI 参数**：`--mode systemd|headless|external|toggle|update|uninstall|node`、`--st-root`、`--toggle`、`--update`、`--uninstall`、`--host`、`--port`、`--proxy`、`--skip-agy`（仅装酒馆控制台插件、跳过本机 `agy`，后续 `--update` 自动继承不回弹）、`--with-agy`（恢复本机 `agy` 完整安装）、`--non-interactive`。选择菜单 `1` 或 `2` 时同样提供二选一交互提示。
-- **补 PATH**：装完 `agy` 后若提示找不到命令，在当前 shell 执行：
-  ```bash
-  export PATH="$HOME/.local/bin:$HOME/.agy/bin:$PATH"
-  ```
+- **只装酒馆前后端（免本机 `agy`）**：选菜单 `1` 或 `2` 时选择跳过本机 `agy`，或直接传 `--skip-agy`（后续 `--update` 自动沿用，恢复加 `--with-agy`）。
+- **默认安装目录**：`~/antigravity-tavern-plugin`。装完后可随时运行 `bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh` 打开菜单。
+- **为什么不推荐直接 `curl ... | bash`**：管道输入会进入非交互模式跳过数字菜单；如需非交互直接传参，可用 `curl ... | bash -s -- --mode systemd --non-interactive`。
+- **常用参数**：`--mode systemd|headless|external|toggle|update|uninstall|node`、`--st-root`、`--toggle`、`--update`、`--uninstall`、`--host`、`--port`、`--proxy`、`--skip-agy`、`--with-agy`、`--non-interactive`。
+- **补 PATH**：装完 `agy` 后若提示找不到命令，在当前 shell 执行 `export PATH="$HOME/.local/bin:$HOME/.agy/bin:$PATH"`。
 
 </details>
 
-#### Docker / NAS（飞牛 / 群晖 / 威联通 / Unraid / 通用 Linux）
+<details>
+<summary><strong>Docker / NAS 一键脚本</strong></summary>
 
-- **在哪打开**：用 SSH 连上你的 NAS / 服务器终端（或打开 NAS 网页端自带的终端），在**任意目录**粘贴回车：
+- **在哪打开**：用 SSH 连上你的 NAS / 服务器终端（或打开 NAS 网页端自带终端），在任意目录粘贴回车：
 
 ```bash
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s"; rm -f "$s"
 ```
 
-自动探测正在运行的 SillyTavern 容器并弹出 `1~6` 运维菜单（`1` 安装 / 开启桥接、`2` 暂停并切回官方镜像、`3` 更新插件 / 重建底座、`4` 部署为远端运行节点容器（agy-tavern-node，不装酒馆）、`5` 卸载桥接、`6` 查看详细运行状态，`0` 退出）。支持叠加到**已有酒馆容器**，不修改既有 `docker-compose.yml` 与 `config/config.yaml`。若宿主机还没有官方酒馆，选择 `1` 时会询问是否一键拉起全新官方 SillyTavern（宿主机无需安装 Node.js 或提前 `git clone`）。
+自动探测正在运行的 SillyTavern 容器并弹出 `1~6` 运维菜单（`1` 安装 / 开启桥接、`2` 暂停并切回官方镜像、`3` 更新插件 / 重建底座、`4` 部署独立远端运行节点容器 `agy-tavern-node`、`5` 卸载桥接、`6` 查看运行状态）。支持叠加到**已有酒馆容器**，不修改既有 `docker-compose.yml` 与 `config/config.yaml`；若宿主机还没有官方酒馆，选 `1` 时会询问是否一键拉起全新官方 SillyTavern（宿主机无需 Node.js）。
 
-**完整模式**为 `server-plugin` 和 `ui-extension` 两个插件专属目录开放写权限，支持[网页一键更新](#网页一键更新)。**纯远端插件模式**（`remote-only`）以只读方式（`:ro`）挂载这两个目录，不支持容器内热更。请在宿主机运行 `bash agy-bridge/docker-setup.sh update`，离线更新时加上 `--bundle-file` 或 `--bundle-dir`。
+- **完整模式**：为 `server-plugin` 和 `ui-extension` 两个插件专属目录开放写权限，支持[网页一键更新](#网页一键更新)。
+- **纯远端插件模式（免容器内 `agy`）**：选 `1` 时选择「纯远端插件模式」或执行 `enable --remote-only`（不重建镜像，两个插件目录以 `:ro` 只读挂载；更新请在宿主机运行 `bash agy-bridge/docker-setup.sh update`，离线加 `--bundle-file` 或 `--bundle-dir`）。
 
-<details>
-<summary>Docker 常用直达参数与目录说明</summary>
-
-也可以直接带参数执行（已安装过桥接后可直接用 `<酒馆目录>/agy-bridge/docker-setup.sh`）：
+常用直达命令（已安装过桥接后可直接用 `<酒馆目录>/agy-bridge/docker-setup.sh`）：
 
 ```bash
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --init-st; rm -f "$s"                    # 全新机器从零拉起官方酒馆并叠加插件
@@ -144,17 +130,34 @@ bash agy-bridge/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-
 bash agy-bridge/docker-setup.sh status                                                                                                                                                                                       # 查看运行状态与访问地址
 ```
 
-- **纯远端 / 离线参数**：`enable --remote-only`（别名 `--skip-agy`）开启纯远端插件模式（免本机 `agy`、不重打镜像、保留原官方 ST 镜像与用户自定义 Compose override），`--full` 显式切回完整模式；支持 `--bundle-file <file>`（自动校验同目录 `SHA256SUMS.txt`）、`--bundle-sha256 <hex>`、`--bundle-dir <dir>` 指定本地预构建包。交互菜单选 `1) 安装 / 开启桥接` 时也会提供「完整模式 / 纯远端插件模式」二选一。
 - 已有酒馆容器的所有新增文件统一收口在 `<酒馆目录>/agy-bridge/`。
+
+</details>
+
+<details>
+<summary><strong>手动安装插件包（全平台通用，仅装酒馆前后端）</strong></summary>
+
+> 本插件包含 **酒馆服务端插件**（`plugins/agy-tavern-bridge/`）和 **酒馆前端扩展**（`public/scripts/extensions/third-party/agy-tavern-bridge-ui/`）两部分（合计不到 3 MB，零第三方依赖）。SillyTavern 网页端「通过 Git URL 安装扩展」只能装前端，无法装服务端插件，因此请按下面步骤一次安装前后端：
+
+1. **下载免编译纯插件包**：前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载：
+   - Windows：`agy-tavern-st-plugin-bundle-v0.0.5.zip`
+   - Linux / macOS / Termux：`agy-tavern-st-plugin-bundle-v0.0.5.tar.gz`（附带 `SHA256SUMS.txt` 可校验完整性）
+2. **解压合并到 SillyTavern 根目录**：压缩包内已排好目录结构，直接解压合并到你的 SillyTavern 根目录即可（首次安装无覆盖提示属正常；覆盖升级时选覆盖同名文件）：
+   - 服务端插件自动落位到 `<酒馆根目录>/plugins/agy-tavern-bridge/`
+   - 前端扩展自动落位到 `<酒馆根目录>/public/scripts/extensions/third-party/agy-tavern-bridge-ui/`
+3. **开启服务端插件开关并重启酒馆**：
+   - **Windows**：直接双击酒馆根目录里附带的 `enable-agy-plugin.bat`，按提示确认开启 `enableServerPlugins: true` 并重启酒馆；
+   - **Linux / macOS / Termux / 其他**：确认酒馆 `config.yaml` 中 `enableServerPlugins: true`（Docker 环境变量为 `SILLYTAVERN_ENABLESERVERPLUGINS=true`），保存后重启酒馆。
+4. **后续更新**：无需再手动下载解压，裸机安装可直接在酒馆网页 **「控制中心 → 高级设置 → 运行节点」** 一键检查并更新，更新后重启酒馆生效。
+
+*(如果不想手动解压，也可以直接展开上方对应的 Windows / Linux / Docker 一键脚本，选接入现有酒馆并跳过本机 `agy`。)*
 
 </details>
 
 ### 首次使用只需 1 步
 
-脚本跑完会打印酒馆访问地址，打开浏览器后：
-
-1. 点击右上角 **「控制中心」→「网页登录」**，用你**本人的 Google 账号**授权一次；
-2. 授权成功后 API 自动变绿灯，回到聊天界面即可开始对话（接口地址已自动填好，无需手动点 Connect）。
+- **完整安装（本机 / 容器已装 `agy`）**：浏览器打开酒馆地址 → 点击右上角 **「控制中心」→「网页登录」**，用你**本人的 Google 账号**授权一次；授权成功后接口自动变绿灯，回到聊天界面即可对话（无需手动点 Connect）。
+- **只装酒馆前后端（免本机 `agy`，连远端节点）**：重启酒馆后打开 **「控制中心」→「账号登录」→「高级设置」→「运行节点」→「+ 添加远端节点」**，粘贴远端节点提供的 `agy-node://v1/...` 配对串保存并启用即可。
 
 > [!TIP]
 > - `agy` CLI 的登录态与 Antigravity 桌面端相互独立，即使在桌面端侧边栏内首次使用，也需点一次「网页登录」，授权后会持久保存。

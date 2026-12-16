@@ -1,6 +1,8 @@
 # Antigravity Tavern Plugin
 
-[简体中文](./README.md) | **English**
+[简体中文](./README.md) | **English** · [AI Install SOP](./AGENT_INSTALL.md)
+
+> **For AI Agents**: When a user asks you to install this repository, read and follow [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) directly (detect the environment, ask which install mode the user wants, run the matching installer, verify health checks, and obey all safety boundaries).
 
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
@@ -30,47 +32,41 @@ A zero-dependency, compliant bridge plugin that connects **Google Antigravity** 
 ## Key Highlights
 
 - **Official ACP Protocol (`agy acp --stdio`)**: Spawns the unmodified official `agy` harness directly — zero binary patching, zero reverse-proxy server, zero long-lived OAuth token extraction.
-- **Unmodified Official SillyTavern**: Implemented purely as an official SillyTavern Server Plugin (`agy-tavern-bridge`) and UI Extension (`agy-tavern-bridge-ui`) with zero third-party runtime dependencies.
-- **Full SillyTavern Ecosystem Compatibility**: Works natively with character cards, presets, World Info, and extensions, with true streaming reasoning/thinking, ~3 ms real-time interrupt, and 90%+ implicit prefix cache hit rates.
-- **Clean SillyTavern Remote-Only Setup, Release-Bundle Self-Update & High-Recall Auto-Discovery (v0.0.5)**: Attach to any existing Windows / Linux / Docker SillyTavern without installing local `agy`, via sticky remote-only installers or prebuilt Release bundles (`.zip` / `.tar.gz` + `SHA256SUMS.txt`) with pure-Node WebUI one-click self-updates. Adds 5-second two-click **Export Pairing URI** when editing remote nodes, compact local-uninstalled cards, 404 server-plugin onboarding hints, multi-signal SillyTavern auto-discovery (context ancestors/children, all fixed drives & common containers, Windows desktop `.lnk` read-only parsing, Linux `/proc` process lookup), and a native Windows folder-picker fallback (`B`).
-- **Remote ACP Nodes & Full-Platform WebUI One-Click Updates (v0.0.4)**: Deploy lightweight `agy-tavern-node` instances on Linux / Windows / Docker with one-line `agy-node://v1/...` pairing and strictly manual node switching (zero pooling / zero auto-failover). Unified **Advanced Settings** (`Running Nodes` & `Engine & Service`) supports manual one-click WebUI updates for local plugins (including NAS Docker hot updates in full mode without `docker.sock`), remote nodes, safe in-place `agy` CLI upgrades (with backup & auto-rollback), and remote/Docker/systemd service restarts.
-- **3-Layer Prompt Orchestration & Read-Only Tool Prompts (v0.0.2 / v0.0.3)**: Manage `AGENTS.md`, `systemPrompt`, and Tail Reminder globally or per chat (Visual + Raw editor), plus an optional read-only Tool Prompt library supporting `.md`, `SKILL.md`, and native `.agents/skills/` modes.
-- **Strict Security & Interaction Gate**: `/v1/*` is loopback-locked (`127.0.0.1` / `::1`) with a fail-closed `bridgeSecret`; write/edit/shell/external tools are physically disabled across two layers (only narrowly allowing `read_file` inside the plugin workspace when Tool Prompts are explicitly enabled); silent background extension API calls are automatically blocked (`HumanIntentGate`).
-- **One-Command Cross-Platform Deployment**: Supports Windows (Desktop Aux Pane / Headless CLI), Linux / WSL2 (`systemd`), and Docker / NAS overlay deployments without modifying existing `docker-compose.yml` or `config.yaml`.
+- **Unmodified Official SillyTavern**: Implemented purely as a SillyTavern Server Plugin (`agy-tavern-bridge`) and UI Extension (`agy-tavern-bridge-ui`) with zero third-party runtime dependencies; natively compatible with presets, character cards, World Info, and extensions, with streaming thinking, ~3 ms interrupt, and 90%+ prefix cache hit rates.
+- **Prompt Orchestration & Control Panel**: Includes 3-layer prompt orchestration (`AGENTS.md` / `systemPrompt` / Tail Reminder, global or per chat) and a read-only Tool Prompt library (`.md` / `SKILL.md` / Native Skill), plus Token Usage, Call Details, Quotas, and Diagnostic Logs.
+- **Remote Nodes & WebUI Updates**: Supports self-hosted Remote ACP Nodes (`agy-tavern-node`) with strictly manual switching, plugin-only installs without local `agy`, and manual one-click WebUI updates for plugins, remote nodes, and official `agy` CLI.
+- **Strict Security & Interaction Gate**: `/v1/*` is loopback-locked (`127.0.0.1` / `::1`) with a fail-closed `bridgeSecret`; write/edit/shell/external tools are physically disabled across two layers (only allowing workspace-scoped `read_file` when Tool Prompts are enabled); silent background extension API calls are automatically blocked (`HumanIntentGate`).
+- **Cross-Platform Deployment**: Supports one-command installers for Windows, Linux / WSL2, and Docker / NAS, plus prebuilt plugin bundles for clean SillyTavern installs (see [Feature Guide](#feature-guide-collapsed-by-version) below for per-version details).
 
 ---
 
 ## Quick Start
 
-### Option 1: Let an AI Coding Assistant Install It (Recommended)
+### Option 1: Send One Line to an AI Coding Assistant (Recommended)
 
-Copy and paste the following prompt to Antigravity or any AI coding assistant (full agent SOP: [`AGENT_INSTALL.md`](./AGENT_INSTALL.md)):
+Send this single line to Antigravity or any AI coding assistant — all install steps, mode questions (fresh SillyTavern / existing SillyTavern / plugin-only without local `agy` / remote node only), health checks, and safety boundaries are documented in [`AGENT_INSTALL.md`](./AGENT_INSTALL.md):
 
 ```text
-Please install this SillyTavern bridge plugin for me: https://github.com/Stalker457/antigravity-tavern-plugin
-
-Strictly follow AGENT_INSTALL.md in the repository:
-1. Detect my environment (Windows Desktop / Linux Headless / Docker-NAS) and confirm the install mode with me first;
-2. Run the single matching installer command;
-3. Verify all post-install health checks in AGENT_INSTALL.md and report the result;
-4. Do NOT modify ~/.gemini/config/config.json, other plugin folders, SillyTavern source code, or my existing docker-compose.yml / config/config.yaml;
-5. Do NOT read or print any credentials, ANTIGRAVITY_CSRF_TOKEN, or bridgeSecret;
-6. Do NOT sign in to Google on my behalf. Give me the SillyTavern URL so I can sign in myself.
+Please install this SillyTavern plugin for me: https://github.com/Stalker457/antigravity-tavern-plugin
 ```
 
-### Option 2: Manual One-Command Installer
+### Option 2: Manual Installation (Expand Your Environment)
 
-Run the matching command from any directory — no manual `git clone` required. Each script launches an interactive menu covering install, start/stop, update, and uninstall.
+> Expand the section that matches your setup below. None of the installers require a manual `git clone`.
 
-#### Windows (PowerShell)
+<details>
+<summary><strong>Windows One-Command Installer</strong></summary>
 
 ```powershell
 irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1 | iex
 ```
 
-Automatically checks and installs missing Node.js / Git / `agy` CLI, then opens the `1–6` menu (standalone SillyTavern, attach to existing SillyTavern, register as an Antigravity built-in plugin embedded inside the Desktop app, Remote ACP Node deployment, update, uninstall). Pass `-SkipAgy` (or choose the plugin-only option in menu `1`/`2`) to install only the SillyTavern bridge & UI console without local `agy` (sticky across `-Update`; pass `-WithAgy` to restore).
+Automatically checks and installs missing Node.js / Git / `agy` CLI, then opens the `1–6` menu (standalone SillyTavern, attach to existing SillyTavern with auto-discovery and `B` native folder picker, register as an Antigravity built-in plugin embedded inside the Desktop app, Remote ACP Node deployment, update, uninstall). Pass `-SkipAgy` (or choose the plugin-only option in menu `1`/`2`) to install only the SillyTavern bridge & UI console without local `agy` (sticky across `-Update`; pass `-WithAgy` to restore).
 
-#### Linux / WSL2 / Server
+</details>
+
+<details>
+<summary><strong>Linux / WSL2 One-Command Installer</strong></summary>
 
 ```bash
 s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o "$s" && bash "$s"; rm -f "$s"
@@ -78,24 +74,44 @@ s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent
 
 Supports standalone `systemd` background service (recommended), attaching to an existing SillyTavern instance, toggling service state, Remote ACP Node deployment, updating, and uninstalling. Pass `--skip-agy` (or choose the plugin-only option in menu `1`/`2`) for remote-only client mode without local `agy` (sticky across `--update`; pass `--with-agy` to restore).
 
-#### Docker / NAS
+</details>
+
+<details>
+<summary><strong>Docker / NAS One-Command Installer</strong></summary>
 
 ```bash
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s"; rm -f "$s"
 ```
 
-Detects running SillyTavern containers and overlays the bridge cleanly under `<sillytavern-dir>/agy-bridge/` without changing `docker-compose.yml` or `config/config.yaml`. The script can also start a fresh official SillyTavern container or deploy a standalone `agy-tavern-node` container.
+Detects running SillyTavern containers and overlays the bridge cleanly under `<sillytavern-dir>/agy-bridge/` without changing `docker-compose.yml` or `config/config.yaml`. The script can also start a fresh official SillyTavern container (`enable --init-st`) or deploy a standalone `agy-tavern-node` container (`node-enable`).
 
-**Full mode** mounts the two plugin directories (`server-plugin` and `ui-extension`) with write access for one-click WebUI updates without `docker.sock`. **Remote-only plugin mode** (`enable --remote-only` or `--skip-agy`) mounts both directories read-only (`:ro`), so in-container updates are unavailable. Run `bash agy-bridge/docker-setup.sh update` on the host and add `--bundle-file` or `--bundle-dir` for offline updates.
+- **Full mode**: Mounts `server-plugin` and `ui-extension` with write access for one-click WebUI updates without `docker.sock`.
+- **Remote-only plugin mode (`enable --remote-only` or `--skip-agy`)**: Skips `agy` and keeps the original ST image with read-only (`:ro`) plugin mounts; update on the host via `bash agy-bridge/docker-setup.sh update` (add `--bundle-file` or `--bundle-dir` for offline updates).
+
+</details>
+
+<details>
+<summary><strong>Manual Plugin Bundle (Cross-Platform, Server + UI Only)</strong></summary>
+
+> This plugin consists of both a **Server Plugin** (`plugins/agy-tavern-bridge/`) and a **UI Extension** (`public/scripts/extensions/third-party/agy-tavern-bridge-ui/`, under 3 MB combined, zero third-party dependencies). SillyTavern's built-in "Install Extension via Git URL" only installs frontend UI files and cannot install the server plugin.
+
+1. Download the prebuilt bundle from [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest):
+   - Windows: `agy-tavern-st-plugin-bundle-v0.0.5.zip`
+   - Linux / macOS / Termux: `agy-tavern-st-plugin-bundle-v0.0.5.tar.gz` (with `SHA256SUMS.txt`)
+2. **Extract and merge into your SillyTavern root directory** (no overwrite prompt on first install is normal; overwrite existing files when upgrading) so both `plugins/agy-tavern-bridge/` and `public/scripts/extensions/third-party/agy-tavern-bridge-ui/` land in place.
+3. **Enable server plugins & restart SillyTavern**:
+   - **Windows**: Double-click `enable-agy-plugin.bat` in the SillyTavern root directory to enable `enableServerPlugins: true` and optionally restart that instance.
+   - **Other platforms**: Set `enableServerPlugins: true` in `config.yaml` (or `SILLYTAVERN_ENABLESERVERPLUGINS=true` in Docker) and restart SillyTavern.
+4. **Future updates**: Bare-metal installs can update directly with one click from **Control Center → Advanced Settings → Running Nodes**, then restart SillyTavern.
+
+</details>
 
 ---
 
-## First-Time Login (1 Step)
+## First-Time Setup (1 Step)
 
-Open the SillyTavern URL printed by the installer:
-
-1. Open **Control Center** (`控制中心`, top-right status bar) → click **Web Login** (`网页登录`) and sign in once with your **own Google account** (or run `agy acp --login` directly in your terminal if preferred).
-2. Once authorized, the API indicator turns green automatically — return to chat and start talking immediately.
+- **Full install (local / container `agy`)**: Open the SillyTavern URL → **Control Center** (`控制中心`) → click **Web Login** (`网页登录`) and sign in once with your **own Google account**. Once authorized, the API indicator turns green automatically.
+- **Plugin-only install (no local `agy`, remote node)**: Restart SillyTavern → open **Control Center → Account Login → Advanced Settings → Running Nodes → Add Remote Node**, paste the `agy-node://v1/...` pairing URI, and save & enable.
 
 > [!TIP]
 > The `agy` CLI login state is separate from Antigravity Desktop and is persisted inside an isolated `--app-data-dir antigravity-tavern-acp` directory.
