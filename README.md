@@ -458,9 +458,9 @@ Linux / Docker 交互部署优先推荐 VPN。未发现 VPN 时，识别到云�
 
 **插件运行时**：桥接服务严格限定在本地回环（127.0.0.1）。用户主动点击「网页登录」时，官方 `agy` CLI 跳转至 accounts.google.com 完成授权，模型通信由官方 `agy` CLI 自行完成。
 
-**手动在线更新**：检查版本或更新插件、节点时，执行更新的主机会按需访问可信仓库（默认 `github.com`），构建时可能访问 npm 软件源。除首次安装外，用户在控制中心手动点击「升级 `agy` CLI」并确认后，目标主机也会按需访问 `antigravity.google` 下载官方安装脚本。
+**手动在线更新**：检查版本或更新插件、节点时，执行更新的主机会按需访问可信仓库（默认 `github.com`，Docker / 非 Git 环境检查版本还会按需访问 `api.github.com`、`raw.githubusercontent.com`），构建时可能访问 npm 软件源。除首次安装外，用户在控制中心手动点击「升级 `agy` CLI」并确认后，目标主机也会按需访问 `antigravity.google` 下载官方安装脚本（允许跟随 HTTPS 重定向至 Google 官方下载域名：`*.google.com`、`*.googleapis.com`、`*.gstatic.com`）。
 
-**一键安装脚本**（仅部署阶段按需访问）：github.com、raw.githubusercontent.com、api.github.com（获取本仓库、SillyTavern 与 Git）；antigravity.google（安装官方 agy CLI）；nodejs.org、deb.nodesource.com（环境缺失时补装 Node.js）；api.ipify.org、ifconfig.me（仅在部署远端节点且用户未通过命令行参数或手动输入指定公网 IP 时，按需探测本机公网 IPv4 地址，不上传任何对话或配置数据）。
+**一键安装脚本**（仅部署阶段按需访问）：github.com、raw.githubusercontent.com、api.github.com（获取本仓库、SillyTavern 与 Git）；antigravity.google 及上述 Google 官方下载重定向域名（安装官方 agy CLI）；nodejs.org、deb.nodesource.com（环境缺失时补装 Node.js）；ghcr.io（拉取官方 SillyTavern 镜像 `ghcr.io/sillytavern/sillytavern:latest`）与 Docker Hub（拉取官方基础镜像 `node:24-bookworm-slim`，仅 Docker / NAS 部署与底座构建时）；api.ipify.org、ifconfig.me（仅在部署远端节点且用户未通过命令行参数或手动输入指定公网 IP 时，按需探测本机公网 IPv4 地址，不上传任何对话或配置数据）。
 
 ### 开发与验证
 
@@ -486,7 +486,7 @@ agy plugin validate .   # 官方插件清单与 hooks 校验
   - 双层禁止工具调用（ACP 工作区 `.agents/hooks.json` 物理拦截 + 客户端侧权限请求一律拒签）；
   - 严格拦截后台静默扩展（`HumanIntentGate` 仅放行人类真实交互触发），1:1 有状态会话增量 Diff，默认使用独立 `--app-data-dir antigravity-tavern-acp` 目录隔离；
   - 严守 **Remote Control** 合规边界：无论是桌面端 Aux Pane 远端酒馆反代（`remoteStUrl`）还是异地 Remote ACP Node，均不绕过人类实时触发门禁、不做无人值守自动化远程控制或账号池化，所有生成均由用户本人主动发起；
-  - 仅限**单账号个人私有使用**，不提供托管服务，不落盘任何长期 OAuth 凭据文件；对凭据边界有更高顾虑的用户，可不走酒馆内「网页登录」，直接在终端手动执行官方 `agy acp --login`。
+  - 仅限**个人私有合规使用**（支持用户自建远端运行节点的**纯手动切换**，绝不提供账号池化、429 自动故障切换、轮询负载均衡或跨节点额度聚合），不提供托管服务，不落盘任何长期 OAuth 凭据文件；对凭据边界有更高顾虑的用户，可不走酒馆内「网页登录」，直接在终端手动执行官方 `agy acp --login`。
 
 <details>
 <summary>展开查看完整条款对照、诚实残余提示与处罚范围说明</summary>
@@ -499,7 +499,7 @@ agy plugin validate .   # 官方插件清单与 hooks 校验
 | **禁止**抽取 / 转发 OAuth 凭据 | 不读取、不解析、不落盘长期 OAuth 令牌文件，绝不下发至浏览器 DOM 或写入日志；内置「网页登录」仅在内存中将用户主动粘贴的一次性授权码透传给官方 `agy acp --login` 子进程 `stdin`（有顾虑的用户也可直接在终端手动执行 `agy acp --login`） | ✅ 未抽取长期令牌 |
 | **禁止**调用未公开内部 RPC | 默认 ACP 模式仅使用标准 ACP 方法（`initialize` / `session/new` / `session/prompt` / `session/cancel` 等），**零调用内部 RPC**（注：仓库内仍保留已搁置的桌面端 Safe Mode WIP 遗留代码，仅在手动切回 Safe Mode 且桌面宿主注入环境变量时才会对本机回环调用会话标题/列表接口） | ✅ ACP 路径未触碰 |
 | **禁止**修改官方二进制 | 仅运行官方可执行文件，绝不 patch 或注入。手动升级使用官方安装器，失败时还原备份 | ✅ 未触碰 |
-| **禁止**账号池化 / 多账号轮换提额 | 无任何多账号管理或轮换能力，仅使用本机已登录的单一账号 | ✅ 未触碰 |
+| **禁止**账号池化 / 多账号轮换提额 | 支持用户自建远端运行节点的**纯手动切换**，绝不提供账号池化、429 自动故障切换、轮询负载均衡或跨节点额度聚合；请使用者自行遵守官方条款，仅限个人合规使用 | ✅ 未触碰 |
 | **禁止**改造成对外原始模型代理 | `/v1/*` 严格回环 + fail-closed 密钥，非回环请求一律 `403 access_denied`；`/_sidecar/*` 严格校验宿主 `x-sidecar-token` | ✅ 未触碰 |
 | **禁止**露骨色情 / 真实世界危害 / 越狱提示词 | 不内置破限词；使用者须自行清理第三方预设中的违规或越狱内容 | ⚠️ 使用者义务 |
 

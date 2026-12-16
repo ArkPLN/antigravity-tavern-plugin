@@ -613,7 +613,10 @@ async function dockerUpdate(o: UpdateOptions, target: Target) {
       (remote || io.existsSync(path.join(dir, 'yaml'))));
     if (!io.existsSync(modules) && cached) io.symlinkSync(cached, modules, 'dir');
     if (!io.existsSync(path.join(modules, 'esbuild')) || (!remote && !io.existsSync(path.join(modules, 'yaml')))) {
-      await run(o, 'npm', ['install', '--no-audit', '--no-fund', '--include=dev'], root, 300_000);
+      const npmArgs = io.existsSync(path.join(root, 'package-lock.json'))
+        ? ['ci', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts']
+        : ['install', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts'];
+      await run(o, 'npm', npmArgs, root, 300_000);
     }
     const result = await build(o, target, root, true);
     const files = new Map<string, string | Buffer>();

@@ -6686,6 +6686,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/heartbeat',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       sendJson(
         res,
         200,
@@ -6706,6 +6707,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/claim-leader',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       const body = bodyOf(req);
       const clientId = String(body.clientId ?? '').trim();
       if (!clientId) {
@@ -6729,6 +6731,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/toggle',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       sendJson(
         res,
         200,
@@ -6743,6 +6746,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/sync',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       // 洁净分流：ACP 侧只跟随活跃聊天键（不维护安全模式的层栈锚点）。
       if (isAcpBranchActive()) {
         acpController!.handleUiSync(req as any, res as BridgeResponseLike);
@@ -6757,6 +6761,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/arm-next-session',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       const result = await coordinator!.handleArmOrCreateSession(bodyOf(req));
       sendJson(res, result.ok ? 200 : 400, result);
     }),
@@ -6872,6 +6877,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/fresh-session',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       // ACP 模式：只重置该 `chatKey` 的 ACP 会话与 Diff 快照，绝不误建 AGY 建档。
       if (isAcpBranchActive()) {
         await acpController!.handleFreshSession(req as any, res as BridgeResponseLike);
@@ -6890,6 +6896,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/fresh-session',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       if (isAcpBranchActive()) {
         await acpController!.handleFreshSession(req as any, res as BridgeResponseLike);
         return;
@@ -6909,6 +6916,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/bind-conversation',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       const result = await coordinator!.handleBindExistingConversation(bodyOf(req));
       sendJson(res, result.ok ? 200 : 400, result);
     }),
@@ -6916,7 +6924,8 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   if (typeof router.delete === 'function') {
     router.delete(
       '/arm-next-session',
-      guard(async (_req, res) => {
+      guard(async (req, res) => {
+        if (rejectCrossSite(req, res)) return;
         sendJson(res, 200, coordinator!.handleDisarmNextSession());
       }),
     );
@@ -6925,6 +6934,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/turn-error',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       sendJson(res, 200, coordinator!.handleTurnError(bodyOf(req)));
     }),
   );
@@ -6939,6 +6949,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/writeback-ack',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       sendJson(res, 200, coordinator!.handleWritebackAck(bodyOf(req)));
     }),
   );
@@ -6953,6 +6964,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/pending-card-action',
     guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
       const body = bodyOf(req);
       const requestedConversationId = String(body.conversationId ?? '').trim();
       const conversationId =
