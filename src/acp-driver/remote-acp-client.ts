@@ -20,6 +20,7 @@ import {
   type AcpContextUsage,
   type AcpDriverStatus,
   type AcpEnsureSessionResult,
+  type AcpEnsureSessionOptions,
   type AcpLogger,
   type AcpModelInfo,
   type AcpPromptResult,
@@ -83,6 +84,8 @@ import {
   type RemoteWorkspaceSyncResponse,
 } from '../shared/remote-node-protocol.js';
 
+export const DEFAULT_REMOTE_QUOTA_TIMEOUT_MS = 35_000;
+export const DEFAULT_REMOTE_MODELS_TIMEOUT_MS = 25_000;
 export const DEFAULT_REMOTE_REQUEST_TIMEOUT_MS = 15_000;
 export const DEFAULT_REMOTE_PROMPT_TIMEOUT_MS = 900_000;
 export const DEFAULT_REMOTE_CANCEL_RETRY_DELAYS_MS = [200, 600, 1500] as const;
@@ -550,6 +553,8 @@ export class RemoteAcpNodeClient {
   private readonly sessionsFile: string;
   private selectedModel: string;
   private modelRequestSequence = 0;
+  private modelsInFlight: Promise<AcpModelInfo[]> | null = null;
+  private modelsInFlightSequence = 0;
   private customSystemPromptAppend: string;
   private toolGuardrailMode: NarrativeToolGuardrailMode;
   private readonly requestTimeoutMs: number;
@@ -980,8 +985,21 @@ export class RemoteAcpNodeClient {
     return this.requestJson('POST', '/node/v1/auth/cancel', {});
   }
 
+  async logoutAuth(): Promise<AcpAuthStatusResponse> {
+    this.assertWebLoginAllowed();
+    return this.requestJson('POST', '/node/v1/auth/logout', {}, 45_000);
+  }
+
   refreshAccount(): Promise<AcpAuthStatusResponse> {
     return this.requestJson('POST', '/node/v1/auth/refresh-account', {});
+  }
+
+  /** 清空客户端侧账号关联缓存（登出 / 换号时调用），使在途模型请求失效。 */
+  invalidateAccountCaches(): void {
+    this.modelRequestSequence += 1;
+    this.cachedModels = [];
+    this.modelsInFlight = null;
+    this.loadedSessions.clear();
   }
 
   private async ensureHandshake(): Promise<void> {
@@ -1108,7 +1126,7 @@ export class RemoteAcpNodeClient {
   async ensureSession(
     chatKey: string,
     requestedModel?: string,
-    options?: { switchModel?: boolean; title?: string; forceNew?: boolean; expectedSessionId?: string },
+    options?: AcpEnsureSessionOptions & { forceNew?: boolean },
   ): Promise<AcpEnsureSessionResult> {
     this.assertUsable();
     const key = normalizeAcpChatKey(chatKey);
@@ -1116,6 +1134,8 @@ export class RemoteAcpNodeClient {
       throw new RemoteNodeProtocolError('ensureSession requires valid chatKey', 'ACP_BAD_ARGUMENT');
     }
 
+    const systemPromptAppend = options?.systemPromptAppend ?? this.customSystemPromptAppend;
+    const toolGuardrailMode = options?.toolGuardrailMode ?? this.toolGuardrailMode;
     await this.ensureHandshake();
     const syncOutcome = await this.syncWorkspace(false, { chatKey: key });
 
@@ -1132,10 +1152,8 @@ export class RemoteAcpNodeClient {
         ...(options?.expectedSessionId ? { expectedSessionId: options.expectedSessionId } : {}),
         ...(existing?.sessionId && !forceNewFlag ? { sessionId: existing.sessionId } : {}),
         ...(desiredModel ? { modelId: desiredModel } : {}),
-        ...(this.customSystemPromptAppend
-          ? { systemPromptAppend: this.customSystemPromptAppend }
-          : {}),
-        toolGuardrailMode: this.toolGuardrailMode,
+        ...(systemPromptAppend || options?.systemPromptAppend !== undefined ? { systemPromptAppend } : {}),
+        toolGuardrailMode,
         ...(forceNewFlag ? { forceNew: true } : {}),
       };
       return this.requestJson<RemoteEnsureSessionResponse>(
@@ -1264,6 +1282,8 @@ export class RemoteAcpNodeClient {
     }
 
     const ensured = await this.ensureSession(key, options.modelId, {
+      toolGuardrailMode: options.toolGuardrailMode,
+      systemPromptAppend: options.systemPromptAppend,
       expectedSessionId: options.expectedSessionId,
       switchModel: options.switchModel,
       title: options.title,
@@ -1615,30 +1635,51 @@ export class RemoteAcpNodeClient {
     if (!forceRefresh && this.cachedModels.length > 0) {
       return [...this.cachedModels];
     }
+    if (!forceRefresh && this.modelsInFlight && this.modelsInFlightSequence === this.modelRequestSequence) {
+      return this.modelsInFlight.then((list) => [...list]);
+    }
     const sequence = ++this.modelRequestSequence;
-    await this.ensureHandshake();
-    const resp = await this.requestJson<RemoteNodeModelsResponse>('GET', '/node/v1/models');
-    const normalized = normalizeAcpModelInfoList(resp.models);
-    if (sequence === this.modelRequestSequence) this.cachedModels = normalized;
-    this.connected = true;
-    return [...normalized];
+    const task = (async () => {
+      await this.ensureHandshake();
+      if (sequence !== this.modelRequestSequence) return [];
+      const resp = await this.requestJson<RemoteNodeModelsResponse>(
+        'GET', '/node/v1/models', undefined, DEFAULT_REMOTE_MODELS_TIMEOUT_MS,
+      );
+      const normalized = normalizeAcpModelInfoList(resp.models);
+      if (sequence !== this.modelRequestSequence) return [];
+      this.cachedModels = normalized;
+      this.connected = true;
+      return [...normalized];
+    })();
+    this.modelsInFlightSequence = sequence;
+    this.modelsInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.modelsInFlight === task) this.modelsInFlight = null;
+    }
   }
 
   async refreshOfficialQuota(): Promise<RemoteNodeQuotaRefreshResponse> {
     this.assertUsable();
     await this.ensureHandshake();
-    return this.requestJson<RemoteNodeQuotaRefreshResponse>('POST', '/node/v1/quota/refresh', {});
+    return this.requestJson<RemoteNodeQuotaRefreshResponse>('POST', '/node/v1/quota/refresh', {}, DEFAULT_REMOTE_QUOTA_TIMEOUT_MS);
   }
 
   async reconnect(): Promise<boolean> {
+    const result = await this.reconnectWithStatus();
+    return result.ok && result.reconnected;
+  }
+
+  async reconnectWithStatus(): Promise<RemoteReconnectResponse> {
     this.assertUsable();
-    await this.requestJson<RemoteReconnectResponse>('POST', '/node/v1/reconnect', {});
+    const result = await this.requestJson<RemoteReconnectResponse>('POST', '/node/v1/reconnect', {});
     this.handshakeVerified = false;
     this.lastConfirmedManifestHash = null;
     this.lastSyncedFileHashes.clear();
-    this.loadedSessions.clear();
-    this.connected = true;
-    return true;
+    this.invalidateAccountCaches();
+    this.connected = result.ok && result.reconnected;
+    return result;
   }
 
   async fetchTranscript(sessionId: string): Promise<RemoteTranscriptResponse> {
@@ -1725,6 +1766,7 @@ export class RemoteAcpNodeClient {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.invalidateAccountCaches();
     this.connected = false;
     for (const req of [...this.activeRequests]) {
       try {

@@ -281,6 +281,8 @@ export type AcpUsagePeriod = 'today' | '7d' | '30d' | 'all';
 /** 单条 ACP 调用明细（已脱敏：绝不含正文与凭据）。 */
 export interface AcpUsageLedgerRecord {
   id: number;
+  /** 所属会话内的步序（按同一 ACP 会话从 1 开始计数，旧服务端缺省）。 */
+  stepNumber?: number;
   ts: number;
   modelId: string;
   shortSessionId: string;
@@ -395,6 +397,7 @@ export interface AcpUsageDashboardResponse {
 
 /** `POST /ui/acp/quota/refresh` 响应体。 */
 export interface AcpQuotaRefreshResponse {
+  activeNodeId?: string;
   ok: boolean;
   refreshed: boolean;
   cooldown: boolean;
@@ -991,10 +994,22 @@ export const ACP_QUOTA_NOT_SIGNED_IN_TEXT =
  */
 export function formatOfficialQuotaErrorText(code: unknown): string {
   const raw = typeof code === 'string' ? code.trim() : '';
+  if (!raw) return '获取官方剩余额度失败，请稍后重试';
+  if (raw === 'OFFICIAL_QUOTA_UNPARSEABLE') return '官方额度输出格式暂无法解析，请更新 agy CLI 后重试';
+  if (raw === 'OFFICIAL_QUOTA_UNSUPPORTED_APP_DATA_DIR') return '当前 agy CLI 版本不支持自定义目录查询额度，请升级 agy CLI';
   if (raw === OFFICIAL_QUOTA_ACCOUNT_NOT_ELIGIBLE) return ACP_QUOTA_NOT_ELIGIBLE_TEXT;
   if (raw === OFFICIAL_QUOTA_NOT_SIGNED_IN) return ACP_QUOTA_NOT_SIGNED_IN_TEXT;
   if (raw === 'OFFICIAL_QUOTA_TIMEOUT') return '获取超时，请稍后点击状态栏额度胶囊重试';
   if (raw === 'OFFICIAL_QUOTA_UNAVAILABLE' || raw === 'ENOENT') return '未找到 agy CLI';
+  if (raw === 'REMOTE_NODE_UNREACHABLE') return '无法连接远端节点，请检查节点连接后重试';
+  if (raw === 'REMOTE_NODE_TIMEOUT') return '远端节点响应超时，请稍后重试';
+  if (raw === 'OFFICIAL_QUOTA_EXIT_1') return '官方额度查询失败，请检查 agy 登录状态后重试';
+  if (raw === 'OFFICIAL_QUOTA_FAILED') return '官方额度查询失败，请稍后重试';
+  if (raw === 'OFFICIAL_QUOTA_ABORTED') return '官方额度查询已中断，请重新获取';
+  if (raw === 'EACCES') return '无权执行 agy CLI，请检查文件权限';
+  if (raw === 'EPERM') return '系统拒绝执行 agy CLI，请检查执行权限';
+  if (raw === 'ETIMEDOUT') return '官方额度查询超时，请稍后重试';
+  if (raw === 'NO_ACTIVE_NODE') return '当前没有可用节点，请先选择运行节点';
   return '获取失败（' + raw + '）';
 }
 
@@ -2242,10 +2257,14 @@ function normalizeAcpUsageLedgerRecord(value: unknown): AcpUsageLedgerRecord | n
   const raw = value as Record<string, unknown>;
   const id = Number(raw.id);
   if (!Number.isFinite(id)) return null;
+  const rawStep = Number(raw.stepNumber);
+  const stepNumber =
+    Number.isFinite(rawStep) && rawStep > 0 ? Math.trunc(rawStep) : undefined;
   const cacheHitRate = safeNullableNumber(raw.cacheHitRate);
   const tokensPerSec = safeNullableNumber(raw.tokensPerSec);
   return {
     id: Math.trunc(id),
+    ...(stepNumber !== undefined ? { stepNumber } : {}),
     ts: safeNonNegativeInt(raw.ts),
     modelId: String(raw.modelId ?? '').trim(),
     shortSessionId: String(raw.shortSessionId ?? '').trim(),
@@ -6010,13 +6029,15 @@ export class BridgeClient {
    * 时调用，绝不做任何后台轮询；失败一律静默收口为空记录，绝不抛错打断阅读。
    */
   async getAcpPrompts(
-    options: { sessionId?: string; chatKey?: string } = {},
+    options: { sessionId?: string; chatKey?: string; nodeId?: string } = {},
   ): Promise<AcpPromptsResponse> {
     const params: string[] = [];
     const sessionId = String(options?.sessionId ?? '').trim();
     if (sessionId) params.push('sessionId=' + encodeURIComponent(sessionId));
     const chatKey = String(options?.chatKey ?? '').trim();
     if (chatKey) params.push('chatKey=' + encodeURIComponent(chatKey));
+    const nodeId = String(options?.nodeId ?? '').trim();
+    if (nodeId) params.push('nodeId=' + encodeURIComponent(nodeId));
     const query = params.length > 0 ? '?' + params.join('&') : '';
     try {
       const response = await requestJson<Record<string, unknown>>(
@@ -6431,7 +6452,7 @@ export class BridgeClient {
       const response = await requestJson<Record<string, unknown>>(
         '/ui/acp/quota/refresh',
         { method: 'POST', body: JSON.stringify({}) },
-        { acceptErrorBody: true, timeoutMs: 35_000 },
+        { acceptErrorBody: true, timeoutMs: 45_000 },
       );
       const accountLabel =
         typeof response?.accountLabel === 'string' ? response.accountLabel.trim() : '';
@@ -6441,6 +6462,8 @@ export class BridgeClient {
         ok: response?.ok === true,
         refreshed: response?.refreshed === true,
         cooldown: response?.cooldown === true,
+        ...(typeof response?.activeNodeId === 'string' && response.activeNodeId.trim()
+          ? { activeNodeId: response.activeNodeId.trim() } : {}),
         quota,
         // #8：显式布尔值优先；旧服务端缺失时按「邮箱非空或额度可用」推断。
         authenticated:
@@ -6485,27 +6508,40 @@ export class BridgeClient {
    * 成功时返回带 `authUrl` 的 `waiting_code` 状态，由 UI 渲染「打开 Google 登录」
    * 与「复制链接」两个入口；失败一律收口为可读 message，绝不抛出未捕获异常。
    */
-  async startAcpWebLogin(): Promise<AcpAuthStatusResponse> {
-    return this.requestAcpAuthStatus('/ui/acp/auth/start', {}, 22_000);
+  async startAcpWebLogin(expectedNodeId?: string): Promise<AcpAuthStatusResponse> {
+    return this.requestAcpAuthStatus('/ui/acp/auth/start', expectedNodeId ? { expectedNodeId } : {}, 22_000);
   }
 
   /**
    * 提交授权码或完整回调网址（`POST /ui/acp/auth/submit`）。
    *
-   * 请求体固定为 `{ code }`；服务端完成换取令牌并自动重连 ACP 后返回
-   * 最新账号与额度快照；请求体恒为 `{ code }`，绝不附带任何展示标签字段。
+   * 仅提交授权码和可选的目标节点，不附带展示标签。
    */
-  async submitAcpWebLogin(code: string): Promise<AcpAuthStatusResponse> {
+  async submitAcpWebLogin(code: string, expectedNodeId?: string): Promise<AcpAuthStatusResponse> {
     return this.requestAcpAuthStatus(
       '/ui/acp/auth/submit',
-      { code: String(code ?? '').trim() },
+      { code: String(code ?? '').trim(), ...(expectedNodeId ? { expectedNodeId } : {}) },
       60_000,
     );
   }
 
   /** 取消进行中的网页登录（`POST /ui/acp/auth/cancel`）。 */
-  async cancelAcpWebLogin(): Promise<AcpAuthStatusResponse> {
-    return this.requestAcpAuthStatus('/ui/acp/auth/cancel', {}, 10_000);
+  async cancelAcpWebLogin(expectedNodeId?: string): Promise<AcpAuthStatusResponse> {
+    return this.requestAcpAuthStatus('/ui/acp/auth/cancel', expectedNodeId ? { expectedNodeId } : {}, 10_000);
+  }
+
+  /**
+   * 显式退出当前活跃节点的官方账号登录（`POST /ui/acp/auth/logout`）。
+   *
+   * 携带确认时的 `expectedNodeId` 防止确认期间切换节点误登出其它节点。
+   */
+  async logoutAcpAuth(expectedNodeId?: string): Promise<AcpAuthStatusResponse> {
+    const nodeId = typeof expectedNodeId === 'string' ? expectedNodeId.trim() : '';
+    return this.requestAcpAuthStatus(
+      '/ui/acp/auth/logout',
+      nodeId ? { expectedNodeId: nodeId } : {},
+      50_000,
+    );
   }
 
   /**

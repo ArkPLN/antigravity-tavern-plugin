@@ -96,8 +96,8 @@ Detects running SillyTavern containers and overlays the bridge cleanly under `<s
 > This plugin consists of both a **Server Plugin** (`plugins/agy-tavern-bridge/`) and a **UI Extension** (`public/scripts/extensions/third-party/agy-tavern-bridge-ui/`, under 3 MB combined, zero third-party dependencies). SillyTavern's built-in "Install Extension via Git URL" only installs frontend UI files and cannot install the server plugin.
 
 1. Download the prebuilt bundle from [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest):
-   - Windows: `agy-tavern-st-plugin-bundle-v0.0.5.zip`
-   - Linux / macOS / Termux: `agy-tavern-st-plugin-bundle-v0.0.5.tar.gz` (with `SHA256SUMS.txt`)
+   - Windows: `agy-tavern-st-plugin-bundle-v0.0.6.zip`
+   - Linux / macOS / Termux: `agy-tavern-st-plugin-bundle-v0.0.6.tar.gz` (with `SHA256SUMS.txt`)
 2. **Extract and merge into your SillyTavern root directory** (no overwrite prompt on first install is normal; overwrite existing files when upgrading) so both `plugins/agy-tavern-bridge/` and `public/scripts/extensions/third-party/agy-tavern-bridge-ui/` land in place.
 3. **Enable server plugins & restart SillyTavern**:
    - **Windows**: Double-click `enable-agy-plugin.bat` in the SillyTavern root directory to enable `enableServerPlugins: true` and optionally restart that instance.
@@ -134,6 +134,30 @@ Updates preserve all character cards, chat history, port settings, and login ses
 ---
 
 ## Feature Guide (Collapsed by Version)
+
+<details>
+<summary><strong>v0.0.6: Official Web Login & Logout, Remote Auth/Model Self-Heal, Windows Quota Fixes, Narrative Agent Isolation & Chunking Tuning</strong></summary>
+
+### Official Web Login, Logout & Cross-Node Guards
+- **Official Login & Logout Flow**: Uses official `agy login --no-browser` (with automatic fallback for older CLIs) and adds an explicit **Logout** (`退出登录`) button in Control Center with 5-second in-place second-click confirmation, invoking `agy logout` on local or remote nodes and clearing model, quota, context, and in-memory prompt-trace caches on confirmation.
+- **Cross-Node & Active-Turn Safety**: `start`, `submit`, `cancel`, and `logout` all validate `expectedNodeId` so switching nodes in another tab can never misroute an authorization code; active local or remote turns (including gaps between multi-chunk sends) reject auth writes with HTTP 409, and transport teardown defers until the active turn finishes.
+- **Console & Status-Bar Concurrency Guards**: Auth actions, manual refreshes, and usage dashboard metadata sync share monotonic generation/token guards (preserving the login wizard on 409 `auth_busy`), and status-bar quota refreshes plus first-paint sync drop stale cross-node or post-logout responses.
+
+### Remote Auth Sync, Model Dropdown Self-Heal & Drawer Toggle
+- **Fixed Remote "Signed-Out Loop"**: Reconciles remote auth against `agy login --status` (30s cache, single-flight dedup, 30s post-login grace window), stops treating onboarding banners as signed out, and adds per-node `authEpoch` so late health or quota probes cannot resurrect a logged-out account.
+- **Fixed Greyed-Out Remote Model Picker & Quota Mismatch**: Stops caching empty remote model lists for 5 minutes, distinguishes unconfirmed (`unknown`) cold-start SSE states from authoritative sign-out so newly loaded models are not wiped, enables remote lazy probing with late SSE recovery and post-auth backfill, fixes remote `STATUS_UPDATE` overwriting remote quotas with local ledger data, and clears stale remote model/quota caches on reconnect while reporting real auth state.
+- **Extension Drawer Status-Bar Toggle**: Adds a bidirectional **Expand / Collapse Status Bar** button inside SillyTavern's `Antigravity Tavern Bridge` extension drawer so users can always restore the status bar even when third-party themes hide the collapsed capsule.
+
+### Windows CLI Resolution, Official Quota Protocol & Batch Hardening
+- **Fixed Windows Quota Failures**: Resolves native `agy.exe` and `%LOCALAPPDATA%\agy\bin\agy.exe` before `PATH`-verified `.cmd`/`.bat` shims so missing `PATH` entries no longer short-circuit on `agy.cmd`; shares a hardened `cmd.exe /d /v:off /s /c` wrapper that removes Node 24 `DEP0190` warnings and blocks delayed expansion, embedded quotes, and control characters (login paths remain strictly `shell: false` with zero `.cmd`/`.bat`).
+- **Quota Parsing & Diagnostics**: Hardens `/usage` TSV parsing (UTF-8 BOM, ANSI escapes, 3-column rows), preserves `--app-data-dir` isolation with dedicated unsupported-flag classification, aligns remote (35s) and frontend (45s) timeouts, keeps same-epoch cached quotas on refresh failure without reporting false success, and maps common internal error codes to clear messages.
+
+### Narrative Agent Isolation, Prompt Inspector & Chunk Limit Tuning
+- **Dedicated Narrative Agent & Session Concurrency**: Maintains `.agents/agents/agy-tavern-narrative.md` per workspace (toggling `read_file` vs `tools: []` dynamically, with automatic fallback when an older `agy` CLI rejects `--agent`), serializes concurrent first-time session creation per `chatKey`, enforces `expectedSessionId` on local multi-chunk sends, and displays a clear prompt-change notice with a one-click session refresh button in Control Center.
+- **Per-Node Prompt Inspector, Built-In Base Row & Usage Details Polish**: Isolates in-memory prompt traces strictly by `nodeId` so switching back to local never displays remote turn bodies, removes recency guessing on short-ID prefix collisions, introduces a Gemini-calibrated local token estimator, and adds a read-only "AGY Built-In" (`AGY 内置`) row at the top of first-turn full sends showing dynamically estimated underlying system-prompt overhead; Usage Details now numbers steps per session starting at `#1` and appends compact `MM-DD HH:MM` timestamps for standard SillyTavern multi-chat saves so same-character chats remain distinguishable.
+- **Chunk Limit & Consistent KiB Units**: Raises `ACP_USER_INPUT_SAFE_CHUNK_BYTES` from `180,000 B` to `188,000 B` (based on `agy 1.6.1` measurements: 192,000 B hard cap, ~416 B wrapper overhead, zero CRLF expansion), unifies chunk notice messages, SSE `totalKb`, and diagnostics on `1 KB = 1024 B` (reporting safe limit vs ~187 KB hard cap), eliminates spread-push stack overflow on dense inputs, and fails closed if chunk planning errors on oversized text.
+
+</details>
 
 <details>
 <summary><strong>v0.0.5: Clean SillyTavern Remote-Only Setup, Release-Bundle WebUI Self-Update & Installer UX Polish</strong></summary>
@@ -191,7 +215,7 @@ Because SillyTavern's built-in "Install Extension via Git URL" can only install 
    - **Linux**: Choose menu `2` (or `1`) and skip local `agy`, or pass `--skip-agy` directly (remembered across `--update`; pass `--with-agy` to restore local `agy`).
    - **Docker / NAS**: Choose menu `1` and pick Remote-Only Plugin Mode, or run `enable --remote-only` (alias `--skip-agy`). This preserves the official ST image and custom Compose overrides without rebuilding the image or installing `agy`. Use a local plugin bundle (`--bundle-file` or `--bundle-dir`) to install offline without a proxy. The default online installer requires host access to GitHub Releases, through a proxy if needed. Use `--bundle-sha256` to verify a bundle file and `--full` to switch back to full mode.
 2. **Option 2 (Offline / Manual / macOS / Termux): Prebuilt GitHub Release Plugin Bundle (Extract & Go)**
-   - Download `agy-tavern-st-plugin-bundle-v0.0.5.zip` (or `agy-tavern-st-plugin-bundle-v0.0.5.tar.gz` + `SHA256SUMS.txt`) from GitHub Releases.
+   - Download `agy-tavern-st-plugin-bundle-v0.0.6.zip` (or `agy-tavern-st-plugin-bundle-v0.0.6.tar.gz` + `SHA256SUMS.txt`) from GitHub Releases.
    - **Extract and merge into your SillyTavern root directory (no overwrite prompt on first install is normal; overwrite existing files when upgrading)** — `plugins/agy-tavern-bridge/` and `public/scripts/extensions/third-party/agy-tavern-bridge-ui/` are pre-arranged so both server and UI plugins land in place in a single extraction.
    - Enable server plugins: on Windows, double-click `enable-agy-plugin.bat` in the SillyTavern root directory to enable `enableServerPlugins: true` and optionally auto-restart that SillyTavern instance; on other platforms, ensure `enableServerPlugins: true` in `config.yaml` (or set `SILLYTAVERN_ENABLESERVERPLUGINS=true` in Docker) and restart SillyTavern. No local `agy`, no Git/Node build, and no disabling CSRF required (`bridgeSecret` is auto-generated and persisted on first boot). On bare-metal installs, subsequent updates can be checked and installed with one click from **Control Center → Advanced Settings → Running Nodes**, then take effect after restarting SillyTavern.
 
@@ -249,7 +273,7 @@ For detailed configuration (`bridge-config.json`), prompt orchestration docs, an
 npm ci
 npm run typecheck       # Strict TypeScript check
 npm run build           # Typecheck + multi-entry esbuild bundle + node:* purity check
-npm run package:st      # Package prebuilt ST plugin bundles (agy-tavern-st-plugin-bundle-v0.0.5.zip / .tar.gz + SHA256SUMS.txt) from dist/
+npm run package:st      # Package prebuilt ST plugin bundles (agy-tavern-st-plugin-bundle-v0.0.6.zip / .tar.gz + SHA256SUMS.txt) from dist/
 agy plugin validate .   # Official Antigravity plugin manifest & hooks validation
 ```
 

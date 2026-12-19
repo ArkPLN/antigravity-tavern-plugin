@@ -313,53 +313,40 @@ export function resolveAcpTranscriptPath(
   }
 }
 
-/**
- * 支持 8+ 位合法短前缀（如调用明细里的 `shortSessionId`）解析为磁盘上的完整会话 UUID。
- *
- * 精确匹配优先；若精确路径不存在，则仅扫描 `<acpAppDataDir>/brain` 的直接子目录，
- * 过滤通过 {@link isValidAcpSessionId} 白名单且拥有 `transcript_full.jsonl` 的匹配项，
- * 取最近修改的一条；找不到时原样返回入参（绝不引入路径穿越）。
- */
+/** Resolve exact IDs first. Never select a session by recency on a prefix collision. */
 export function resolveAcpSessionIdPrefix(
   acpAppDataDir: string,
   sessionIdOrPrefix: string,
+  store?: AcpPromptTraceStore | null,
+  boundSessionId?: string,
 ): string {
   if (!isValidAcpSessionId(sessionIdOrPrefix)) return '';
   const dir = typeof acpAppDataDir === 'string' ? acpAppDataDir.trim() : '';
-  if (!dir) return sessionIdOrPrefix;
-  const exact = resolveAcpTranscriptPath(dir, sessionIdOrPrefix);
-  if (exact) {
+  const exact = dir && resolveAcpTranscriptPath(dir, sessionIdOrPrefix);
+  if (exact && fs.existsSync(exact)) return sessionIdOrPrefix;
+  const candidates = store?.matchingSessionIds(sessionIdOrPrefix) ?? new Set<string>();
+  if (boundSessionId?.startsWith(sessionIdOrPrefix) && isValidAcpSessionId(boundSessionId)) {
+    candidates.add(boundSessionId);
+  }
+  if (candidates.has(sessionIdOrPrefix)) return sessionIdOrPrefix;
+  if (dir && candidates.size < 2) {
     try {
-      if (fs.existsSync(exact)) return sessionIdOrPrefix;
-    } catch {
-      // 忽略并继续尝试前缀匹配。
-    }
-  }
-  try {
-    const brainDir = path.join(dir, ACP_BRAIN_DIR_NAME);
-    const entries = fs.readdirSync(brainDir);
-    let bestId = '';
-    let bestMtime = -1;
-    for (const entry of entries) {
-      if (!entry.startsWith(sessionIdOrPrefix)) continue;
-      if (!isValidAcpSessionId(entry)) continue;
-      const transcript = resolveAcpTranscriptPath(dir, entry);
-      if (!transcript) continue;
-      try {
-        const stat = fs.statSync(transcript);
-        if (!stat.isFile()) continue;
-        if (stat.mtimeMs >= bestMtime) {
-          bestMtime = stat.mtimeMs;
-          bestId = entry;
+      for (const entry of fs.readdirSync(path.join(dir, ACP_BRAIN_DIR_NAME))) {
+        if (!entry.startsWith(sessionIdOrPrefix)) continue;
+        const transcript = resolveAcpTranscriptPath(dir, entry);
+        if (!transcript) continue;
+        try {
+          if (fs.statSync(transcript).isFile()) candidates.add(entry);
+        } catch {
+          continue;
         }
-      } catch {
-        // 无 transcript 文件的目录跳过。
+        if (candidates.size > 1) break;
       }
+    } catch {
+      // The brain directory may not yet exist for RAM-only sessions.
     }
-    return bestId || sessionIdOrPrefix;
-  } catch {
-    return sessionIdOrPrefix;
   }
+  return candidates.size === 1 ? [...candidates][0]! : sessionIdOrPrefix;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1508,13 +1495,13 @@ export class AcpPromptTraceStore {
   findSessionIdByPrefix(sessionIdOrPrefix: string): string | null {
     const key = typeof sessionIdOrPrefix === 'string' ? sessionIdOrPrefix.trim() : '';
     if (!key) return null;
-    if (this.sessions.has(key)) return key;
-    const ids = [...this.sessions.keys()];
-    for (let index = ids.length - 1; index >= 0; index -= 1) {
-      const candidate = ids[index]!;
-      if (candidate.startsWith(key)) return candidate;
-    }
-    return null;
+    const matches = this.matchingSessionIds(key);
+    if (matches.has(key)) return key;
+    return matches.size === 1 ? [...matches][0]! : null;
+  }
+
+  matchingSessionIds(prefix: string): Set<string> {
+    return new Set([...this.sessions.keys()].filter((id) => id.startsWith(prefix)));
   }
 
   /**
@@ -1579,6 +1566,10 @@ export interface AcpPromptsBuildOptions {
   pluginDataDir?: string | null;
   /** 显式指定 transcript 路径（优先于自动解析，主要供单测注入）。 */
   transcriptPath?: string | null;
+  /** Remote reads must never consult the host's brain directory. */
+  memoryOnly?: boolean;
+  /** A live local session may have no transcript or RAM turns yet. */
+  boundSessionId?: string;
   /** 运行期内存轨迹（可选）。 */
   traceStore?: AcpPromptTraceStore | null;
   /** 当前真实生效的模型（缺省取最后一个回合的模型）。 */
@@ -1660,6 +1651,14 @@ function mergeDiskAndMemoryRecord(
   };
 }
 
+export function latestPromptModel(turns: readonly AcpPromptTurn[]): string {
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const model = turns[index]?.model;
+    if (typeof model === 'string' && model.trim()) return model.trim();
+  }
+  return '';
+}
+
 /**
  * 装配 GET /ui/acp/prompts 响应。
  *
@@ -1702,20 +1701,16 @@ export function buildAcpPromptsResponse(options: AcpPromptsBuildOptions): AcpPro
   const store = request.traceStore ?? null;
   let resolvedSessionId = sessionId;
   const appDataDir =
-    typeof request.transcriptPath === 'string' && request.transcriptPath.trim()
+    request.memoryOnly || (typeof request.transcriptPath === 'string' && request.transcriptPath.trim())
       ? ''
       : resolveAcpAppDataDir({
           acpAppDataDir: request.acpAppDataDir ?? null,
           pluginDataDir: request.pluginDataDir ?? null,
         });
   if (resolvedSessionId) {
-    const matchedRam = store?.findSessionIdByPrefix(resolvedSessionId) ?? null;
-    if (matchedRam) {
-      resolvedSessionId = matchedRam;
-    } else if (appDataDir) {
-      const matchedDisk = resolveAcpSessionIdPrefix(appDataDir, resolvedSessionId);
-      if (matchedDisk) resolvedSessionId = matchedDisk;
-    }
+    resolvedSessionId = resolveAcpSessionIdPrefix(
+      appDataDir, resolvedSessionId, store, request.boundSessionId,
+    );
   }
 
   // ---- RAM 轨迹 ----------------------------------------------------
@@ -1790,9 +1785,7 @@ export function buildAcpPromptsResponse(options: AcpPromptsBuildOptions): AcpPro
     totalSavedTokens += Math.max(0, turn.rawStTokens - turn.sentTokens);
   }
 
-  const model =
-    base.model ||
-    [...turns].reverse().reduce<string>((found, turn) => found || turn.model, '');
+  const model = base.model || latestPromptModel(turns);
 
   return {
     ...base,

@@ -23,6 +23,7 @@ import {
   type AcpContextUsage,
   type AcpDriverStatus,
   type AcpEnsureSessionResult,
+  type AcpEnsureSessionOptions,
   type AcpLogLevel,
   type AcpLogger,
   type AcpModelInfo,
@@ -41,6 +42,9 @@ import {
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_MANDATORY_TOOLS,
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_ON_DEMAND_TOOLS,
   ensureAcpNarrativeWorkspace,
+  getWorkspaceNarrativeAgentPath,
+  syncWorkspaceNarrativeAgent,
+  withNarrativeAgentLock,
   resolveNarrativeSystemPromptGuardrail,
   type NarrativeToolGuardrailMode,
 } from './workspace-guard.js';
@@ -361,6 +365,7 @@ export class AcpSessionManager {
   private readonly sessionsFile: string;
   private readonly nodeId: string;
   private readonly workspaceDir: string;
+  private readonly agentHostDir: string | null;
   /** 自定义 systemPrompt 追加（护栏永远由 compose 强制前置，绝不存完整拼接结果）。 */
   private customSystemPromptAppend: string;
   /** 工具提示词护栏放行模式（缺省 `'none'`，仅在对话启用工具提示词时切换为 `'always'` / `'on_demand'`）。 */
@@ -379,6 +384,7 @@ export class AcpSessionManager {
   private selectedModel: string;
   private availableModels: AcpModelInfo[] = [];
   private modelsFetchedAt = 0;
+  private modelsGeneration = 0;
   private disposed = false;
 
   constructor(options: AcpSessionManagerOptions) {
@@ -397,8 +403,22 @@ export class AcpSessionManager {
       typeof options?.workspaceDir === 'string' && options.workspaceDir.trim()
         ? ensureAcpNarrativeWorkspace(path.resolve(options.workspaceDir.trim()))
         : ensureAcpNarrativeWorkspace(this.dataDir);
+    const clientOptions = options?.clientOptions;
+    const cwd = clientOptions?.cwd?.trim() || (clientOptions?.args?.length ? undefined : this.workspaceDir);
+    const useAgent = !clientOptions?.args?.length &&
+      (clientOptions?.agentName === undefined || !!clientOptions.agentName?.trim());
+    this.agentHostDir = useAgent ? path.resolve(cwd ?? this.workspaceDir) : null;
+    // 工作区初始化器固定追加 acp-workspace，显式 cwd 需在启动前就地准备 Agent。
+    if (this.agentHostDir && this.agentHostDir !== this.workspaceDir &&
+        !fs.existsSync(getWorkspaceNarrativeAgentPath(this.agentHostDir))) {
+      syncWorkspaceNarrativeAgent(this.agentHostDir, false);
+    }
     this.transport =
-      options?.client ?? new AcpClient({ ...(options?.clientOptions ?? {}), logger: this.logger });
+      options?.client ?? new AcpClient({
+        ...options?.clientOptions,
+        cwd: this.agentHostDir ?? cwd,
+        logger: this.logger,
+      });
     this.selectedModel =
       normalizeAcpModelId(options?.defaultModelId) || DEFAULT_ACP_MODEL_ID;
     this.loadStore();
@@ -442,24 +462,40 @@ export class AcpSessionManager {
    *
    * - 已在本进程加载：必要时切换模型，直接复用；
    * - 有磁盘记录但未加载：`session/resume` + **立即 `session/set_model`**；
-   * - 恢复失败或无记录：`session/new` + `session/set_model`，`recreated: true`。
+   * - 指定 expectedSessionId 时仅复用或恢复该会话，失败抛出 ACP_SESSION_LOST。
+   * - 未指定时恢复失败或无记录：`session/new` + `session/set_model`，`recreated: true`。
    */
   async ensureSession(
     chatKey: string,
     requestedModel?: string,
-    options: { switchModel?: boolean; title?: string } = {},
+    options: AcpEnsureSessionOptions = {},
   ): Promise<AcpEnsureSessionResult> {
     this.assertUsable();
     const key = normalizeAcpChatKey(chatKey);
     if (!key) {
       throw new AcpProtocolError('ensureSession 需要合法 chatKey', 'ACP_BAD_ARGUMENT');
     }
+    return this.runExclusive(key, () => this.ensureSessionUnlocked(key, requestedModel, options));
+  }
+
+  private async ensureSessionUnlocked(
+    key: string,
+    requestedModel: string | undefined,
+    options: AcpEnsureSessionOptions,
+  ): Promise<AcpEnsureSessionResult> {
+    this.assertUsable();
+    const expected = String(options.expectedSessionId ?? '').trim();
+    const record = this.sessions.get(key);
+    if (expected && record?.sessionId !== expected) {
+      throw new AcpProtocolError('本地会话已更换或不存在，请重新发送。', 'ACP_SESSION_LOST');
+    }
     const explicitModel = normalizeAcpModelId(requestedModel);
+    const guardrailMode = options.toolGuardrailMode ?? this.toolGuardrailMode;
+    const customAppend = options.systemPromptAppend ?? this.customSystemPromptAppend;
     const allowSwitch = options?.switchModel !== false && explicitModel !== '';
 
     await this.transport.ensureConnected();
     const epoch = this.transport.getConnectionEpoch();
-    const record = this.sessions.get(key);
 
     if (record && this.isLoaded(key, epoch)) {
       if (allowSwitch && explicitModel !== record.modelId) {
@@ -484,6 +520,9 @@ export class AcpSessionManager {
           cwd: this.workspaceDir,
         });
         const sessionId = resumed.sessionId || record.sessionId;
+        if (expected && sessionId !== expected) {
+          throw new AcpProtocolError('本地恢复的会话 ID 不匹配。', 'ACP_SESSION_LOST');
+        }
         // 坑 1：resume 会让活跃模型回退到默认值，必须立即还原。
         await this.transport.setModel({
           sessionId,
@@ -502,6 +541,9 @@ export class AcpSessionManager {
           modelId: record.modelId,
         };
       } catch (error) {
+        if (expected) {
+          throw new AcpProtocolError('本地会话恢复失败，请重新发送。', 'ACP_SESSION_LOST');
+        }
         // 远端会话可能已被回收：降级为新建，并让调用方触发全量 Diff。
         this.log('warn', '恢复会话失败，将重建 key=' + shortKey(key) + ' ' + describeErrorCode(error));
         this.sessions.delete(key);
@@ -511,10 +553,7 @@ export class AcpSessionManager {
 
     const targetModel =
       explicitModel || record?.modelId || this.selectedModel || DEFAULT_ACP_MODEL_ID;
-    const created = await this.transport.createSession({
-      cwd: this.workspaceDir,
-      systemPromptAppend: this.buildSystemPromptAppend(),
-    });
+    const created = await this.createNarrativeSession(customAppend, guardrailMode);
     // 记录「服务端实际生效的模型」：`set_model` 失败时绝不能把失败的脏模型 ID 落盘，
     // 否则下一次 ensure 会拿这条错误记录去恢复 / 切换，服务端与本地记录彻底漂移。
     let activeModelId = targetModel;
@@ -549,6 +588,8 @@ export class AcpSessionManager {
    * 结果中的 `recreated` 供调用方决定是否触发全量首轮 Diff。
    */
   async promptStream(options: AcpPromptStreamOptions): Promise<AcpPromptResult> {
+    const toolGuardrailMode = options.toolGuardrailMode ?? this.toolGuardrailMode;
+    const systemPromptAppend = options.systemPromptAppend ?? this.customSystemPromptAppend;
     this.assertUsable();
     const key = normalizeAcpChatKey(options?.chatKey);
     if (!key) {
@@ -577,7 +618,10 @@ export class AcpSessionManager {
     };
 
     return this.runExclusive(key, async () => {
-      const ensured = await this.ensureSession(key, options.modelId, {
+      const ensured = await this.ensureSessionUnlocked(key, options.modelId, {
+        expectedSessionId: options.expectedSessionId,
+        toolGuardrailMode,
+        systemPromptAppend,
         switchModel: options.switchModel,
         title: options.title,
       });
@@ -701,6 +745,19 @@ export class AcpSessionManager {
   }
 
   /** 内部统一出口：绝不允许任何调用点绕过护栏拼接。 */
+  private createNarrativeSession(customAppend: string, mode: NarrativeToolGuardrailMode) {
+    const create = () => this.transport.createSession({
+      cwd: this.workspaceDir,
+      systemPromptAppend: composeNarrativeSystemPromptAppend(customAppend, mode),
+    });
+    const host = this.agentHostDir;
+    if (!host) return create();
+    return withNarrativeAgentLock(host, () => {
+      syncWorkspaceNarrativeAgent(host, mode !== 'none');
+      return create();
+    });
+  }
+
   private buildSystemPromptAppend(): string {
     return composeNarrativeSystemPromptAppend(
       this.customSystemPromptAppend,
@@ -725,6 +782,13 @@ export class AcpSessionManager {
     return normalized;
   }
 
+  /** 清空当前账号缓存的可用模型列表（登出 / 换号 / 重连时调用），并令在途探测失效。 */
+  clearAvailableModels(): void {
+    this.modelsGeneration += 1;
+    this.availableModels = [];
+    this.modelsFetchedAt = 0;
+  }
+
   /**
    * 拉取真实可用模型列表。
    *
@@ -736,12 +800,12 @@ export class AcpSessionManager {
     if (!forceRefresh && this.availableModels.length > 0) {
       return [...this.availableModels];
     }
+    const fetchGeneration = this.modelsGeneration;
     try {
-      const created = await this.transport.createSession({
-        cwd: this.workspaceDir,
-        systemPromptAppend: this.buildSystemPromptAppend(),
-      });
-      this.captureModels(created.models?.availableModels);
+      const created = await this.createNarrativeSession('', 'none');
+      if (fetchGeneration === this.modelsGeneration) {
+        this.captureModels(created.models?.availableModels);
+      }
       try {
         await this.transport.closeSession(created.sessionId);
       } catch (error) {
@@ -750,7 +814,7 @@ export class AcpSessionManager {
     } catch (error) {
       this.log('warn', '拉取模型列表失败 ' + describeErrorCode(error));
     }
-    return [...this.availableModels];
+    return fetchGeneration === this.modelsGeneration ? [...this.availableModels] : [];
   }
 
   private captureModels(models: AcpModelInfo[] | undefined): void {
@@ -822,6 +886,7 @@ export class AcpSessionManager {
   async reconnect(): Promise<void> {
     this.assertUsable();
     this.loadedEpoch.clear();
+    this.clearAvailableModels();
     const transport = this.transport as AcpTransport & { reconnect?: () => Promise<void> };
     if (typeof transport.reconnect !== 'function') {
       this.log('debug', '传输层不支持主动重连，已仅清理加载标记');

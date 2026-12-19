@@ -9,6 +9,8 @@
  * 长度、状态码等可诊断信息。
  */
 
+import type { NarrativeToolGuardrailMode } from './workspace-guard.js';
+
 /** 驱动层日志级别。 */
 export type AcpLogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -231,7 +233,9 @@ export interface AcpSessionStoreData {
 export interface AcpClientOptions {
   /** 启动命令，缺省 agy。 */
   command?: string;
-  /** 启动参数，缺省 ['acp','--stdio','--app-data-dir',<appDataDir>]。 */
+  /** 缺省使用私有叙事 agent，传 null 或空字符串禁用。 */
+  agentName?: string | null;
+  /** 非空时完整替代默认启动参数。 */
   args?: string[];
   /** 追加/覆盖的环境变量（缺省继承 process.env 并恒设 AGY_TAVERN_ACP_CHILD=1）。 */
   env?: Record<string, string | undefined>;
@@ -319,18 +323,23 @@ export interface AcpEnsureSessionResult {
   modelId: string;
 }
 
-/** promptStream 入参。 */
-export interface AcpPromptStreamOptions extends AcpStreamCallbacks {
+export interface AcpEnsureSessionOptions {
+  toolGuardrailMode?: NarrativeToolGuardrailMode;
+  systemPromptAppend?: string;
+  /** 是否允许在模型不同时切换（缺省 true）。 */
+  switchModel?: boolean;
+  /** 新建会话时的展示标题（缺省为 chatKey）。 */
+  title?: string;
   expectedSessionId?: string;
+}
+
+/** promptStream 入参。 */
+export interface AcpPromptStreamOptions extends AcpStreamCallbacks, AcpEnsureSessionOptions {
   chatKey: string;
   text: string;
   /** 本轮期望模型（缺省沿用绑定模型 / 全局模型）。 */
   modelId?: string;
   abortSignal?: AbortSignal;
-  /** 是否允许在模型不同时切换（缺省 true）。 */
-  switchModel?: boolean;
-  /** 新建会话时的展示标题（缺省为 chatKey）。 */
-  title?: string;
 }
 
 /** 单个会话的状态快照。 */

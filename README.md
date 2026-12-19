@@ -126,7 +126,7 @@ s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubuserconten
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --init-st --st-port 8000; rm -f "$s"     # 指定酒馆端口
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --proxy http://<host>:<port>; rm -f "$s" # 配置访问代理
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --remote-only; rm -f "$s"                 # 纯远端插件模式（免 agy、不重建镜像）
-bash agy-bridge/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-st-plugin-bundle-v0.0.5.tar.gz                                                                                                                # 离线纯插件包部署（支持 --bundle-dir / --bundle-sha256）
+bash agy-bridge/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-st-plugin-bundle-v0.0.6.tar.gz                                                                                                                # 离线纯插件包部署（支持 --bundle-dir / --bundle-sha256）
 bash agy-bridge/docker-setup.sh status                                                                                                                                                                                       # 查看运行状态与访问地址
 ```
 
@@ -140,8 +140,8 @@ bash agy-bridge/docker-setup.sh status                                          
 > 本插件包含 **酒馆服务端插件**（`plugins/agy-tavern-bridge/`）和 **酒馆前端扩展**（`public/scripts/extensions/third-party/agy-tavern-bridge-ui/`）两部分（合计不到 3 MB，零第三方依赖）。SillyTavern 网页端「通过 Git URL 安装扩展」只能装前端，无法装服务端插件，因此请按下面步骤一次安装前后端：
 
 1. **下载免编译纯插件包**：前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载：
-   - Windows：`agy-tavern-st-plugin-bundle-v0.0.5.zip`
-   - Linux / macOS / Termux：`agy-tavern-st-plugin-bundle-v0.0.5.tar.gz`（附带 `SHA256SUMS.txt` 可校验完整性）
+   - Windows：`agy-tavern-st-plugin-bundle-v0.0.6.zip`
+   - Linux / macOS / Termux：`agy-tavern-st-plugin-bundle-v0.0.6.tar.gz`（附带 `SHA256SUMS.txt` 可校验完整性）
 2. **解压合并到 SillyTavern 根目录**：压缩包内已排好目录结构，直接解压合并到你的 SillyTavern 根目录即可（首次安装无覆盖提示属正常；覆盖升级时选覆盖同名文件）：
    - 服务端插件自动落位到 `<酒馆根目录>/plugins/agy-tavern-bridge/`
    - 前端扩展自动落位到 `<酒馆根目录>/public/scripts/extensions/third-party/agy-tavern-bridge-ui/`
@@ -282,6 +282,30 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 ## 功能详解（按版本折叠）
 
 <details>
+<summary><strong>v0.0.6：新版登录与退出登录、远端认证与模型自愈、Windows 额度修复、叙事 Agent 隔离与分片调优</strong></summary>
+
+### 新版网页登录、退出登录与跨节点安全
+- **官方登录与退出链路升级**：网页登录改用官方 `agy login --no-browser`（旧版 CLI 不支持时自动降级回退），控制中心新增 **「退出登录」** 按钮（5 秒原地二次确认），本地与远端节点均调用官方 `agy logout` 并在确认退出后清空模型、官方额度、上下文与运行期提示词轨迹缓存。
+- **跨节点与生成期保护**：登录流程（发起、提交授权码、取消）与退出登录统一校验 `expectedNodeId`，防止跨标签页切换节点时误把授权码发往其他节点；本地与远端正在生成回复（含多片发送间隙）期间自动拦截登录/退出操作（HTTP 409），且后台驱动回收改为回合结束后延迟执行，避免中断正在生成的回复。
+- **控制台与状态栏并发防覆写**：控制台账号操作、手动刷新与用量看板统一互斥并受代际保护，409 冲突时保留当前授权码向导；状态栏刷新额度与首屏账号同步同样受节点/账号代际保护，避免切节点或退出后旧响应晚到覆写状态。
+
+### 远端节点认证同步、模型自愈与状态栏入口
+- **修复远端节点“未登录死循环”**：接入 `agy login --status` 官方登录态对账（30 秒缓存 + 并发合并 + 登录后 30 秒宽限期），移除将引导页误判为未登录的逻辑，并为每个远端节点维护独立 `authEpoch`，阻止晚到的健康探测或额度响应在退出登录后复活旧账号。
+- **修复远端模型下拉框变灰与额度串台**：修复远端冷启动空模型列表进入 5 分钟缓存、以及冷启动未确认状态被 SSE 误判为退出登录而清空模型列表的问题，新增远端懒探测、超时晚到补发与认证恢复自动补拉；修复远端 `STATUS_UPDATE` 广播回退显示本机官方额度的问题，并让远端重连清空旧模型/额度缓存后返回真实认证状态。
+- **扩展抽屉新增「展开 / 收起状态栏」按钮**：在 SillyTavern 扩展抽屉 `Antigravity Tavern Bridge` 中新增与状态栏双向同步的展开/收起按钮，避免部分主题或美化插件隐藏收起胶囊后无法重新打开状态栏。
+
+### Windows CLI 解析、官方额度与批处理加固
+- **修复 Windows 额度更新失败**：修正 Windows 运行时命令解析顺序，避免 `PATH` 中缺失 `agy` 时被 `agy.cmd` 短路而漏掉 `%LOCALAPPDATA%\agy\bin\agy.exe` 直装路径；抽离共享 `cmd.exe /d /v:off /s /c` 封装，消除 Node 24 `DEP0190` 警告并阻止延迟变量展开与非法引号/控制字符注入（登录链路继续严禁 `.cmd/.bat` 且固定 `shell: false`）。
+- **额度协议与诊断优化**：增强官方 `/usage` TSV 解析（兼容 UTF-8 BOM、ANSI 控制码与 3 列行），保留 `--app-data-dir` 隔离并明确识别旧版 CLI 不支持该参数的报错；对齐远端（35s）与前端（45s）超时、失败时保留同账号上次可用缓存且不再伪装成功，并补齐常见内部错误码的中文提示。
+
+### 叙事专用 Agent、提示词检视器隔离与分片调优
+- **ACP 叙事专用 Agent 与会话并发隔离**：工作区自动维护 `.agents/agents/agy-tavern-narrative.md`（按是否开启只读 `read_file` 动态切换工具白名单，旧版 `agy` 不支持 `--agent` 时自动降级重试）；修复同对话并发首次建档可能创建重复会话的问题，本地分片严格校验 `expectedSessionId` 防止中途静默切换会话；控制台系统提示词变更后展示清晰提醒与一键刷新会话按钮。
+- **提示词检视器跨节点隔离、首轮底座可视化与调用明细优化**：按运行节点严格隔离运行期 RAM 提示词轨迹，切回本机不再混入远端对话正文；取消短 ID 前缀冲突时的按时间猜测逻辑，引入更贴近 Gemini 分词特性的本地 Token 估算器，并在全量首轮发送区顶部新增只读「AGY 内置」估算行动态展示底层系统提示词开销；调用明细步序改为按会话独立从 `#1` 计数，同角色多存档自动附加精简日期时间后缀（`MM-DD HH:MM`）便于区分。
+- **单轮分片安全上限调整与 KB 口径统一**：基于 `agy 1.6.1` 实测（底层硬限 192,000 B、协议包装外壳约 416 B、零 CRLF 膨胀），将单轮安全分片上限从 `180,000 B` 调整为 `188,000 B`，减少常规输入提前拆片；分片提示、SSE 载荷与诊断词库统一按 `1 KB = 1024 B` 换算并动态展示安全上限与底层约 `187 KB` 硬限，同时消除极端超长输入分片规划的数组展开溢栈风险并在异常超限时严格拒发。
+
+</details>
+
+<details>
 <summary><strong>v0.0.5：纯净酒馆免 agy 接入、发布包网页一键更新与高识别率安装体验升级</strong></summary>
 
 ### 纯净酒馆分离接入（零本机 `agy`）
@@ -400,7 +424,7 @@ SillyTavern 网页端「输入 Git URL 安装扩展」出于安全限制只能�
    - **Linux**：运行一键脚本选菜单 `2`（或 `1`）后选择跳过本机 `agy`，或直接带 `--skip-agy`（后续 `--update` 自动继承不回弹；恢复本机 `agy` 加 `--with-agy`）；
    - **Docker / NAS**：运行一键脚本选菜单 `1) 安装 / 开启桥接` 后选择「纯远端插件模式」，或直接执行 `enable --remote-only`（别名 `--skip-agy`）。此模式保留原官方 ST 镜像与自定义 Compose override，无需重建镜像或安装 `agy`。使用本地插件包（`--bundle-file` / `--bundle-dir`）可免代理离线安装，默认在线安装需宿主机能访问 GitHub Releases（必要时配置代理）。可用 `--bundle-sha256` 校验包文件，用 `--full` 切回完整模式。
 2. **方式二（适合离线 / 手动 / macOS / Termux）：GitHub Release 免编译纯插件包（解压即用）**
-   - 从 GitHub Release 下载 `agy-tavern-st-plugin-bundle-v0.0.5.zip`（或 `agy-tavern-st-plugin-bundle-v0.0.5.tar.gz` + `SHA256SUMS.txt` 校验文件）；
+   - 从 GitHub Release 下载 `agy-tavern-st-plugin-bundle-v0.0.6.zip`（或 `agy-tavern-st-plugin-bundle-v0.0.6.tar.gz` + `SHA256SUMS.txt` 校验文件）；
    - **解压合并到 SillyTavern 根目录（首次安装无覆盖提示属正常，升级时选择覆盖同名文件）**（包内已按 `plugins/agy-tavern-bridge/` 与 `public/scripts/extensions/third-party/agy-tavern-bridge-ui/` 排好目录，一次解压服务端桥接与前端控制台同时归位）；
    - 开启服务端插件开关：Windows 用户解压后可直接双击 SillyTavern 根目录中的 `enable-agy-plugin.bat` 引导开启 `enableServerPlugins: true`（并可选自动重启当前酒馆）；其余平台请确认 `config.yaml` 中 `enableServerPlugins: true`（Docker 注入 `SILLYTAVERN_ENABLESERVERPLUGINS=true`），重启酒馆即可（无需安装本机 `agy`、无需 Git/Node 编译、无需关闭 CSRF；首次启动会自动生成并持久化 `bridgeSecret`）。后续升级无需手动重新解压，裸机安装可直接在控制中心「高级设置 → 运行节点」一键检查并更新，更新完成后重启酒馆即可生效。
 
@@ -513,7 +537,7 @@ SillyTavern 网页端「输入 Git URL 安装扩展」出于安全限制只能�
 ```bash
 npm run typecheck       # TypeScript 严格类型检查
 npm run build           # 类型检查 + 6 路 esbuild 打包 + node:* 依赖纯度校验
-npm run package:st      # 基于 dist/ 生成免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.5.zip / .tar.gz + SHA256SUMS.txt）
+npm run package:st      # 基于 dist/ 生成免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.6.zip / .tar.gz + SHA256SUMS.txt）
 npm test                # 隔离单测（运行于 os.tmpdir()，不触碰真实运行目录）
 agy plugin validate .   # 官方插件清单与 hooks 校验
 ```

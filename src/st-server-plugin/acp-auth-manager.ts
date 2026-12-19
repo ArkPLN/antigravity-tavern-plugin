@@ -52,11 +52,44 @@ export const AGY_DISABLE_AUTO_UPDATE_ENV_KEY = 'AGY_CLI_DISABLE_AUTO_UPDATE';
 export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
 
 /**
- * 官方网页登录的静态参数表（Object.freeze：运行时亦不可篡改）。
+ * 官方网页登录（无浏览器授权码模式）的静态参数表（主路径，Object.freeze）。
+ *
+ * 全平台（Windows / macOS / Linux）统一打印 Google 授权链接并等待 stdin
+ * 粘贴授权码或完整回调 URL，绝不擅自弹起宿主机默认浏览器；已登录状态下亦
+ * 可直接发起换号，中途取消不会破坏原有登录态。
  *
  * 红线：绝不把它与任何外部输入拼接，杜绝命令注入。
  */
+export const ACP_AUTH_LOGIN_NO_BROWSER_ARGS: readonly string[] = Object.freeze([
+  'login',
+  '--no-browser',
+]);
+
+/**
+ * 官方网页登录（旧版回退路径）的静态参数表（Object.freeze：运行时亦不可篡改）。
+ *
+ * 仅当检测到旧版 `agy` CLI 明确不支持 `login --no-browser` 时才允许降级一次。
+ * 红线：绝不把它与任何外部输入拼接，杜绝命令注入。
+ */
 export const ACP_AUTH_ARGS: readonly string[] = Object.freeze(['acp', '--login']);
+
+/**
+ * 官方退出登录的静态参数表（Object.freeze：运行时亦不可篡改）。
+ *
+ * 红线：绝不把它与任何外部输入拼接，杜绝命令注入。
+ */
+export const ACP_AUTH_LOGOUT_ARGS: readonly string[] = Object.freeze(['logout']);
+
+/**
+ * 官方登录态只读检查的静态参数表（Object.freeze：退出码 0 已登录 / 1 未登录）。
+ */
+export const ACP_AUTH_STATUS_ARGS: readonly string[] = Object.freeze(['login', '--status']);
+
+/** 官方退出登录子进程的最长等待时间（毫秒）。 */
+export const ACP_AUTH_LOGOUT_TIMEOUT_MS = 15_000;
+
+/** 官方登录态只读检查的最长等待时间（毫秒）。 */
+export const ACP_AUTH_STATUS_CHECK_TIMEOUT_MS = 5_000;
 
 /** 官方 OAuth 授权链接的合法来源前缀（只接受该来源，绝不接受其它 URL）。 */
 export const ACP_AUTH_URL_ORIGIN = 'https://accounts.google.com/';
@@ -274,11 +307,20 @@ export const ACP_AUTH_MESSAGES = Object.freeze({
   error: '官方登录未能完成，请重新发起登录。',
   submitTimeout: '等待官方确认超时，请重新发起登录。',
   emptyCode: '授权码不能为空。',
+  codeTooLong: '授权码长度超出限制，请重新复制后提交。',
   notWaiting: '当前没有等待中的登录流程，请先点击「网页登录」。',
   disposed: '登录控制器已释放。',
   reconnecting: '正在重连 ACP 并刷新官方额度…',
   reconnected: '已重连 ACP 并刷新官方额度。',
   debounced: '刚刚已完成重连，请稍后重试。',
+  loggingOut: '正在退出登录…',
+  loggedOut: '已退出登录。',
+  logoutFailed: '退出登录失败，请稍后重试。',
+  loginBusy: '正在生成回复，请在生成结束后再登录或切换账号。',
+  logoutBusy: '正在生成回复，请稍后再退出登录。',
+  logoutTimeout: '退出登录结果暂未确认，请刷新账号状态。',
+  logoutUnsupportedRemote: '远端节点暂不支持退出登录，请先更新远端节点。',
+  authBusy: '正在处理其他登录操作，请稍候重试。',
   accountRefreshing: '正在读取官方账号邮箱…',
   accountRefreshed: '已更新账号邮箱。',
   accountCooldown: '冷却中，请稍后再刷新账号。',
@@ -1361,6 +1403,83 @@ export function extractAccountEmail(raw: unknown): string {
 }
 
 /**
+ * 判断子进程输出是否**明确**表示旧版官方 CLI 不支持 `login --no-browser`。
+ *
+ * 仅在命中已知的「未知子命令 / 未知参数」诊断特征时才返回 `true`，
+ * 绝不把网络错误、代理失败、权限异常或信号中断误判为命令不支持而盲目回退。
+ */
+export function isUnsupportedLoginNoBrowserOutput(raw: unknown): boolean {
+  if (typeof raw !== 'string' || !raw) return false;
+  const plain = stripAnsiControl(raw);
+  return (
+    /flag\s+provided\s+but\s+not\s+defined/i.test(plain) ||
+    /unknown\s+(?:command|subcommand|flag|option)\b/i.test(plain) ||
+    /unrecognized\s+(?:command|subcommand|flag|option|argument)\b/i.test(plain) ||
+    /invalid\s+(?:command|subcommand|flag|option)\b/i.test(plain) ||
+    /no\s+such\s+(?:command|flag|option)\b/i.test(plain)
+  );
+}
+
+function stripAnsiPreservingLineBreaks(raw: string): string {
+  return raw
+    .replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\|$)/g, '')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]/g, ' ');
+}
+
+/**
+ * 从子进程流式缓冲中仅提取**已完整闭合**的官方授权链接（防止分片截断）。
+ *
+ * 规则：只在包含换行的完整行（或 URL 之后已出现空白分隔符）里提取合法
+ * `https://accounts.google.com/...` 链接；若流分片正好把 URL 劈成两半且
+ * 尚未见到行尾或空白，返回 `null` 继续等待下一片。
+ */
+export function extractCompleteAuthUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  const plain = stripAnsiPreservingLineBreaks(raw);
+  const lines = plain.split(/\r\n|\r|\n/);
+  // 只扫描已由换行闭合的行（最后一段若无换行则暂不扫描，除非 URL 后已有明确空白分隔）。
+  const completeLineCount = /(?:\r\n|\r|\n)$/.test(plain) ? lines.length : Math.max(0, lines.length - 1);
+  for (let i = 0; i < completeLineCount; i += 1) {
+    const url = extractAuthUrl(lines[i] ?? '');
+    if (url) return url;
+  }
+  if (lines.length > completeLineCount) {
+    const tail = lines[lines.length - 1] ?? '';
+    const match = tail.match(AUTH_URL_PATTERN);
+    if (match && match[0]) {
+      const idx = tail.indexOf(match[0]);
+      const after = tail.slice(idx + match[0].length);
+      if (/^\s/.test(after)) {
+        const url = extractAuthUrl(match[0]);
+        if (url) return url;
+      }
+    }
+  }
+  return null;
+}
+
+/** 从完整回调 URL 中提取 `code` 查询参数值（仅用于内存中剔除子进程回显）。 */
+function extractCallbackCodeParam(submitted: string): string {
+  if (!submitted || !submitted.includes('code=')) return '';
+  try {
+    const parsed = new URL(submitted);
+    const param = parsed.searchParams.get('code');
+    if (typeof param === 'string' && param.trim()) return param.trim();
+  } catch {
+    const match = /[?&]code=([^&#\s]+)/i.exec(submitted);
+    if (match && match[1]) {
+      try {
+        return decodeURIComponent(match[1]).trim();
+      } catch {
+        return match[1].trim();
+      }
+    }
+  }
+  return '';
+}
+
+/**
  * 归一化用户提交的授权码：去首尾空白并剔除全部 CR / LF（单行文本）。
  *
  * 红线：本函数只做内存归一化，调用方绝不能把结果写盘 / 写日志 / 回显。
@@ -1370,6 +1489,145 @@ export function sanitizeSubmittedCode(raw: unknown): string {
   const cleaned = raw.replace(LINE_BREAK_PATTERN, '').trim();
   if (!cleaned) return '';
   return cleaned.slice(0, ACP_AUTH_CODE_MAX_LENGTH);
+}
+
+/** 官方只读登录状态检查的结果（`agy login --status`）。 */
+export type OfficialAuthCliStatus = 'authenticated' | 'unauthenticated' | 'unknown';
+
+/**
+ * 使用官方 `agy login --status` 做一次只读登录状态检查（零凭据文件读取）。
+ *
+ * 语义：
+ * - 退出码 `0` → `'authenticated'`；
+ * - 退出码 `1` 且输出未显示命令不支持 → `'unauthenticated'`；
+ * - 旧版不支持 / CLI 缺失 / 超时 / 信号中断 / 其它异常 → `'unknown'`。
+ */
+export async function checkOfficialAuthStatus(options: {
+  platform?: string;
+  timeoutMs?: number;
+  baseEnv?: NodeJS.ProcessEnv;
+  spawnLogin?: AcpAuthSpawnLogin;
+  cwd?: string;
+} = {}): Promise<OfficialAuthCliStatus> {
+  const injected = typeof options.spawnLogin === 'function' ? options.spawnLogin : null;
+  if (!injected && isAcpAccountProbeDisabled()) return 'unknown';
+  const platform =
+    typeof options.platform === 'string' && options.platform.trim()
+      ? options.platform.trim()
+      : process.platform;
+  const spawnFn = injected ?? defaultSpawnLogin;
+  const candidates = resolveLoginCommandCandidates(ACP_AUTH_COMMAND, platform);
+  if (candidates.length === 0) return 'unknown';
+  const deadlineMs = Date.now() + (nonNegativeInt(options.timeoutMs) || ACP_AUTH_STATUS_CHECK_TIMEOUT_MS);
+
+  for (const bin of candidates) {
+    const remaining = deadlineMs - Date.now();
+    if (remaining <= 0) return 'unknown';
+    const attempt = await new Promise<{
+      spawnFailed: boolean;
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      timedOut: boolean;
+      output: string;
+    }>((resolve) => {
+      let child: ChildProcessWithoutNullStreams;
+      try {
+        const spawnOpts = buildLoginSpawnOptions(options.baseEnv ?? process.env);
+        if (options.cwd) spawnOpts.cwd = options.cwd;
+        child = spawnFn(bin, ACP_AUTH_STATUS_ARGS, spawnOpts);
+      } catch (error) {
+        const code = describeAuthError(error);
+        resolve({
+          spawnFailed: CANDIDATE_UNAVAILABLE_CODES.has(code),
+          code: null,
+          signal: null,
+          timedOut: false,
+          output: '',
+        });
+        return;
+      }
+
+      let settled = false;
+      let head = '';
+      let tail = '';
+      let length = 0;
+      const diagnostic = () => length > 8192 ? head + '\n' + tail : head + tail;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = (): void => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        try {
+          child.removeAllListeners();
+          child.stdin.removeAllListeners();
+          child.stdout.removeAllListeners();
+          child.stderr.removeAllListeners();
+        } catch {
+          // 忽略释放异常。
+        }
+      };
+      const finish = (result: {
+        spawnFailed: boolean;
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        timedOut: boolean;
+        output: string;
+      }): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+      const absorb = (chunk: Buffer | string): void => {
+        if (settled) return;
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        length += text.length;
+        const take = Math.min(4096 - head.length, text.length);
+        if (take) head += text.slice(0, take);
+        tail = (tail + text.slice(Math.max(take, text.length - 4096))).slice(-4096);
+      };
+      child.stdout.on('data', absorb);
+      child.stderr.on('data', absorb);
+      if (typeof child.stdin?.on === 'function') child.stdin.on('error', () => {});
+      child.on('error', (error: unknown) => {
+        const code = describeAuthError(error);
+        finish({
+          spawnFailed: CANDIDATE_UNAVAILABLE_CODES.has(code),
+          code: null,
+          signal: null,
+          timedOut: false,
+          output: diagnostic(),
+        });
+      });
+      child.on('close', (code, signal) => {
+        finish({ spawnFailed: false, code, signal, timedOut: false, output: diagnostic() });
+      });
+      try {
+        child.stdin.end();
+      } catch {
+        // 忽略。
+      }
+      timer = setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) child.kill();
+        } catch {
+          // 忽略。
+        }
+        finish({ spawnFailed: false, code: null, signal: null, timedOut: true, output: diagnostic() });
+      }, remaining);
+      unrefTimer(timer);
+    });
+
+    if (attempt.spawnFailed) continue;
+    if (attempt.timedOut || attempt.signal !== null) return 'unknown';
+    if (attempt.code === 0) return 'authenticated';
+    if (attempt.code === 1 && !isUnsupportedLoginNoBrowserOutput(attempt.output)) {
+      return 'unauthenticated';
+    }
+    return 'unknown';
+  }
+  return 'unknown';
 }
 
 /* ------------------------------------------------------------------ *
@@ -1414,9 +1672,8 @@ export function resolveLoginCommandCandidates(
     if (!/.exe$/i.test(base)) push(base + '.exe');
     push(base);
     const localAppData =
-      typeof process.env.LOCALAPPDATA === 'string' && process.env.LOCALAPPDATA.trim()
-        ? process.env.LOCALAPPDATA.trim()
-        : path.join(os.homedir(), 'AppData', 'Local');
+      (process.env.LOCALAPPDATA ?? process.env.LocalAppData ?? '').trim() ||
+      path.join(os.homedir(), 'AppData', 'Local');
     const directExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
     try {
       if (fs.existsSync(directExe)) push(directExe);
@@ -1494,6 +1751,8 @@ export interface AcpAuthManagerOptions {
   spawnLogin?: AcpAuthSpawnLogin;
   /** 登录成功 / 手动重连后的回调（生产接 ACP 控制器：重连 + 强刷额度）。 */
   onAuthChanged?: () => Promise<AcpAuthChangedOutcome | void> | AcpAuthChangedOutcome | void;
+  /** 退出登录成功后的回调（生产接宿主：回收 ACP 子进程 + 清空模型/额度缓存 + 广播未登录）。 */
+  onLoggedOut?: () => Promise<void> | void;
   /** 只读额度快照提供者（供状态响应顺带下发，缺省不带 quota）。 */
   getQuotaSnapshot?: () => OfficialQuotaSnapshot | null;
   /** 平台覆盖（仅单测注入，缺省 process.platform）。 */
@@ -1506,6 +1765,8 @@ export interface AcpAuthManagerOptions {
   codeTtlMs?: number;
   /** 等待登录后重连回调的上限（毫秒，缺省 ACP_AUTH_RECONNECT_TIMEOUT_MS）。 */
   reconnectTimeoutMs?: number;
+  /** 退出登录子进程的超时上限（毫秒，缺省 ACP_AUTH_LOGOUT_TIMEOUT_MS；仅单测缩短）。 */
+  logoutTimeoutMs?: number;
   /**
    * 可注入的真实邮箱探测函数（单测用，旧签名，仍然完全兼容）。
    *
@@ -1549,12 +1810,14 @@ export class AcpAuthManager {
   private readonly clock: () => number;
   private readonly spawnLogin: AcpAuthSpawnLogin;
   private readonly onAuthChanged: AcpAuthManagerOptions['onAuthChanged'] | null;
+  private readonly onLoggedOut: AcpAuthManagerOptions['onLoggedOut'] | null;
   private readonly getQuotaSnapshot: AcpAuthManagerOptions['getQuotaSnapshot'] | null;
   private readonly platform: string;
   private readonly urlWaitMs: number;
   private readonly submitTimeoutMs: number;
   private readonly codeTtlMs: number;
   private readonly reconnectTimeoutMs: number;
+  private readonly logoutTimeoutMs: number;
   private readonly probeAccountEmail: () => Promise<AcpAccountProbeOutcome>;
   private readonly hasAvailableModels: (() => boolean) | null;
   private readonly accountRefreshCooldownMs: number;
@@ -1564,6 +1827,18 @@ export class AcpAuthManager {
   private message = '';
   private expiresAt: number | null = null;
   private lastLoginAt: number | null = null;
+  /** 操作归属号：每次 start / cancel / logout / dispose 自增，阻断陈旧异步续跑回写状态。 */
+  private operationId = 0;
+  /** 账号代际号：每次登录成功 / 登出 / 缓存作废自增，阻断晚到邮箱探针复活旧账号。 */
+  private accountEpoch = 0;
+  /** 显式已登出权威标记：在重新登录成功或人工刷新读到真实邮箱前压过任何残留缓存证据。 */
+  private explicitlySignedOut = false;
+  /** 当前登录命令模式：优先 `login --no-browser`，仅命中旧版明确不支持诊断时回退一次 `acp --login`。 */
+  private loginMode: 'no_browser' | 'legacy' = 'no_browser';
+  private legacyFallbackUsed = false;
+  /** 进行中的退出登录任务与独立子进程引用（与登录子进程严格隔离）。 */
+  private logoutInFlight: Promise<AcpAuthStatusResponse> | null = null;
+  private logoutAbort: (() => void) | null = null;
   /**
    * 当前真实谷歌邮箱（空串代表未登录 / 未探测到）。
    *
@@ -1590,8 +1865,11 @@ export class AcpAuthManager {
   private childExit: { code: number | null; signal: NodeJS.Signals | null } | null = null;
   private readonly exitWaiters = new Set<() => void>();
   private childBuffer = '';
+  private startingStdoutBuffer = '';
+  private startingStderrBuffer = '';
   /** 本次提交的授权码（只在内存中用于剔除子进程回显，绝不写盘 / 写日志）。 */
   private pendingCode = '';
+  private pendingCodeParam = '';
   private codeTtlTimer: ReturnType<typeof setTimeout> | null = null;
   private lastAuthChangedAt = 0;
   private candidates: string[] = [];
@@ -1611,6 +1889,8 @@ export class AcpAuthManager {
       typeof options.spawnLogin === 'function' ? options.spawnLogin : defaultSpawnLogin;
     this.onAuthChanged =
       typeof options.onAuthChanged === 'function' ? options.onAuthChanged : null;
+    this.onLoggedOut =
+      typeof options.onLoggedOut === 'function' ? options.onLoggedOut : null;
     this.getQuotaSnapshot =
       typeof options.getQuotaSnapshot === 'function' ? options.getQuotaSnapshot : null;
     this.platform =
@@ -1623,6 +1903,8 @@ export class AcpAuthManager {
     this.codeTtlMs = nonNegativeInt(options.codeTtlMs) || ACP_AUTH_CODE_TTL_MS;
     this.reconnectTimeoutMs =
       nonNegativeInt(options.reconnectTimeoutMs) || ACP_AUTH_RECONNECT_TIMEOUT_MS;
+    this.logoutTimeoutMs =
+      nonNegativeInt(options.logoutTimeoutMs) || ACP_AUTH_LOGOUT_TIMEOUT_MS;
     // 探测函数优先级：结构化注入 → 旧签名注入（自动包一层）→ 生产真实实现。
     this.probeAccountEmail =
       typeof options.probeAccountEmailDetailed === 'function'
@@ -1682,13 +1964,19 @@ export class AcpAuthManager {
     return Math.ceil(remaining / 1_000);
   }
 
-  /** 当前登录流程是否进行中（含等待授权码 / 提交授权码）。 */
+  /** 当前登录流程是否进行中（含等待授权码 / 提交授权码 / 退出登录）。 */
   isBusy(): boolean {
     return (
+      this.logoutInFlight !== null ||
       this.flowState === 'starting' ||
       this.flowState === 'waiting_code' ||
       this.flowState === 'exchanging'
     );
+  }
+
+  /** 是否已显式退出登录（供远端节点等宿主对账，绝不让残留探测复活旧态）。 */
+  isExplicitlySignedOut(): boolean {
+    return this.explicitlySignedOut;
   }
 
   /** 是否存在进行中的登录子进程（诊断 / 单测断言）。 */
@@ -1719,6 +2007,9 @@ export class AcpAuthManager {
    * - 并发去重：无论多少调用方同时进入，物理上都只会有一次探测。
    */
   async ensureAccountEmailCached(): Promise<string> {
+    if (this.explicitlySignedOut || this.logoutInFlight !== null) {
+      return '';
+    }
     if (this.accountCheckedAt !== null) {
       // 本进程内已拿到实时邮箱：纯内存命中，零子进程。
       if (this.accountLabel && this.accountLabelSource === 'live') return this.accountLabel;
@@ -1742,6 +2033,7 @@ export class AcpAuthManager {
    */
   async refreshAccountEmail(options?: { bypassCooldown?: boolean }): Promise<AcpAuthStatusResponse> {
     if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+    if (this.logoutInFlight !== null) return this.buildStatus(false, ACP_AUTH_MESSAGES.authBusy);
     const bypass = options?.bypassCooldown === true;
     if (!bypass && this.accountCheckedAt !== null) {
       const remainingSec = this.getAccountCooldownRemainingSec();
@@ -1750,8 +2042,12 @@ export class AcpAuthManager {
         return this.buildStatus(true, ACP_AUTH_MESSAGES.accountCooldown);
       }
     }
+    const probeEpoch = this.accountEpoch;
     this.message = ACP_AUTH_MESSAGES.accountRefreshing;
-    await this.runAccountProbe();
+    await this.runAccountProbe({ allowClearExplicitSignOut: true });
+    if (probeEpoch !== this.accountEpoch || this.disposed) {
+      return this.buildStatus(true);
+    }
     // #7：只有真正读到邮箱才说「已更新」；引导页 / 超时 / 不可用一律保留
     // `runAccountProbe` 已写好的脱敏提示，绝不谎称刷新成功。
     if (this.lastProbeStatus === 'found' || this.lastProbeStatus === 'empty') {
@@ -1765,10 +2061,14 @@ export class AcpAuthManager {
    *
    * 单并发：`accountPending` 存在时所有人共享同一个 Promise，**物理上只有一次**
    * 子进程；探测异常一律吞掉并按「未探测到」收敛（`accountCheckedAt` 照样记录）。
+   * 代际保护：若探测期间发生登录切换或退出登录（`accountEpoch` 递增），丢弃
+   * 陈旧结果，绝不复活旧账号邮箱或改写磁盘提示。
    */
-  private runAccountProbe(): Promise<string> {
+  private runAccountProbe(options?: { allowClearExplicitSignOut?: boolean; preserveFreshLogin?: boolean }): Promise<string> {
     const pending = this.accountPending;
     if (pending) return pending;
+    const probeEpoch = this.accountEpoch;
+    const allowClearSignOut = options?.allowClearExplicitSignOut === true;
     const task = (async (): Promise<string> => {
       let outcome: AcpAccountProbeOutcome = { status: 'unavailable', email: '' };
       try {
@@ -1778,17 +2078,28 @@ export class AcpAuthManager {
         this.log('账号邮箱探测失败 code=' + describeAuthError(error));
         outcome = { status: 'unavailable', email: '' };
       }
+      // 代际校验：探测期间若已登出、换号或释放，绝不回写旧账号。
+      if (this.disposed || probeEpoch !== this.accountEpoch) {
+        return this.accountLabel;
+      }
+      // 显式登出后，后台自动探针绝不允许复活旧状态；仅人工主动刷新读到真实邮箱才解除。
+      if (this.explicitlySignedOut && !(allowClearSignOut && outcome.status === 'found' && outcome.email)) {
+        this.accountCheckedAt = this.nowMs();
+        this.lastProbeStatus = outcome.status;
+        return '';
+      }
       // #7：只有「确实命中邮箱」才覆盖展示值；『empty』才是明确未登录 / 无邮箱。
       // 引导页 / 超时 / 不可用一律**保留**已有邮箱，绝不因一次探测失败就清空。
       if (outcome.status === 'found') {
         const normalizedEmail = normalizeAccountLabel(outcome.email);
+        if (normalizedEmail) this.explicitlySignedOut = false;
         this.accountLabel = normalizedEmail;
         this.accountLabelSource = normalizedEmail ? 'live' : 'none';
         // 探针命中 = 真实账号：无感落盘一份纯展示元数据（重启后无需再等探针）。
         if (normalizedEmail) this.persistAccountHint(normalizedEmail, 'probe');
       } else if (outcome.status === 'empty' ||
         (this.onboardingMeansSignedOut && outcome.status === 'onboarding')) {
-        if (this.onboardingMeansSignedOut) {
+        if (this.onboardingMeansSignedOut && !options?.preserveFreshLogin) {
           this.lastLoginAt = null;
           if (this.flowState === 'success') this.flowState = 'idle';
         }
@@ -1833,10 +2144,13 @@ export class AcpAuthManager {
    * 4. 缓存的官方额度快照 `available === true`（额度查询是登录态的强证据）；
    * 5. 模型列表可用（只读回调注入）。
    *
-   * 红线：仅从磁盘恢复的 `'cached'` 邮箱**绝不单独**让本方法返回 `true` ——
-   * 否则外部已退登的用户会看到「已登录 + 脏邮箱」。
+   * 红线：
+   * - 若已显式退出登录（`explicitlySignedOut === true`），恒返回 `false`，
+   *   绝不被残留额度 / 模型缓存误判复活；
+   * - 仅从磁盘恢复的 `'cached'` 邮箱**绝不单独**让本方法返回 `true`。
    */
   isAuthenticated(): boolean {
+    if (this.explicitlySignedOut) return false;
     if (this.accountLabelSource === 'live' && this.accountLabel) return true;
     if (this.flowState === 'success') return true;
     if (this.lastLoginAt !== null) return true;
@@ -1855,14 +2169,15 @@ export class AcpAuthManager {
 
   /**
    * 作废本进程缓存 + 磁盘落盘的登录态（供上层在收到上游 401 / -32000 /
-   * UNAUTHENTICATED 登录失效错误时联动调用）。
+   * UNAUTHENTICATED 登录失效错误或退出登录时联动调用）。
    *
-   * 清理范围（严格）：`accountLabel` / `accountLabelSource` / `lastLoginAt` /
-   * `lastQuota` / `accountCheckedAt` 全部复位；`flowState === 'success'` 时回落
-   * 到 `idle`；并删除磁盘上的 `acp-account-hint.json`。
+   * 清理范围（严格）：递增 `accountEpoch`（阻断在途探针回写），
+   * `accountLabel` / `accountLabelSource` / `lastLoginAt` / `lastQuota` /
+   * `accountCheckedAt` / `lastProbeStatus` / `lastAuthChangedAt` / `accountPending`
+   * 全部复位；`flowState === 'success'` 时回落到 `idle`；并删除磁盘上的
+   * `acp-account-hint.json`。
    *
-   * @returns 此前确实存在已缓存邮箱或登录态时为 `true`（调用方可据此决定
-   *          是否广播一次状态变更）；本就无缓存时为 `false`。
+   * @returns 此前确实存在已缓存邮箱或登录态时为 `true`；本就无缓存时为 `false`。
    */
   invalidateAuthCache(): boolean {
     // 必须先于任何复位求值：只有真的一无所有时才回 false。
@@ -1873,11 +2188,15 @@ export class AcpAuthManager {
       this.accountCheckedAt !== null ||
       this.flowState === 'success',
     );
+    this.accountEpoch += 1;
     this.accountLabel = '';
     this.accountLabelSource = 'none';
     this.lastLoginAt = null;
     this.lastQuota = null;
     this.accountCheckedAt = null;
+    this.lastProbeStatus = 'empty';
+    this.lastAuthChangedAt = 0;
+    this.accountPending = null;
     if (this.flowState === 'success') this.flowState = 'idle';
     this.clearAccountHint();
     return hadCache;
@@ -1888,47 +2207,72 @@ export class AcpAuthManager {
   /**
    * 启动官方网页登录并等待授权链接（最多 ACP_AUTH_URL_WAIT_MS）。
    *
-   * 单并发：已有进行中的子进程时先安全终止，绝不并存两个登录进程。
+   * 策略：
+   * - 优先启动 `agy login --no-browser`（全平台无浏览器授权码模式，已登录
+   *   亦可直接换号，中途取消绝不破坏原有登录态）；
+   * - 仅当检测到旧版 CLI 明确不支持 `login --no-browser` 时才允许回退一次
+   *   `agy acp --login`，并共用同一个 `urlWaitMs` 总截止时间；
+   * - 单并发：退出登录进行中时直接拒绝；已有进行中的登录子进程时先安全终止。
    */
   async start(): Promise<AcpAuthStatusResponse> {
     if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+    if (this.logoutInFlight !== null) return this.buildStatus(false, ACP_AUTH_MESSAGES.authBusy);
+    const opId = ++this.operationId;
     // 单并发：先安全终止旧进程，再重置状态机。
     this.abortChild('restart');
     this.clearCodeTtl();
     this.resetFlow();
+    this.loginMode = 'no_browser';
+    this.legacyFallbackUsed = false;
     this.candidates = resolveLoginCommandCandidates(ACP_AUTH_COMMAND, this.platform);
     this.candidateIndex = 0;
     this.flowState = 'starting';
     this.message = ACP_AUTH_MESSAGES.starting;
-    if (!this.launchLoginChild()) {
-      this.failFlow(ACP_AUTH_MESSAGES.unavailable);
+    if (!this.launchLoginChild(opId)) {
+      if (opId === this.operationId) this.failFlow(ACP_AUTH_MESSAGES.unavailable);
       return this.buildStatus(false);
     }
-    await waitUntil(() => this.flowState !== 'starting', this.urlWaitMs);
-    if (this.flowState === 'starting') {
+    await waitUntil(
+      () => this.disposed || opId !== this.operationId || this.flowState !== 'starting',
+      this.urlWaitMs,
+    );
+    if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+    const currentState = this.getState();
+    if (opId !== this.operationId) {
+      return this.buildStatus(currentState === 'waiting_code' || currentState === 'success');
+    }
+    if (currentState === 'starting') {
       // 15 秒内没拿到官方授权链接：如实回收子进程并报错，绝不空转。
       this.abortChild('url-timeout');
       this.failFlow(ACP_AUTH_MESSAGES.urlTimeout);
       return this.buildStatus(false);
     }
     return this.buildStatus(
-      this.flowState === 'waiting_code' || this.flowState === 'success',
+      currentState === 'waiting_code' || currentState === 'success',
     );
   }
 
   /**
-   * 提交授权码。
+   * 提交授权码（或完整回调 URL）。
    *
    * 红线：code 只在内存中写入子进程 stdin，绝不写盘 / 写日志 / 回显；
-   * 子进程输出里即使回显了授权码，也会在进入缓冲区前被剔除。
+   * 子进程输出里即使回显了授权码或 URL 中的 code 参数，也会在进入缓冲区前被剔除。
    */
   async submit(rawCode: unknown): Promise<AcpAuthStatusResponse> {
     if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
-    const code = sanitizeSubmittedCode(rawCode);
+    if (this.logoutInFlight !== null) return this.buildStatus(false, ACP_AUTH_MESSAGES.authBusy);
+    if (typeof rawCode !== 'string') return this.buildStatus(false, ACP_AUTH_MESSAGES.emptyCode);
+    const singleLine = rawCode.replace(LINE_BREAK_PATTERN, '').trim();
+    if (!singleLine) return this.buildStatus(false, ACP_AUTH_MESSAGES.emptyCode);
+    if (singleLine.length > ACP_AUTH_CODE_MAX_LENGTH) {
+      return this.buildStatus(false, ACP_AUTH_MESSAGES.codeTooLong);
+    }
+    const code = sanitizeSubmittedCode(singleLine);
     if (!code) return this.buildStatus(false, ACP_AUTH_MESSAGES.emptyCode);
     if (this.flowState !== 'waiting_code') {
       return this.buildStatus(false, ACP_AUTH_MESSAGES.notWaiting);
     }
+    const opId = this.operationId;
     const child = this.child;
     if (!child || child.exitCode !== null || child.signalCode !== null) {
       this.failFlow(ACP_AUTH_MESSAGES.error);
@@ -1937,18 +2281,28 @@ export class AcpAuthManager {
     this.clearCodeTtl();
     this.expiresAt = null;
     this.pendingCode = code;
+    this.pendingCodeParam = extractCallbackCodeParam(code);
     this.childBuffer = '';
+    this.startingStdoutBuffer = '';
+    this.startingStderrBuffer = '';
     this.flowState = 'exchanging';
     this.message = ACP_AUTH_MESSAGES.exchanging;
     try {
       child.stdin.write(code + String.fromCharCode(10));
     } catch (error) {
       this.log('提交授权码失败 code=' + describeAuthError(error));
-      this.abortChild('stdin-write-failed');
-      this.failFlow(ACP_AUTH_MESSAGES.error);
+      if (opId === this.operationId && this.child === child) {
+        this.abortChild('stdin-write-failed');
+        this.failFlow(ACP_AUTH_MESSAGES.error);
+      }
       return this.buildStatus(false);
     }
     const exit = await this.waitForChildExit(this.submitTimeoutMs);
+    if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+    // 归属校验：等待期间若已有新操作（cancel / start / logout / dispose）接管，绝不干扰新流程。
+    if (opId !== this.operationId) {
+      return this.buildStatus(false);
+    }
     if (!exit) {
       this.abortChild('submit-timeout');
       this.failFlow(ACP_AUTH_MESSAGES.submitTimeout);
@@ -1959,18 +2313,80 @@ export class AcpAuthManager {
       this.failFlow(ACP_AUTH_MESSAGES.error);
       return this.buildStatus(false);
     }
-    await this.completeLogin();
+    await this.completeLogin(opId);
+    if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+    if (opId !== this.operationId) return this.buildStatus(false);
     return this.buildStatus(true);
   }
 
-  /** 取消进行中的登录（幂等；无进行中流程时只复位为 idle）。 */
+  /** 取消进行中的登录（幂等；无进行中流程时只复位为 idle；绝不影响原有已登录态）。 */
   cancel(): AcpAuthStatusResponse {
+    if (this.logoutInFlight !== null) return this.buildStatus(false, ACP_AUTH_MESSAGES.authBusy);
+    this.operationId += 1;
     this.abortChild('cancelled');
     this.clearCodeTtl();
     this.resetFlow();
     this.flowState = 'idle';
     this.message = ACP_AUTH_MESSAGES.cancelled;
     return this.buildStatus(true);
+  }
+
+  /**
+   * 显式退出当前官方账号登录（调用 `agy logout`）。
+   *
+   * 规则：
+   * - 拒绝与进行中的 `exchanging`（授权码换取）或重复 `logout` 并发；
+   * - 允许中止处于 `starting` / `waiting_code` 的待定登录流程；
+   * - 仅在子进程确认以退出码 `0` 结束后，才置位 `explicitlySignedOut`、
+   *   作废全部本地缓存并触发 `onLoggedOut` 回调；失败 / 超时绝不谎称已退出。
+   */
+  async logout(): Promise<AcpAuthStatusResponse> {
+    if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+    if (this.logoutInFlight !== null || this.flowState === 'exchanging') {
+      return this.buildStatus(false, ACP_AUTH_MESSAGES.authBusy);
+    }
+    const opId = ++this.operationId;
+    // 先清理可能挂起的登录向导（不破坏已有账号，等官方 logout 真正退出码 0 才清登录态）。
+    this.abortChild('logout');
+    this.clearCodeTtl();
+    this.resetFlow();
+    this.flowState = 'idle';
+    this.message = ACP_AUTH_MESSAGES.loggingOut;
+
+    const task = (async (): Promise<AcpAuthStatusResponse> => {
+      const result = await this.runLogoutSubprocess(opId);
+      if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+      if (opId !== this.operationId) return this.buildStatus(false);
+      if (result.outcome === 'unavailable') {
+        this.message = ACP_AUTH_MESSAGES.unavailable;
+        return this.buildStatus(false);
+      }
+      if (result.outcome === 'timeout') {
+        this.message = ACP_AUTH_MESSAGES.logoutTimeout;
+        return this.buildStatus(false);
+      }
+      if (result.outcome !== 'ok') {
+        this.message = ACP_AUTH_MESSAGES.logoutFailed;
+        return this.buildStatus(false);
+      }
+
+      // 权威退出：先同步清空内存与落盘提示并置位 explicitlySignedOut，
+      // 再调用宿主清理回调（回收 ACP 子进程 + 清空模型/额度缓存 + 广播未登录）。
+      this.explicitlySignedOut = true;
+      this.invalidateAuthCache();
+      this.flowState = 'idle';
+      await this.notifyLoggedOut();
+      if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+      if (opId !== this.operationId) return this.buildStatus(false);
+      this.flowState = 'idle';
+      this.message = ACP_AUTH_MESSAGES.loggedOut;
+      return this.buildStatus(true);
+    })().finally(() => {
+      if (this.logoutInFlight === task) this.logoutInFlight = null;
+    });
+    this.logoutInFlight = task;
+    const result = await task;
+    return { ...result, busy: this.isBusy() };
   }
 
   /**
@@ -1981,6 +2397,7 @@ export class AcpAuthManager {
    */
   async reconnect(): Promise<AcpAuthStatusResponse> {
     if (this.disposed) return this.buildStatus(false, ACP_AUTH_MESSAGES.disposed);
+    if (this.logoutInFlight !== null) return this.buildStatus(false, ACP_AUTH_MESSAGES.authBusy);
     const now = this.nowMs();
     if (
       this.lastAuthChangedAt > 0 &&
@@ -1989,11 +2406,20 @@ export class AcpAuthManager {
     ) {
       return this.buildStatus(true, ACP_AUTH_MESSAGES.debounced);
     }
+    const epoch = this.accountEpoch;
+    // 用户在外部终端重新登录后点「重连 ACP」：允许本次重连重新探测真实登录态。
+    this.explicitlySignedOut = false;
     this.message = ACP_AUTH_MESSAGES.reconnecting;
-    await this.notifyAuthChanged();
+    const synced = await this.notifyAuthChanged(epoch);
+    if (this.disposed || epoch !== this.accountEpoch) {
+      return this.buildStatus(!this.disposed);
+    }
     // 重连后账号可能已经变了：**绕过冷却**立刻重新探测一次真实邮箱。
     await this.refreshAccountEmail({ bypassCooldown: true });
-    this.message = ACP_AUTH_MESSAGES.reconnected;
+    if (this.disposed || epoch !== this.accountEpoch) {
+      return this.buildStatus(!this.disposed);
+    }
+    this.message = synced ? ACP_AUTH_MESSAGES.reconnected : '重连请求已处理，官方额度暂未更新。';
     return this.buildStatus(true);
   }
 
@@ -2001,10 +2427,16 @@ export class AcpAuthManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.operationId += 1;
+    this.accountEpoch += 1;
     this.abortChild('disposed');
+    this.abortLogoutChild();
     this.clearCodeTtl();
     this.pendingCode = '';
+    this.pendingCodeParam = '';
     this.childBuffer = '';
+    this.startingStdoutBuffer = '';
+    this.startingStderrBuffer = '';
     this.resetFlow();
     this.flowState = 'idle';
     this.message = ACP_AUTH_MESSAGES.idle;
@@ -2103,7 +2535,10 @@ export class AcpAuthManager {
     this.expiresAt = null;
     this.childExit = null;
     this.childBuffer = '';
+    this.startingStdoutBuffer = '';
+    this.startingStderrBuffer = '';
     this.pendingCode = '';
+    this.pendingCodeParam = '';
     this.candidates = [];
     this.candidateIndex = 0;
   }
@@ -2112,7 +2547,10 @@ export class AcpAuthManager {
   private failFlow(message: string): void {
     this.clearCodeTtl();
     this.pendingCode = '';
+    this.pendingCodeParam = '';
     this.childBuffer = '';
+    this.startingStdoutBuffer = '';
+    this.startingStderrBuffer = '';
     this.authUrl = null;
     this.expiresAt = null;
     this.flowState = 'error';
@@ -2121,8 +2559,15 @@ export class AcpAuthManager {
 
   /* ---------------- 子进程 ---------------- */
 
+  /** 当前登录模式对应的静态只读参数表。 */
+  private currentLoginArgs(): readonly string[] {
+    return this.loginMode === 'no_browser' ? ACP_AUTH_LOGIN_NO_BROWSER_ARGS : ACP_AUTH_ARGS;
+  }
+
   /** 按候选顺序拉起登录子进程；全部候选都不可用时返回 false。 */
-  private launchLoginChild(): boolean {
+  private launchLoginChild(opId: number): boolean {
+    if (opId !== this.operationId || this.disposed) return false;
+    const args = this.currentLoginArgs();
     while (this.candidateIndex < this.candidates.length) {
       const bin = this.candidates[this.candidateIndex] as string;
       this.candidateIndex += 1;
@@ -2133,20 +2578,20 @@ export class AcpAuthManager {
           fs.mkdirSync(this.workspaceDir, { recursive: true, mode: 0o700 });
           options.cwd = this.workspaceDir;
         }
-        child = this.spawnLogin(bin, ACP_AUTH_ARGS, options);
+        child = this.spawnLogin(bin, args, options);
       } catch (error) {
         this.log('登录子进程启动失败 code=' + describeAuthError(error));
         continue;
       }
       this.child = child;
       this.childExit = null;
-      this.attachChild(child);
+      this.attachChild(child, opId);
       return true;
     }
     return false;
   }
 
-  private attachChild(child: ChildProcessWithoutNullStreams): void {
+  private attachChild(child: ChildProcessWithoutNullStreams, opId: number): void {
     try {
       child.stdout.setEncoding('utf8');
     } catch {
@@ -2158,29 +2603,42 @@ export class AcpAuthManager {
       // 同上。
     }
     child.stdout.on('data', (chunk: Buffer | string) => {
-      this.appendChildOutput(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      if (this.child !== child || opId !== this.operationId) return;
+      this.appendChildOutput('stdout', typeof chunk === 'string' ? chunk : chunk.toString('utf8'), opId);
     });
     child.stderr.on('data', (chunk: Buffer | string) => {
+      if (this.child !== child || opId !== this.operationId) return;
       // 红线：stderr 可能含凭据，绝不写日志；只在「等待授权链接」阶段参与
       // URL 探测（官方 CLI 的提示有时走 stderr）。
-      this.appendChildOutput(typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      this.appendChildOutput('stderr', typeof chunk === 'string' ? chunk : chunk.toString('utf8'), opId);
     });
+    if (typeof child.stdin?.on === 'function') {
+      child.stdin.on('error', (error: unknown) => {
+        if (this.child !== child || opId !== this.operationId) return;
+        this.log('登录子进程 stdin 异常 code=' + describeAuthError(error));
+      });
+    }
     child.on('error', (error: unknown) => {
-      this.handleChildError(child, error);
+      this.handleChildError(child, error, opId);
     });
     child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
-      this.handleChildClose(child, code, signal);
+      this.handleChildClose(child, code, signal, opId);
     });
   }
 
-  private handleChildError(child: ChildProcessWithoutNullStreams, error: unknown): void {
-    if (this.child !== child) return;
+  private handleChildError(
+    child: ChildProcessWithoutNullStreams,
+    error: unknown,
+    opId: number,
+  ): void {
+    if (this.child !== child || opId !== this.operationId) return;
     const code = describeAuthError(error);
     if (CANDIDATE_UNAVAILABLE_CODES.has(code) && this.flowState === 'starting') {
-      // 候选命令不可用：平滑尝试下一个（绝不把错误正文回显给前端）。
+      // 候选命令不可用：仅在同一 loginMode 内平滑尝试下一个可执行候选名，
+      // 绝不因 ENOENT/EINVAL 擅自切换登录模式。
       this.releaseChild(child);
       this.child = null;
-      if (!this.launchLoginChild()) this.failFlow(ACP_AUTH_MESSAGES.unavailable);
+      if (!this.launchLoginChild(opId)) this.failFlow(ACP_AUTH_MESSAGES.unavailable);
       return;
     }
     this.log('登录子进程异常 code=' + code);
@@ -2190,8 +2648,9 @@ export class AcpAuthManager {
     child: ChildProcessWithoutNullStreams,
     code: number | null,
     signal: NodeJS.Signals | null,
+    opId: number,
   ): void {
-    if (this.child !== child) return;
+    if (this.child !== child || opId !== this.operationId) return;
     this.child = null;
     this.childExit = { code, signal };
     this.notifyChildExit();
@@ -2201,57 +2660,95 @@ export class AcpAuthManager {
     }
     this.clearCodeTtl();
     if (this.flowState === 'waiting_code') {
-      // 官方 CLI 自行退出：退出码 0 说明登录已完成（例如本机已有登录态）。
+      // 官方 CLI 自行退出：退出码 0 说明登录已完成（例如旧版回环回调完成）。
       if (code === 0) {
-        void this.completeLogin();
+        void this.completeLogin(opId);
         return;
       }
       this.failFlow(ACP_AUTH_MESSAGES.error);
       return;
     }
-    if (this.flowState === 'starting') this.failFlow(ACP_AUTH_MESSAGES.error);
+    if (this.flowState === 'starting') {
+      // 仅当主命令 `login --no-browser` 以非 0 退出（非信号中断）且瞬时输出
+      // 明确命中「未知子命令 / 未知参数」诊断时，才允许向旧版 `acp --login`
+      // 回退一次；网络/代理/权限/配置错误或 `code === 0` 绝不盲目回退或假成功。
+      const diag = this.startingStdoutBuffer + '\n' + this.startingStderrBuffer;
+      if (
+        this.loginMode === 'no_browser' &&
+        !this.legacyFallbackUsed &&
+        code !== null &&
+        code !== 0 &&
+        signal === null &&
+        isUnsupportedLoginNoBrowserOutput(diag)
+      ) {
+        this.legacyFallbackUsed = true;
+        this.loginMode = 'legacy';
+        this.candidateIndex = 0;
+        this.childBuffer = '';
+        this.startingStdoutBuffer = '';
+        this.startingStderrBuffer = '';
+        this.childExit = null;
+        if (this.launchLoginChild(opId)) {
+          return;
+        }
+        this.failFlow(ACP_AUTH_MESSAGES.unavailable);
+        return;
+      }
+      this.failFlow(ACP_AUTH_MESSAGES.error);
+    }
   }
 
-  /** 累积子进程输出；在「等待授权链接」阶段命中 URL 时推进状态机。 */
-  private appendChildOutput(text: string): void {
-    if (!text) return;
+  /** 累积子进程输出；在「等待授权链接」阶段按完整行命中 URL 时推进状态机。 */
+  private appendChildOutput(stream: 'stdout' | 'stderr', text: string, opId: number): void {
+    if (!text || opId !== this.operationId) return;
     const sanitized = this.redactPendingCode(text);
     if (!sanitized) return;
-    // 只在「仍可能产出授权链接 / 账号信息」的两个阶段累积；
-    // idle / success / error 阶段绝不保留任何子进程输出。
-    if (this.flowState !== 'starting' && this.flowState !== 'waiting_code') {
-      if (this.flowState === 'exchanging') {
-        this.childBuffer = (this.childBuffer + sanitized).slice(-ACP_AUTH_MAX_BUFFER_BYTES);
-      }
+    if (this.flowState === 'exchanging') {
+      this.childBuffer = (this.childBuffer + sanitized).slice(-ACP_AUTH_MAX_BUFFER_BYTES);
       return;
     }
-    this.childBuffer = (this.childBuffer + sanitized).slice(-ACP_AUTH_MAX_BUFFER_BYTES);
+    if (this.flowState === 'waiting_code') {
+      this.childBuffer = (this.childBuffer + sanitized).slice(-ACP_AUTH_MAX_BUFFER_BYTES);
+      return;
+    }
     if (this.flowState !== 'starting') return;
-    const url = extractAuthUrl(this.childBuffer);
+    // stdout 与 stderr 分开累积，避免两个流交错拼出残缺 URL。
+    if (stream === 'stdout') {
+      this.startingStdoutBuffer = (this.startingStdoutBuffer + sanitized).slice(-ACP_AUTH_MAX_BUFFER_BYTES);
+    } else {
+      this.startingStderrBuffer = (this.startingStderrBuffer + sanitized).slice(-ACP_AUTH_MAX_BUFFER_BYTES);
+    }
+    const targetBuf = stream === 'stdout' ? this.startingStdoutBuffer : this.startingStderrBuffer;
+    const url = extractCompleteAuthUrl(targetBuf);
     if (!url) return;
-    // 已拿到授权链接：立刻丢弃原始输出（含任何无关内容），只保留合法 URL。
+    // 已拿到完整授权链接：立刻丢弃原始输出（含任何无关内容），只保留合法 URL。
     this.childBuffer = '';
+    this.startingStdoutBuffer = '';
+    this.startingStderrBuffer = '';
     this.authUrl = url;
     this.flowState = 'waiting_code';
     this.message = ACP_AUTH_MESSAGES.waitingCode;
     this.expiresAt = this.nowMs() + this.codeTtlMs;
-    this.armCodeTtl(this.expiresAt);
+    this.armCodeTtl(this.expiresAt, opId);
   }
 
-  /** 剔除子进程回显的授权码（只在内存里做字符串替换，绝不写盘 / 写日志）。 */
+  /** 剔除子进程回显的授权码（含完整回调 URL 与内嵌 `code=` 参数，仅内存处理）。 */
   private redactPendingCode(text: string): string {
-    const code = this.pendingCode;
-    if (!code) return text;
-    return text.split(code).join('');
+    let out = text;
+    if (this.pendingCode) out = out.split(this.pendingCode).join('');
+    if (this.pendingCodeParam && this.pendingCodeParam !== this.pendingCode) {
+      out = out.split(this.pendingCodeParam).join('');
+    }
+    return out;
   }
 
   /** 进入 waiting_code 后启动 5 分钟空闲 TTL（超时自动回收子进程）。 */
-  private armCodeTtl(deadline: number): void {
+  private armCodeTtl(deadline: number, opId: number): void {
     this.clearCodeTtl();
     const delay = Math.max(1, deadline - this.nowMs());
     const timer = setTimeout(() => {
       this.codeTtlTimer = null;
-      if (this.disposed) return;
+      if (this.disposed || opId !== this.operationId) return;
       if (this.flowState !== 'waiting_code') return;
       this.abortChild('code-ttl-expired');
       this.failFlow(ACP_AUTH_MESSAGES.codeExpired);
@@ -2259,6 +2756,109 @@ export class AcpAuthManager {
     }, delay);
     unrefTimer(timer);
     this.codeTtlTimer = timer;
+  }
+
+  /** 执行独立的 `agy logout` 子进程（不复用登录 URL 状态机，独立生命周期）。 */
+  private async runLogoutSubprocess(opId: number): Promise<{
+    outcome: 'ok' | 'failed' | 'timeout' | 'unavailable';
+  }> {
+    const candidates = resolveLoginCommandCandidates(ACP_AUTH_COMMAND, this.platform);
+    if (candidates.length === 0) return { outcome: 'unavailable' };
+    const deadlineMs = this.nowMs() + this.logoutTimeoutMs;
+
+    for (const bin of candidates) {
+      if (this.disposed || opId !== this.operationId) return { outcome: 'failed' };
+      const remaining = Math.max(1, deadlineMs - this.nowMs());
+      const attempt = await new Promise<{
+        spawnFailed: boolean;
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        timedOut: boolean;
+      }>((resolve) => {
+        let child: ChildProcessWithoutNullStreams;
+        try {
+          const options = buildLoginSpawnOptions(process.env);
+          if (this.workspaceDir) {
+            fs.mkdirSync(this.workspaceDir, { recursive: true, mode: 0o700 });
+            options.cwd = this.workspaceDir;
+          }
+          child = this.spawnLogin(bin, ACP_AUTH_LOGOUT_ARGS, options);
+        } catch (error) {
+          const code = describeAuthError(error);
+          this.log('退出登录子进程启动失败 code=' + code);
+          resolve({
+            spawnFailed: CANDIDATE_UNAVAILABLE_CODES.has(code),
+            code: null,
+            signal: null,
+            timedOut: false,
+          });
+          return;
+        }
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const finish = (res: {
+          spawnFailed: boolean;
+          code: number | null;
+          signal: NodeJS.Signals | null;
+          timedOut: boolean;
+        }): void => {
+          if (settled) return;
+          settled = true;
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          this.logoutAbort = null;
+          this.releaseChild(child);
+          resolve(res);
+        };
+        const stop = (timedOut: boolean) => {
+          finish({ spawnFailed: false, code: null, signal: null, timedOut });
+          try {
+            if (child.exitCode === null && child.signalCode === null) child.kill();
+          } catch {
+            // Best effort after detaching listeners.
+          }
+        };
+        this.logoutAbort = () => stop(false);
+        // 排空并丢弃 stdout / stderr，绝不落盘、绝不记录。
+        child.stdout.on('data', () => {});
+        child.stderr.on('data', () => {});
+        if (typeof child.stdin?.on === 'function') child.stdin.on('error', () => {});
+        child.on('error', (error: unknown) => {
+          const code = describeAuthError(error);
+          this.log('退出登录子进程异常 code=' + code);
+          finish({
+            spawnFailed: CANDIDATE_UNAVAILABLE_CODES.has(code),
+            code: null,
+            signal: null,
+            timedOut: false,
+          });
+        });
+        child.on('close', (code, signal) => {
+          finish({ spawnFailed: false, code, signal, timedOut: false });
+        });
+        try {
+          child.stdin.end();
+        } catch {
+          // 忽略：stdin 可能已关闭。
+        }
+        if (settled) return;
+        timer = setTimeout(() => stop(true), remaining);
+        unrefTimer(timer);
+      });
+
+      if (attempt.spawnFailed) continue;
+      if (attempt.timedOut) return { outcome: 'timeout' };
+      if (attempt.code === 0 && attempt.signal === null) return { outcome: 'ok' };
+      return { outcome: 'failed' };
+    }
+    return { outcome: 'unavailable' };
+  }
+
+  /** 安全终止正在运行的退出登录子进程（幂等）。 */
+  private abortLogoutChild(): void {
+    this.logoutAbort?.();
   }
 
   private clearCodeTtl(): void {
@@ -2276,7 +2876,7 @@ export class AcpAuthManager {
   private releaseChild(child: ChildProcessWithoutNullStreams): void {
     try {
       child.removeAllListeners();
-      child.stdin.removeAllListeners();
+      child.stdin.removeAllListeners?.();
       child.stdout.removeAllListeners();
       child.stderr.removeAllListeners();
     } catch {
@@ -2284,10 +2884,11 @@ export class AcpAuthManager {
     }
   }
 
-  /** 安全终止当前子进程（幂等）。 */
+  /** 安全终止当前子进程（幂等；同时唤醒所有旧的退出等待者，防陈旧 submit 悬挂）。 */
   private abortChild(reason: string): void {
     const child = this.child;
     this.child = null;
+    this.notifyChildExit();
     if (!child) return;
     this.releaseChild(child);
     try {
@@ -2360,16 +2961,24 @@ export class AcpAuthManager {
    *
    * 探测失败绝不影响登录成功：登录本身已经由子进程退出码 0 确认。
    */
-  private async completeLogin(): Promise<void> {
-    if (this.flowState === 'success') return;
+  private async completeLogin(opId: number): Promise<void> {
+    if (this.flowState === 'success' || opId !== this.operationId || this.disposed) return;
     // Redact again across chunk boundaries before extracting any persistent display metadata.
     const bannerEmail = extractAccountEmail(this.redactPendingCode(this.childBuffer));
     // 立刻丢弃子进程输出（可能含回显），并清空授权码（只在内存中存在过）。
     this.childBuffer = '';
+    this.startingStdoutBuffer = '';
+    this.startingStderrBuffer = '';
     this.pendingCode = '';
+    this.pendingCodeParam = '';
     this.clearCodeTtl();
     this.authUrl = null;
     this.expiresAt = null;
+    // 账号边界递增：使此前在途的旧账号探针 / 旧额度回调全部作废。
+    const epoch = ++this.accountEpoch;
+    this.explicitlySignedOut = false;
+    this.lastQuota = null;
+    this.accountPending = null;
     this.flowState = 'success';
     this.lastLoginAt = this.nowMs();
     this.message = ACP_AUTH_MESSAGES.success;
@@ -2386,24 +2995,25 @@ export class AcpAuthManager {
       this.accountLabelSource = 'none';
       this.clearAccountHint();
       // 再立刻**绕过冷却**探测一次（单并发去重，绝不多拉子进程）。
-      await this.refreshAccountEmail({ bypassCooldown: true });
+      await this.runAccountProbe({ preserveFreshLogin: true });
+      if (this.disposed || opId !== this.operationId || epoch !== this.accountEpoch) return;
       this.message = ACP_AUTH_MESSAGES.success;
     }
-    await this.notifyAuthChanged();
+    const synced = await this.notifyAuthChanged(epoch);
+    if (!synced && !this.disposed && epoch === this.accountEpoch) {
+      this.message = '登录成功，官方额度暂未更新。';
+    }
   }
 
   /**
    * 触发「重连 ACP + 强刷官方额度」回调。
    *
    * 回调异常一律吞掉并只记脱敏错误码：登录本身已成功，绝不因重连失败而回滚。
-   *
-   * 耗时保护：登录已经成功，绝不允许一个卡死的重连 / 额度 CLI 把
-   * `POST /ui/acp/auth/*` 响应拖成前端超时。超过
-   * {@link ACP_AUTH_RECONNECT_TIMEOUT_MS} 即先回包（额度稍后由前端按需刷新）。
+   * 代际保护：若回调执行期间账号已变更 / 登出，不把旧额度写回 `lastQuota`。
    */
-  private async notifyAuthChanged(): Promise<void> {
+  private async notifyAuthChanged(expectedEpoch = this.accountEpoch): Promise<boolean> {
     this.lastAuthChangedAt = this.nowMs();
-    if (!this.onAuthChanged) return;
+    if (!this.onAuthChanged) return true;
     const callback = this.onAuthChanged;
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -2414,12 +3024,42 @@ export class AcpAuthManager {
           unrefTimer(timer);
         }),
       ]);
-      if (outcome && typeof outcome === 'object') {
+      if (
+        !this.disposed &&
+        expectedEpoch === this.accountEpoch &&
+        outcome &&
+        typeof outcome === 'object'
+      ) {
         const quota = (outcome as AcpAuthChangedOutcome).quota;
-        if (quota && typeof quota === 'object') this.lastQuota = quota;
+        if (quota && typeof quota === 'object') {
+          this.lastQuota = quota;
+          return quota.available && !quota.error;
+        }
       }
+      return outcome !== null;
     } catch (error) {
       this.log('登录后重连失败 code=' + describeAuthError(error));
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** 触发退出登录后的宿主收口回调（超时保护 + 吞错，绝不掩盖官方登出成功）。 */
+  private async notifyLoggedOut(): Promise<void> {
+    if (!this.onLoggedOut) return;
+    const callback = this.onLoggedOut;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => callback()),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), this.reconnectTimeoutMs);
+          unrefTimer(timer);
+        }),
+      ]);
+    } catch (error) {
+      this.log('退出登录后清理回调失败 code=' + describeAuthError(error));
     } finally {
       if (timer) clearTimeout(timer);
     }

@@ -30,6 +30,9 @@ export const ACP_WORKSPACE_DIR_NAME = 'acp-workspace';
 
 /** 工作区内的宿主扩展配置目录名。 */
 export const ACP_AGENTS_DIR_NAME = '.agents';
+export const ACP_AGENTS_SUBDIR_NAME = 'agents';
+export const ACP_NARRATIVE_AGENT_NAME = 'agy-tavern-narrative';
+export const ACP_NARRATIVE_AGENT_FILE_NAME = ACP_NARRATIVE_AGENT_NAME + '.md';
 
 /** 工具拒绝脚本文件名。 */
 export const ACP_DENY_TOOLS_SCRIPT_NAME = 'deny-tools.mjs';
@@ -664,13 +667,60 @@ function writeFileAtomic(filePath: string, content: string, mode?: number): void
 }
 
 /** 内容一致时跳过写入，保证幂等且不抖动 mtime。 */
-function writeFileIfChanged(filePath: string, content: string, mode?: number): void {
+function writeFileIfChanged(filePath: string, content: string, mode?: number): boolean {
   try {
-    if (fs.readFileSync(filePath, 'utf8') === content) return;
+    if (fs.readFileSync(filePath, 'utf8') === content) return false;
   } catch {
     // 文件不存在或不可读：继续写入。
   }
   writeFileAtomic(filePath, content, mode);
+  return true;
+}
+
+export function buildNarrativeAgentMarkdown(allowReadFile: boolean): string {
+  return [
+    '---',
+    'name: ' + ACP_NARRATIVE_AGENT_NAME,
+    'description: Pure-text narrative session agent.',
+    'mainAgent: true',
+    allowReadFile ? 'tools:\n  - read_file' : 'tools: []',
+    '---',
+    '',
+    'Follow the session instructions and story context provided by the user.',
+    '',
+  ].join('\n');
+}
+
+export function getWorkspaceNarrativeAgentPath(workspaceDir: string): string {
+  return path.join(workspaceDir, ACP_AGENTS_DIR_NAME, ACP_AGENTS_SUBDIR_NAME, ACP_NARRATIVE_AGENT_FILE_NAME);
+}
+
+export function syncWorkspaceNarrativeAgent(workspaceDir: string, allowReadFile: boolean) {
+  const file = getWorkspaceNarrativeAgentPath(workspaceDir);
+  const written = writeFileIfChanged(file, buildNarrativeAgentMarkdown(allowReadFile));
+  return { path: file, allowReadFile, written };
+}
+
+// agy 在 session/new 时从进程 cwd 重读 agent，直到响应返回才可切换文件。
+const narrativeAgentLocks = new Map<string, Promise<void>>();
+
+export async function withNarrativeAgentLock<T>(
+  agentHostDir: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const dir = path.resolve(agentHostDir);
+  const key = process.platform === 'win32' ? dir.toLowerCase() : dir;
+  const previous = narrativeAgentLocks.get(key);
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  narrativeAgentLocks.set(key, current);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (narrativeAgentLocks.get(key) === current) narrativeAgentLocks.delete(key);
+  }
 }
 
 /** 读取 JSON；文件缺失或损坏一律返回 null（调用方按空配置重建）。 */
@@ -791,6 +841,15 @@ export function ensureAcpNarrativeWorkspace(baseDir: string): string {
   const agentsDir = path.join(workspaceDir, ACP_AGENTS_DIR_NAME);
   fs.mkdirSync(agentsDir, { recursive: true });
   fs.mkdirSync(path.join(agentsDir, ACP_TAIL_DISPATCH_DIRNAME), { recursive: true });
+  const agentFile = getWorkspaceNarrativeAgentPath(workspaceDir);
+  if (!fs.existsSync(agentFile)) {
+    fs.mkdirSync(path.dirname(agentFile), { recursive: true });
+    try {
+      fs.writeFileSync(agentFile, buildNarrativeAgentMarkdown(false), { flag: 'wx' });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
 
   const denyScriptPath = path.join(agentsDir, ACP_DENY_TOOLS_SCRIPT_NAME);
   const tailHookPath = path.join(agentsDir, ACP_TAIL_HOOK_FILENAME);

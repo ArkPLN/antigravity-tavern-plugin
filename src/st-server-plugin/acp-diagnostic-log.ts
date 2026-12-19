@@ -407,7 +407,7 @@ export function explainAcpErrorCode(rawCode: string): string {
     return '官方 agy CLI 版本可能已过期或与服务端不兼容，请一键升级 agy 后重试';
   }
   if (upper.includes('ACP_PROMPT_TOO_LARGE')) {
-    return '本轮输入体积超过底层单轮 192 KB 硬限制或模型上下文窗口的安全上限（> 6 片或估算占用 > 窗口 85%），已在发送前直接拦截，避免模型静默截断尾部规则；建议调低酒馆上下文上限、拆分大文件分批发送，或精简世界书 / 数据库表后重试。';
+    return '本轮输入体积超过底层单轮约 187 KB（192,000 字节）硬限制或模型上下文窗口的安全上限（> 6 片或估算占用 > 窗口 85%），已在发送前直接拦截，避免模型静默截断尾部规则；建议调低酒馆上下文上限、拆分大文件分批发送，或精简世界书 / 数据库表后重试。';
   }
   if (isPermissionDeniedCode(upper)) {
     return '当前账号无权访问所选模型、触发了权限策略拒绝或账号状态受限（上游返回 403 / PERMISSION_DENIED）；请核查账号是否正常，或尝试切换可用模型 / 重新登录。';

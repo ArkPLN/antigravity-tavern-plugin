@@ -1589,6 +1589,7 @@ export class BridgeCoordinator {
    */
   private modelsCache: { fetchedAt: number; response: AgyModelsResponse } | null =
     null;
+  private modelsCacheGeneration = 0;
 
   /**
    * 是否已明确收到「离开旧会话」的信号（Step 13D-Fix2，仅内存）。
@@ -8472,6 +8473,12 @@ export class BridgeCoordinator {
    * - fetchModels 缺省 / 抛错 / 返回 null 时降级为 available: false；
    * - **永不 throw**，绝不让 UI 因 CLI 缺失而阻断。
    */
+  /** 清空内存模型列表缓存（登出 / 换号时调用），防止旧账号模型继续回显。 */
+  clearModelsCache(): void {
+    this.modelsCacheGeneration += 1;
+    this.modelsCache = null;
+  }
+
   async handleListModels(
     body: Record<string, unknown> = {},
   ): Promise<AgyModelsResponse> {
@@ -8479,6 +8486,7 @@ export class BridgeCoordinator {
     const refresh = rawRefresh === true || rawRefresh === 1 || rawRefresh === '1';
     const selectedModel = this.selectedModel;
     const ttlMs = this.resolveModelsCacheTtlMs();
+    const requestGeneration = this.modelsCacheGeneration;
     if (!refresh && this.modelsCache && ttlMs > 0) {
       const age = Date.now() - this.modelsCache.fetchedAt;
       if (Number.isFinite(age) && age >= 0 && age < ttlMs) {
@@ -8546,6 +8554,19 @@ export class BridgeCoordinator {
           error: String((error as NodeJS.ErrnoException)?.code || 'MODELS_FAILED'),
         };
       }
+    }
+
+    // 若在途期间发生了账号切换或登出，丢弃过期结果，绝不回写缓存。
+    if (requestGeneration !== this.modelsCacheGeneration) {
+      return {
+        ok: false,
+        available: false,
+        models: [],
+        selectedModel: this.selectedModel,
+        staleSelectedModel: false,
+        fetchedAt: Date.now(),
+        error: 'MODELS_INVALIDATED',
+      };
     }
 
     // 只缓存成功结果：CLI 恢复后下一拍立刻可用，绝不让失败结果卡满 10 分钟。

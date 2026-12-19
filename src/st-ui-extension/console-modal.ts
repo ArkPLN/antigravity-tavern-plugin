@@ -1128,6 +1128,18 @@ export const CONSOLE_AUTH_START_TEXT = '网页登录 / 切换账号';
 export const CONSOLE_AUTH_RECONNECT_TEXT = '重连 ACP';
 /** 正在重连 ACP 的提示文案。 */
 export const CONSOLE_AUTH_RECONNECT_BUSY_TEXT = '正在重连 ACP…';
+/** 「退出登录」按钮默认文案。 */
+export const CONSOLE_AUTH_LOGOUT_TEXT = '退出登录';
+/** 「退出登录」原地二次确认态文案（5 秒自动复位）。 */
+export const CONSOLE_AUTH_LOGOUT_ARMED_TEXT = '确认退出？';
+/** 「退出登录」执行中按钮文案。 */
+export const CONSOLE_AUTH_LOGOUT_BUSY_TEXT = '退出中…';
+/** 「退出登录」成功提示文案。 */
+export const CONSOLE_AUTH_LOGOUT_OK_TEXT = '已退出登录';
+/** 「退出登录」失败兜底提示文案。 */
+export const CONSOLE_AUTH_LOGOUT_FAILED_TEXT = '退出登录失败，请稍后重试';
+/** 「退出登录」原地二次确认窗口（毫秒）。 */
+export const CONSOLE_AUTH_LOGOUT_CONFIRM_MS = 5_000;
 /** 「打开 Google 登录」链接按钮文案。 */
 export const CONSOLE_AUTH_OPEN_LINK_TEXT = '打开 Google 登录';
 /** 「复制链接」按钮文案。 */
@@ -2136,6 +2148,7 @@ export type ConsoleModalClient = Pick<
       | 'exportAcpNodePairing'
       | 'activateAcpNode'
       | 'setAcpUsageScope'
+      | 'logoutAcpAuth'
     >
   >;
 
@@ -2242,6 +2255,14 @@ export interface ConsoleModalStorageLike {
 /** createConsoleModal 的可注入依赖。 */
 export interface ConsoleModalOptions extends ConsoleModalStatePatch {
   client?: ConsoleModalClient;
+  onQuotaRefreshed?: (opts: {
+    ok: boolean;
+    refreshed: boolean;
+    cooldown: boolean;
+    quota: OfficialQuotaSnapshot;
+    accountLabel: string;
+    authenticated: boolean;
+  }) => void;
   document?: Document;
   /** 可注入窗口（读取视口尺寸用，缺省读全局 window）。 */
   win?: Window;
@@ -2273,7 +2294,7 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
    *
    * 只有记录确实携带 sessionId 时才会触发，绝不给无主记录伪造入口。
    */
-  onInspectPrompts?: (opts: { sessionId?: string; chatKey?: string }) => void;
+  onInspectPrompts?: (opts: { sessionId?: string; chatKey?: string; nodeId?: string }) => void;
   /**
    * 账号 / 额度变化回调（网页登录、账号刷新、重连 ACP 成功之后触发）。
    *
@@ -2284,8 +2305,11 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
     accountLabel: string;
     /** 是否已确认登录（#8；状态栏 tooltip 据此渲染「已登录（未读到邮箱）」）。 */
     authenticated?: boolean;
-    quota?: OfficialQuotaSnapshot;
+    quota?: OfficialQuotaSnapshot | null;
+    reason?: 'login' | 'reconnect' | 'refresh' | 'logout';
   }) => void;
+  /** 显式退出登录成功后的回调（用于同步清空状态栏与浏览器模型缓存）。 */
+  onAuthLogout?: () => void;
   /**
    * ⚡ 立刻保活的请求实现（缺省走 `client.triggerAcpKeepAliveNow`）。
    *
@@ -2761,8 +2785,36 @@ export function createConsoleModal(
   let authSubmitting = false;
   /** 重连 ACP 进行中。 */
   let authReconnecting = false;
+  /** 显式退出登录进行中。 */
+  let authLoggingOut = false;
+  /** 退出登录原地二次确认窗口截止时间（毫秒，0 = 未武装）。 */
+  let logoutArmedUntil = 0;
+  let logoutConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+  let logoutTargetNodeId = '';
+  /** 账号 UI 代际号：防晚到异步响应回写已完成的登出/切号结果。 */
+  let authUiGeneration = 0;
+  let accountRefreshToken = 0;
+  let authStartToken = 0;
+  let authSubmitToken = 0;
+  let authReconnectToken = 0;
+  let authLogoutToken = 0;
+  let quotaRefreshToken = 0;
   /** 账号手动刷新进行中（期间图标旋转且禁用）。 */
   let accountRefreshing = false;
+  let authStatusLoadToken = 0;
+  const isAuthActionPending = (): boolean =>
+    authStarting || authSubmitting || authReconnecting || authLoggingOut;
+  const isRefreshBlocked = (): boolean =>
+    isAuthActionPending() || accountRefreshing || quotaBusy || authStatus.state === 'waiting_code';
+
+  const beginAuthAction = (): number => {
+    ++authStatusLoadToken;
+    ++accountRefreshToken;
+    ++quotaRefreshToken;
+    accountRefreshing = false;
+    quotaBusy = false;
+    return ++authUiGeneration;
+  };
   /**
    * 账号手动刷新的本地冷却截止时间戳。
    *
@@ -3613,8 +3665,19 @@ export function createConsoleModal(
     syncAccountCooldown(response.accountCooldownRemainingSec);
   };
 
+  // 统计数据可独立渲染，但认证动作或手动刷新期间发出的请求不能回填账号与额度。
+  const captureDashboardMetadataGuard = () => {
+    const generation = authUiGeneration;
+    const nodeId = activeNodeId;
+    const readToken = authStatusLoadToken;
+    const allowed = !isAuthActionPending() && !accountRefreshing && !quotaBusy;
+    return () => allowed && generation === authUiGeneration && nodeId === activeNodeId &&
+      readToken === authStatusLoadToken && !isAuthActionPending();
+  };
+
   const loadUsage = async (nextPeriod: AcpUsagePeriod): Promise<void> => {
     if (disposed || !client) return;
+    const canSyncMetadata = captureDashboardMetadataGuard();
     const seq = ++usageRequestSeq;
     usageLoading = true;
     render();
@@ -3632,7 +3695,7 @@ export function createConsoleModal(
       if (nextPeriod === detailsPeriod && !detailsLoading) {
         detailsDashboard = response;
       }
-      syncMetadataFromDashboard(response);
+      if (canSyncMetadata()) syncMetadataFromDashboard(response);
     } catch {
       // 请求失败只保留既有快照，绝不弹错打断阅读。
     } finally {
@@ -3647,6 +3710,7 @@ export function createConsoleModal(
 
   const loadDetails = async (nextPeriod: AcpUsagePeriod): Promise<void> => {
     if (disposed || !client) return;
+    const canSyncMetadata = captureDashboardMetadataGuard();
     const seq = ++detailsRequestSeq;
     detailsLoading = true;
     render();
@@ -3659,7 +3723,7 @@ export function createConsoleModal(
       // 竞态守卫：已销毁 / 已有更新请求 / 响应周期与本次请求不符，一律丢弃。
       if (disposed || seq !== detailsRequestSeq || response.period !== nextPeriod) return;
       detailsDashboard = response;
-      syncMetadataFromDashboard(response);
+      if (canSyncMetadata()) syncMetadataFromDashboard(response);
     } catch {
       // 请求失败只保留既有快照，绝不弹错打断阅读。
     } finally {
@@ -3671,17 +3735,23 @@ export function createConsoleModal(
   };
 
   const refreshQuota = async (): Promise<void> => {
-    if (disposed || !client || quotaBusy) return;
+    if (disposed || !client || isRefreshBlocked()) return;
     // 红线：冷却期内点击一律前端拦截，绝不发起任何网络请求。
     if (remainingCooldownSec() > 0) {
       showQuotaCooldownHint();
       return;
     }
+    ++authStatusLoadToken;
+    const reqQuotaToken = ++quotaRefreshToken;
+    const reqGen = authUiGeneration;
+    const reqNodeId = activeNodeId;
+    const isCurrent = () => !disposed && reqQuotaToken === quotaRefreshToken &&
+      reqGen === authUiGeneration && reqNodeId === activeNodeId;
     quotaBusy = true;
     render();
     try {
       const response = await client.refreshAcpQuota();
-      if (disposed) return;
+      if (!isCurrent()) return;
       quota = response.quota;
       syncQuotaCooldown(response.quota.cooldownRemainingSec);
       // 刷新额度同时带回当前登录账号：与状态栏额度胶囊 tooltip 保持同步。
@@ -3701,8 +3771,11 @@ export function createConsoleModal(
           syncQuotaCooldown(CONSOLE_QUOTA_REFRESH_COOLDOWN_SEC);
         }
       }
+      options.onQuotaRefreshed?.({ ...response, accountLabel, authenticated });
       if (!response.ok) {
-        toast('获取官方剩余额度失败，请稍后重试');
+        toast(response.quota?.error
+          ? formatOfficialQuotaErrorText(response.quota.error)
+          : CONSOLE_QUOTA_REFRESH_FAILED_TEXT);
       } else if (response.cooldown) {
         // 本地未记录冷却但服务端拦截：同步本地截止时间并给出同一条短提示。
         showQuotaCooldownHint();
@@ -3710,10 +3783,12 @@ export function createConsoleModal(
     } catch {
       // 不再完全静默：网络异常 / 服务端 5xx 也要给出可读反馈，
       // 否则人类只会看到按钮转一圈又恢复，误以为「额度就是这么低」。
-      if (!disposed) toast(CONSOLE_QUOTA_REFRESH_FAILED_TEXT);
+      if (isCurrent()) toast(CONSOLE_QUOTA_REFRESH_FAILED_TEXT);
     } finally {
-      quotaBusy = false;
-      if (!disposed) render();
+      if (reqQuotaToken === quotaRefreshToken) {
+        quotaBusy = false;
+        if (!disposed) render();
+      }
     }
   };
 
@@ -3753,18 +3828,73 @@ export function createConsoleModal(
    * `withQuota === false` 时只同步账号名，避免把控制台里较旧的额度快照
    * 反向覆盖状态栏刚刷新到的新值。
    */
-  const emitAccountChange = (withQuota = true): void => {
+  const emitAccountChange = (
+    withQuota = true,
+    reason?: 'login' | 'reconnect' | 'refresh' | 'logout',
+  ): void => {
     const callback = options.onAccountLabelChange;
-    if (typeof callback !== 'function') return;
-    try {
-      callback({
-        accountLabel,
-        authenticated,
-        ...(withQuota && quota ? { quota } : {}),
-      });
-    } catch {
-      // 回调异常绝不影响弹窗自身渲染。
+    if (typeof callback === 'function') {
+      try {
+        callback({
+          accountLabel,
+          authenticated,
+          ...(reason ? { reason } : {}),
+          ...(reason === 'logout'
+            ? { quota: null }
+            : withQuota && quota
+              ? { quota }
+              : {}),
+        });
+      } catch {
+        // 回调异常绝不影响弹窗自身渲染。
+      }
     }
+    if (reason === 'logout' && typeof options.onAuthLogout === 'function') {
+      try {
+        options.onAuthLogout();
+      } catch {
+        // 回调异常绝不影响弹窗自身渲染。
+      }
+    }
+  };
+
+  /** 清理「退出登录」5 秒原地二次确认状态与定时器。 */
+  const clearLogoutArm = (): void => {
+    logoutArmedUntil = 0;
+    logoutTargetNodeId = '';
+    if (logoutConfirmTimer !== null) {
+      clearTimeout(logoutConfirmTimer);
+      logoutConfirmTimer = null;
+    }
+  };
+
+  const resetNodeLogin = (): void => {
+    authUiGeneration += 1;
+    ++authStatusLoadToken;
+    accountRefreshToken++;
+    authStartToken++;
+    authSubmitToken++;
+    authReconnectToken++;
+    authLogoutToken++;
+    quotaRefreshToken++;
+    accountRefreshing = false;
+    authStarting = false;
+    authSubmitting = false;
+    authReconnecting = false;
+    authLoggingOut = false;
+    quotaBusy = false;
+    cooldownUntil = 0;
+    hideCooldownHints('quota');
+    hideCooldownHints('account');
+    quota = null;
+    clearLogoutArm();
+    authCodeDraft = '';
+    if (authCodeNode) authCodeNode.value = '';
+    authStatus = createEmptyAcpAuthStatus();
+    authNotice = null;
+    accountCooldownUntil = 0;
+    accountLabel = '';
+    authenticated = false;
   };
 
   /**
@@ -3781,17 +3911,10 @@ export function createConsoleModal(
    * 同时兼容 `state === 'success'`：登录流程刚成功时后端可能还没探测到邮箱，
    * 此时 `authenticated === undefined` 也必须视为已登录。
    */
-  const resetNodeLogin = (): void => {
-    authCodeDraft = '';
-    authStatus = createEmptyAcpAuthStatus();
-    authNotice = null;
-    accountCooldownUntil = 0;
-    accountLabel = '';
-    authenticated = false;
-  };
-
   const applyAuthStatus = (status: AcpAuthStatusResponse | null): void => {
     if (!status) return;
+    const incomingId = status.activeNodeId?.trim();
+    if (incomingId && activeNodeId && incomingId !== activeNodeId) resetNodeLogin();
     authStatus = status;
     applyAgyFlags(status);
     // 真实邮箱优先：拿到非空邮箱就重置内存账号展示值。
@@ -3859,7 +3982,7 @@ export function createConsoleModal(
     Math.max(0, Math.ceil((accountCooldownUntil - now()) / 1000));
 
   /**
-   * 同步账号刷新图标按钮的旋转态：只有请求飞行中才旋转 + 禁用。
+   * 账号刷新请求在途时旋转，禁用状态与额度刷新共用互斥判断。
    *
    * 红线：冷却期内按钮保持可点（`disabled = false`）、tooltip 恒为默认文案，
    * 绝不常驻 `冷却中 (XXs)` 字样，也绝不挂任何每秒重绘的定时器。
@@ -3867,7 +3990,7 @@ export function createConsoleModal(
   const paintAccountBusy = (): void => {
     const spinning = accountRefreshing;
     for (const button of accountRefreshButtons) {
-      button.disabled = spinning;
+      button.disabled = isRefreshBlocked();
       button.dataset.spinning = spinning ? 'true' : 'false';
       button.classList.toggle('is-spinning', spinning);
       // 静态图标只补一次，绝不每次重绘都重建节点打断旋转动画。
@@ -3882,7 +4005,7 @@ export function createConsoleModal(
 
   /** 手动刷新一次当前登录账号（单次请求 + 30 秒本地冷却）。 */
   const refreshAccount = async (): Promise<void> => {
-    if (disposed || accountRefreshing) return;
+    if (disposed || isRefreshBlocked()) return;
     // 红线：冷却期内点击一律前端拦截，绝不发起任何网络请求，只短时提示一次。
     if (remainingAccountCooldownSec() > 0) {
       showAccountCooldownHint();
@@ -3892,13 +4015,19 @@ export function createConsoleModal(
       toast(CONSOLE_AUTH_NO_CLIENT_TEXT);
       return;
     }
+    const reqGen = authUiGeneration;
+    const reqNodeId = activeNodeId;
+    ++authStatusLoadToken;
+    const token = ++accountRefreshToken;
     accountRefreshing = true;
     render();
     let failure = '';
     try {
       const result = await client.refreshAcpAccount();
-      if (disposed) return;
-      applyAuthStatus(result);
+      if (disposed || token !== accountRefreshToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
+      if (result.ok === true) {
+        applyAuthStatus(result);
+      }
       if (result.ok !== true) {
         failure = readableAuthMessage(result.message) || CONSOLE_ACCOUNT_REFRESH_FAILED_TEXT;
       } else if (typeof result.message === 'string' && result.message.includes('冷却')) {
@@ -3920,9 +4049,13 @@ export function createConsoleModal(
       }
     } catch {
       failure = CONSOLE_ACCOUNT_REFRESH_FAILED_TEXT;
+    } finally {
+      if (token === accountRefreshToken) {
+        accountRefreshing = false;
+        if (!disposed && reqGen !== authUiGeneration) render();
+      }
     }
-    if (disposed) return;
-    accountRefreshing = false;
+    if (disposed || token !== accountRefreshToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
     // 服务端没有下发冷却时也按 30 秒起步，绝不允许连点轰炸后端。
     if (remainingAccountCooldownSec() <= 0) {
       syncAccountCooldown(CONSOLE_ACCOUNT_REFRESH_COOLDOWN_SEC);
@@ -3931,7 +4064,7 @@ export function createConsoleModal(
       authNotice = { tone: 'error', text: failure };
       toast(failure);
     }
-    emitAccountChange();
+    emitAccountChange(true, 'refresh');
     render();
   };
 
@@ -3957,31 +4090,43 @@ export function createConsoleModal(
     toast(copied ? CONSOLE_AUTH_COPIED_TEXT : CONSOLE_AUTH_COPY_FALLBACK_TEXT);
   };
 
-  /** 发起网页登录（单次请求，成功后展开紧凑登录向导）。 */
+  /** 发起网页登录（单次请求，成功后展开紧凑登录向导；中途取消绝不破坏原有登录态）。 */
   const startWebLogin = async (): Promise<void> => {
-    if (disposed || authStarting) return;
+    if (disposed || isAuthActionPending()) return;
     if (!client) {
       toast(CONSOLE_AUTH_NO_CLIENT_TEXT);
       return;
     }
+    clearLogoutArm();
+    const reqGen = beginAuthAction();
+    const reqNodeId = activeNodeId;
+    const token = ++authStartToken;
     authStarting = true;
     authNotice = null;
     render();
     let failure = '';
     try {
-      const result = await client.startAcpWebLogin();
-      if (disposed) return;
-      applyAuthStatus(result);
-      if (result.ok !== true) {
+      const result = await client.startAcpWebLogin(reqNodeId || undefined);
+      if (disposed || token !== authStartToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
+      if (result.ok === true) {
+        applyAuthStatus(result);
+        if (!isSafeAuthUrl(result.authUrl)) {
+          failure = CONSOLE_AUTH_EXPIRED_TEXT;
+        }
+      } else {
+        // 发起失败（如网络波动 / 命令报错）绝不抹除已有的已登录展示，仅复位向导状态。
+        authStatus = { ...authStatus, ok: false, state: 'error', authUrl: null, busy: false };
         failure = readableAuthMessage(result.message) || CONSOLE_AUTH_FAILED_TEXT;
-      } else if (!isSafeAuthUrl(result.authUrl)) {
-        failure = CONSOLE_AUTH_EXPIRED_TEXT;
       }
     } catch {
       failure = CONSOLE_AUTH_FAILED_TEXT;
+    } finally {
+      if (token === authStartToken) {
+        authStarting = false;
+        if (!disposed && reqGen !== authUiGeneration) render();
+      }
     }
-    if (disposed) return;
-    authStarting = false;
+    if (disposed || token !== authStartToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
     if (failure) {
       authNotice = { tone: 'error', text: failure };
       toast(failure);
@@ -3993,24 +4138,33 @@ export function createConsoleModal(
 
   /** 取消进行中的网页登录。 */
   const cancelWebLogin = async (): Promise<void> => {
-    if (disposed || authStarting) return;
+    if (disposed || isAuthActionPending()) return;
     if (!client) return;
+    const reqGen = beginAuthAction();
+    const reqNodeId = activeNodeId;
+    const token = ++authStartToken;
     authStarting = true;
     render();
     let failure = '';
     try {
-      const result = await client.cancelAcpWebLogin();
-      if (disposed) return;
-      applyAuthStatus(result);
-      if (result.ok !== true) {
+      const result = await client.cancelAcpWebLogin(reqNodeId || undefined);
+      if (disposed || token !== authStartToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
+      if (result.ok === true) {
+        applyAuthStatus(result);
+      } else {
         failure = readableAuthMessage(result.message) || '取消网页登录失败，请稍后重试';
       }
     } catch {
       failure = '取消网页登录失败，请稍后重试';
+    } finally {
+      if (token === authStartToken) {
+        authStarting = false;
+        if (!disposed && reqGen !== authUiGeneration) render();
+      }
     }
-    if (disposed) return;
-    authStarting = false;
+    if (disposed || token !== authStartToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
     authCodeDraft = '';
+    if (authCodeNode) authCodeNode.value = '';
     authNotice = failure
       ? { tone: 'error', text: failure }
       : { tone: 'ok', text: CONSOLE_AUTH_CANCELLED_TEXT };
@@ -4020,7 +4174,7 @@ export function createConsoleModal(
 
   /** 提交授权码（成功后清空输入框、更新账号与额度、通知状态栏）。 */
   const submitWebLogin = async (): Promise<void> => {
-    if (disposed || authSubmitting) return;
+    if (disposed || isAuthActionPending()) return;
     const code = String(authCodeDraft ?? '').trim();
     if (!code) {
       authNotice = { tone: 'error', text: CONSOLE_AUTH_CODE_REQUIRED_TEXT };
@@ -4031,28 +4185,47 @@ export function createConsoleModal(
       toast(CONSOLE_AUTH_NO_CLIENT_TEXT);
       return;
     }
+    clearLogoutArm();
+    const reqGen = beginAuthAction();
+    const reqNodeId = activeNodeId;
     authCodeDraft = '';
+    if (authCodeNode) authCodeNode.value = '';
+    const token = ++authSubmitToken;
     authSubmitting = true;
     authNotice = null;
     render();
     let failure = '';
     let succeeded = false;
     try {
-      const result = await client.submitAcpWebLogin(code);
-      if (disposed) return;
-      applyAuthStatus(result);
-      if (result.ok !== true || result.state === 'error') {
-        failure = readableAuthMessage(result.message) || CONSOLE_AUTH_FAILED_TEXT;
+      const result = await client.submitAcpWebLogin(code, reqNodeId || undefined);
+      if (disposed || token !== authSubmitToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
+      if (result.errorType === 'auth_busy') {
+        failure = '正在生成中，请在生成结束后重试。';
+      } else if (result.ok !== true || result.state !== 'success' ||
+        (activeNodeType === 'remote' && !resolveAuthStatusAuthenticated(result))) {
+        // 失败时绝不静默清空旧账号，仅按服务端返回更新向导状态与提示。
+        if (result.state === 'error' || result.state === 'idle') {
+          authStatus = { ...authStatus, ok: false, state: result.state, authUrl: null, busy: false };
+        }
+        failure = activeNodeType === 'remote' && result.ok
+          ? '远端节点未确认登录，请重新登录。'
+          : readableAuthMessage(result.message) || CONSOLE_AUTH_FAILED_TEXT;
       } else {
+        applyAuthStatus(result);
         succeeded = true;
       }
     } catch {
       failure = CONSOLE_AUTH_FAILED_TEXT;
+    } finally {
+      if (token === authSubmitToken) {
+        authSubmitting = false;
+        if (!disposed && reqGen !== authUiGeneration) render();
+      }
     }
-    if (disposed) return;
-    authSubmitting = false;
+    if (disposed || token !== authSubmitToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
     if (succeeded) {
       authCodeDraft = '';
+      if (authCodeNode) authCodeNode.value = '';
       if (activeNodeType === 'remote') {
         quota = null;
         nodeTestResults.delete(activeNodeId);
@@ -4061,7 +4234,7 @@ export function createConsoleModal(
         tone: 'ok',
         text: activeNodeType === 'remote' ? '远端节点登录成功。' : CONSOLE_AUTH_SUCCESS_TEXT,
       };
-      emitAccountChange();
+      emitAccountChange(true, 'login');
     } else {
       authNotice = { tone: 'error', text: failure };
       toast(failure);
@@ -4071,33 +4244,118 @@ export function createConsoleModal(
 
   /** 重连 ACP（桌面端在 Antigravity 客户端切号后零重启重载并刷新额度）。 */
   const reconnectAcp = async (): Promise<void> => {
-    if (disposed || authReconnecting) return;
+    if (disposed || isAuthActionPending()) return;
     if (!client) {
       toast(CONSOLE_AUTH_NO_CLIENT_TEXT);
       return;
     }
+    clearLogoutArm();
+    const reqGen = beginAuthAction();
+    const reqNodeId = activeNodeId;
+    const token = ++authReconnectToken;
     authReconnecting = true;
     authNotice = null;
     render();
     let failure = '';
     try {
       const result = await client.reconnectAcpAuth();
-      if (disposed) return;
-      applyAuthStatus(result);
-      if (result.ok !== true) {
+      if (disposed || token !== authReconnectToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
+      if (result.ok === true) {
+        applyAuthStatus(result);
+      } else {
         failure = readableAuthMessage(result.message) || '重连 ACP 失败，请稍后重试';
       }
     } catch {
       failure = '重连 ACP 失败，请稍后重试';
+    } finally {
+      if (token === authReconnectToken) {
+        authReconnecting = false;
+        if (!disposed && reqGen !== authUiGeneration) render();
+      }
     }
-    if (disposed) return;
-    authReconnecting = false;
+    if (disposed || token !== authReconnectToken || reqGen !== authUiGeneration || reqNodeId !== activeNodeId) return;
     if (failure) {
       authNotice = { tone: 'error', text: failure };
       toast(failure);
     } else {
       authNotice = { tone: 'ok', text: CONSOLE_AUTH_RECONNECT_OK_TEXT };
-      emitAccountChange();
+      emitAccountChange(true, 'reconnect');
+    }
+    render();
+  };
+
+  /** 点击「退出登录」（5 秒原地二次确认 + 节点身份锁定，绝不弹 window.confirm）。 */
+  const onLogoutClick = (): void => {
+    if (disposed || isAuthActionPending()) return;
+    if (!authenticated) return;
+    const current = now();
+    if (logoutArmedUntil > current && logoutTargetNodeId === activeNodeId) {
+      const targetNodeId = logoutTargetNodeId;
+      clearLogoutArm();
+      void executeLogout(targetNodeId);
+      return;
+    }
+    clearLogoutArm();
+    logoutTargetNodeId = activeNodeId;
+    logoutArmedUntil = current + CONSOLE_AUTH_LOGOUT_CONFIRM_MS;
+    logoutConfirmTimer = setTimeout(() => {
+      clearLogoutArm();
+      if (!disposed && opened) render();
+    }, CONSOLE_AUTH_LOGOUT_CONFIRM_MS);
+    render();
+  };
+
+  /** 执行显式退出登录（仅在确认成功时清空前端账号、额度与浏览器模型缓存）。 */
+  const executeLogout = async (targetNodeId: string): Promise<void> => {
+    if (disposed || isAuthActionPending()) return;
+    if (!client || typeof client.logoutAcpAuth !== 'function') {
+      toast(CONSOLE_AUTH_NO_CLIENT_TEXT);
+      return;
+    }
+    const reqGen = beginAuthAction();
+    const token = ++authLogoutToken;
+    authLoggingOut = true;
+    authNotice = null;
+    render();
+    let failure = '';
+    let succeeded = false;
+    try {
+      const result = await client.logoutAcpAuth(targetNodeId);
+      if (disposed || token !== authLogoutToken || reqGen !== authUiGeneration || targetNodeId !== activeNodeId) return;
+      if (result.ok === true) {
+        succeeded = true;
+        authCodeDraft = '';
+        if (authCodeNode) authCodeNode.value = '';
+        quota = null;
+        accountCooldownUntil = 0;
+        applyAuthStatus({
+          ...result,
+          accountLabel: '',
+          authenticated: false,
+          authUrl: null,
+          state: 'idle',
+        });
+        if (activeNodeType === 'remote') {
+          nodeTestResults.delete(activeNodeId);
+        }
+      } else {
+        failure = readableAuthMessage(result.message) || CONSOLE_AUTH_LOGOUT_FAILED_TEXT;
+      }
+    } catch {
+      failure = CONSOLE_AUTH_LOGOUT_FAILED_TEXT;
+    } finally {
+      if (token === authLogoutToken) {
+        authLoggingOut = false;
+        if (!disposed && reqGen !== authUiGeneration) render();
+      }
+    }
+    if (disposed || token !== authLogoutToken || reqGen !== authUiGeneration || targetNodeId !== activeNodeId) return;
+    if (succeeded) {
+      authNotice = { tone: 'ok', text: CONSOLE_AUTH_LOGOUT_OK_TEXT };
+      emitAccountChange(true, 'logout');
+    } else {
+      authNotice = { tone: 'error', text: failure };
+      toast(failure);
     }
     render();
   };
@@ -4264,7 +4522,7 @@ export function createConsoleModal(
     code.setAttribute('placeholder', CONSOLE_AUTH_CODE_PLACEHOLDER);
     code.setAttribute('aria-label', CONSOLE_AUTH_CODE_PLACEHOLDER);
     code.value = authCodeDraft;
-    code.disabled = authSubmitting;
+    code.disabled = isAuthActionPending();
     authCodeNode = code;
     code.addEventListener('input', () => {
       authCodeDraft = String(code.value ?? '');
@@ -4277,14 +4535,14 @@ export function createConsoleModal(
       authSubmitting ? CONSOLE_AUTH_SUBMIT_BUSY_TEXT : CONSOLE_AUTH_SUBMIT_TEXT,
     );
     submit.dataset.agyAction = 'auth-submit';
-    submit.disabled = authSubmitting;
+    submit.disabled = isAuthActionPending();
     submit.addEventListener('click', () => {
       void submitWebLogin();
     });
 
     const cancel = createButton(doc, 'agy-console-btn', CONSOLE_AUTH_CANCEL_TEXT);
     cancel.dataset.agyAction = 'auth-cancel';
-    cancel.disabled = authSubmitting;
+    cancel.disabled = isAuthActionPending();
     cancel.addEventListener('click', () => {
       void cancelWebLogin();
     });
@@ -4367,6 +4625,7 @@ export function createConsoleModal(
     if (disposed) return;
     controlSubView = 'advanced';
     advancedGroup = 'nodes';
+    clearLogoutArm();
     clearUpgradeArm();
     clearNodeRestartArm();
     if (!statusLoaded && client?.getSystemUpdateStatus) void runUpdateAction(LOCAL_NODE_ID, 'status');
@@ -4508,7 +4767,7 @@ export function createConsoleModal(
           : CONSOLE_AUTH_START_TEXT,
     );
     start.dataset.agyAction = 'auth-start';
-    start.disabled = loginBlocked || authStarting || authSubmitting;
+    start.disabled = loginBlocked || isAuthActionPending();
     if (loginBlocked) {
       start.title = CONSOLE_NODES_REMOTE_LOGIN_HINT;
       start.setAttribute('aria-label', CONSOLE_NODES_REMOTE_LOGIN_HINT);
@@ -4517,13 +4776,39 @@ export function createConsoleModal(
       if (loginBlocked) return;
       void startWebLogin();
     });
+    const logoutArmed =
+      logoutArmedUntil > now() && logoutTargetNodeId === activeNodeId;
+    const logout = createButton(
+      doc,
+      logoutArmed
+        ? 'agy-console-btn is-danger agy-console-auth-logout'
+        : 'agy-console-btn agy-console-auth-logout',
+      authLoggingOut
+        ? CONSOLE_AUTH_LOGOUT_BUSY_TEXT
+        : logoutArmed
+          ? CONSOLE_AUTH_LOGOUT_ARMED_TEXT
+          : CONSOLE_AUTH_LOGOUT_TEXT,
+    );
+    logout.dataset.agyAction = 'auth-logout';
+    logout.dataset.armed = logoutArmed ? 'true' : 'false';
+    logout.disabled =
+      !authenticated ||
+      loginBlocked ||
+      isAuthActionPending();
+    if (loginBlocked) {
+      logout.title = CONSOLE_NODES_REMOTE_LOGIN_HINT;
+      logout.setAttribute('aria-label', CONSOLE_NODES_REMOTE_LOGIN_HINT);
+    }
+    logout.addEventListener('click', () => {
+      onLogoutClick();
+    });
     const reconnect = createButton(
       doc,
       'agy-console-btn agy-console-auth-reconnect',
       authReconnecting ? CONSOLE_AUTH_RECONNECT_BUSY_TEXT : CONSOLE_AUTH_RECONNECT_TEXT,
     );
     reconnect.dataset.agyAction = 'auth-reconnect';
-    reconnect.disabled = authReconnecting;
+    reconnect.disabled = isAuthActionPending();
     reconnect.addEventListener('click', () => {
       void reconnectAcp();
     });
@@ -4538,13 +4823,13 @@ export function createConsoleModal(
     quotaRefresh.dataset.agyAction = CONSOLE_ACCOUNT_QUOTA_REFRESH_ACTION;
     quotaRefresh.title = CONSOLE_ACCOUNT_QUOTA_REFRESH_TOOLTIP;
     quotaRefresh.setAttribute('aria-label', CONSOLE_ACCOUNT_QUOTA_REFRESH_TOOLTIP);
-    quotaRefresh.disabled = quotaBusy;
+    quotaRefresh.disabled = isRefreshBlocked();
     quotaRefresh.addEventListener('click', () => {
       void refreshQuota();
     });
     accountQuotaRefreshButtons.push(quotaRefresh);
 
-    actions.append(start, reconnect, quotaRefresh, nodesBtn);
+    actions.append(start, logout, reconnect, quotaRefresh, nodesBtn);
     content.append(actions);
 
     // 状态 3：已选远端节点但当前不可达 -> 给出错误诊断 + 重试 / 手动切换
@@ -4614,15 +4899,22 @@ export function createConsoleModal(
 
   /** 加载一次网页登录状态（打开控制台 / 切到控制中心时单次请求）。 */
   const loadAuthStatus = async (): Promise<void> => {
-    if (disposed || !client) return;
+    if (disposed || !client || isAuthActionPending() || accountRefreshing || quotaBusy) return;
+    const token = ++authStatusLoadToken;
+    const reqGen = authUiGeneration;
+    const reqNodeId = activeNodeId;
     try {
       const result = await client.getAcpAuthStatus();
-      if (disposed) return;
+      if (disposed || token !== authStatusLoadToken || reqGen !== authUiGeneration ||
+        reqNodeId !== activeNodeId || isAuthActionPending()) return;
       if (result.ok !== true && result.state === 'idle' && !result.message && !result.errorType) return;
       if (result.ok === true && authNotice?.tone === 'error') {
         authNotice = null;
       }
+      const previousLabel = accountLabel;
+      const previousAuthenticated = authenticated;
       applyAuthStatus(result);
+      if (previousLabel !== accountLabel || previousAuthenticated !== authenticated) emitAccountChange(false);
       if (opened) render();
     } catch {
       // 请求失败保留既有状态，绝不弹错打断阅读。
@@ -4757,7 +5049,7 @@ export function createConsoleModal(
       ...accountQuotaRefreshButtons,
     ];
     for (const button of all) {
-      button.disabled = quotaBusy;
+      button.disabled = isRefreshBlocked();
       button.dataset.busy = quotaBusy ? 'true' : 'false';
       button.textContent = quotaBusy
         ? CONSOLE_QUOTA_BUSY_TEXT
@@ -4831,7 +5123,7 @@ export function createConsoleModal(
       quotaBusy ? CONSOLE_QUOTA_BUSY_TEXT : CONSOLE_QUOTA_REFRESH_TEXT,
     );
     refresh.dataset.agyAction = 'quota-refresh';
-    refresh.disabled = quotaBusy;
+    refresh.disabled = isRefreshBlocked();
     refresh.title = CONSOLE_QUOTA_REFRESH_TEXT;
     refresh.addEventListener('click', () => {
       void refreshQuota();
@@ -5298,6 +5590,22 @@ export function createConsoleModal(
     }
     thead.append(headRow);
     const tbody = createNode(doc, 'tbody');
+    // 老服务端未下发 stepNumber 时，前端按当前列表内同会话（缺则按对话名）正序兜底计算步序。
+    const fallbackStepById = new Map<number, number>();
+    if (records.some((item) => !(Number(item?.stepNumber) > 0))) {
+      const counters = new Map<string, number>();
+      const ascending = records
+        .slice()
+        .sort((left, right) => Number(left.ts) - Number(right.ts) || Number(left.id) - Number(right.id));
+      for (const item of ascending) {
+        const sid = String(item.shortSessionId ?? '').trim();
+        const label = String(item.chatLabel ?? '').trim();
+        const key = sid ? 's:' + sid : 'c:' + (label || '未命名会话');
+        const next = (counters.get(key) ?? 0) + 1;
+        counters.set(key, next);
+        fallbackStepById.set(item.id, next);
+      }
+    }
     const referenceNow = nowMs();
     const todayKey = formatLocalDateKey(referenceNow);
     let previousDayKey: string | null = null;
@@ -5329,6 +5637,7 @@ export function createConsoleModal(
       const row = createNode(doc, 'tr');
       // 行点击打开提示词查看器：仅在确实携带 sessionId 且外部提供了回调时启用，
       // 绝不给无主记录伪造入口，也不新增任何噪声列。
+      const recordNodeId = String(record.nodeId ?? '').trim();
       const rowSessionId =
         String(record.sessionId ?? '').trim() ||
         String(record.shortSessionId ?? '').trim();
@@ -5339,14 +5648,26 @@ export function createConsoleModal(
         row.title = CONSOLE_DETAILS_INSPECT_TOOLTIP;
         row.addEventListener('click', () => {
           if (disposed || !onInspectPrompts) return;
+          const sameNode = !recordNodeId || recordNodeId === activeNodeId;
+          const sessionId = sameNode && currentSessionId && currentSessionId.startsWith(rowSessionId)
+            ? currentSessionId
+            : rowSessionId;
           onInspectPrompts({
-            sessionId: currentSessionId || rowSessionId,
+            sessionId,
+            ...(recordNodeId ? { nodeId: recordNodeId } : {}),
           });
         });
       }
+      const rawStep = Number(record.stepNumber);
+      const displayStep =
+        Number.isFinite(rawStep) && rawStep > 0
+          ? Math.trunc(rawStep)
+          : (fallbackStepById.get(record.id) ?? record.id);
       const stepCell = createNode(doc, 'td', 'agy-console-step');
+      stepCell.title =
+        '当前会话第 ' + String(displayStep) + ' 步（累计第 ' + String(record.id) + ' 条记录）';
       stepCell.append(
-        createNode(doc, 'span', 'agy-console-step-id', '#' + String(record.id)),
+        createNode(doc, 'span', 'agy-console-step-id', '#' + String(displayStep)),
         createNode(doc, 'span', 'agy-console-step-time', formatClockTime(record.ts)),
       );
       // 「对话」列：约 6 个中文字符宽，超出省略号，悬停 title 看全名。
@@ -5358,7 +5679,6 @@ export function createConsoleModal(
         'agy-console-chat-text',
         chatLabel || '--',
       );
-      const recordNodeId = String(record.nodeId ?? '').trim();
       const recordNodeName =
         String(record.nodeName ?? '').trim() ||
         (recordNodeId === LOCAL_NODE_ID
@@ -13021,6 +13341,12 @@ export function createConsoleModal(
               ' 条 · SKILL.md 目录 ' +
               formatPromptBytes(catalogBytes)
             : '已启用 ' + String(enabledItems.length) + ' 条 · 目录 ' + formatPromptBytes(catalogBytes);
+    if (promptSysDirty && promptSysServerValue) {
+      meta.append(
+        createNode(doc, 'span', 'agy-console-prompt-bytes', '提示词设置已更改'),
+        renderPromptRefreshSessionButton(),
+      );
+    }
     meta.append(createNode(doc, 'span', 'agy-console-prompt-bytes', metaText));
     head.append(titleGroup, meta);
     panel.append(head);
@@ -13698,6 +14024,7 @@ export function createConsoleModal(
     clearPromptToolDeleteArm();
     clearNodeDeleteArm();
     clearNodeExportPairingArm();
+    clearLogoutArm();
     nodeDialog = null;
     nodesNotice = null;
     authNotice = null;
@@ -13727,6 +14054,7 @@ export function createConsoleModal(
     rememberTab(next);
     modeConfirmExpanded = false;
     if (next !== 'control') {
+      clearLogoutArm();
       clearUpgradeArm();
       leaveNodeView();
       controlSubView = 'main';
@@ -13842,7 +14170,8 @@ export function createConsoleModal(
       if ('contextUsage' in patch) {
         contextUsage = normalizeAcpContextUsage(patch.contextUsage);
       }
-      if ('quota' in patch && patch.quota !== undefined) {
+      if (patch.activeNodeId?.trim() && patch.activeNodeId.trim() !== activeNodeId) resetNodeLogin();
+      if (!isAuthActionPending() && 'quota' in patch && patch.quota !== undefined) {
         quota = patch.quota;
       }
       if (typeof patch.statusText === 'string') statusText = patch.statusText.trim();
@@ -13924,26 +14253,27 @@ export function createConsoleModal(
       if (typeof patch.currentSessionId === 'string') {
         currentSessionId = patch.currentSessionId.trim();
       }
-      if (patch.activeNodeId?.trim() && patch.activeNodeId.trim() !== activeNodeId) resetNodeLogin();
-      if (typeof patch.accountLabel === 'string') {
-        accountLabel = patch.accountLabel.trim().slice(0, CONSOLE_ACCOUNT_LABEL_MAX_LENGTH);
-        // 外部直接写入真实邮箱 = 明确的已登录证据；显式清空 = 明确未登录。
-        // 两者都只在调用方**没有**显式下发 authenticated 时生效。
-        //
-        // #8 / W8 U-10：这里同样必须**每次按本次 patch 重新判定**，绝不能保留
-        // 上一轮的 `authenticated = true`（否则未登录 mock 下会错误渲染成
-        // 「已登录（未读到邮箱）」，正是 E2E 02 U-10 三连失败的根因）。
-        if (typeof patch.authenticated !== 'boolean') authenticated = Boolean(accountLabel);
-      }
-      if (typeof patch.authenticated === 'boolean') {
-        authenticated = patch.authenticated;
-      } else if (!('accountLabel' in patch)) {
-        // 既没下发邮箱也没下发布尔值：只在本次 patch 带额度且额度确实可用时
-        // 才保留已登录证据，其余情况一律不改变既有状态（调用方未涉及账号）。
-        if (patch.quota && patch.quota.available === true) authenticated = true;
-      }
-      if (typeof patch.accountRefreshCooldownSec === 'number') {
-        syncAccountCooldown(patch.accountRefreshCooldownSec);
+      if (!isAuthActionPending()) {
+        if (typeof patch.accountLabel === 'string') {
+          accountLabel = patch.accountLabel.trim().slice(0, CONSOLE_ACCOUNT_LABEL_MAX_LENGTH);
+          // 外部直接写入真实邮箱 = 明确的已登录证据；显式清空 = 明确未登录。
+          // 两者都只在调用方**没有**显式下发 authenticated 时生效。
+          //
+          // #8 / W8 U-10：这里同样必须**每次按本次 patch 重新判定**，绝不能保留
+          // 上一轮的 `authenticated = true`（否则未登录 mock 下会错误渲染成
+          // 「已登录（未读到邮箱）」，正是 E2E 02 U-10 三连失败的根因）。
+          if (typeof patch.authenticated !== 'boolean') authenticated = Boolean(accountLabel);
+        }
+        if (typeof patch.authenticated === 'boolean') {
+          authenticated = patch.authenticated;
+        } else if (!('accountLabel' in patch)) {
+          // 既没下发邮箱也没下发布尔值：只在本次 patch 带额度且额度确实可用时
+          // 才保留已登录证据，其余情况一律不改变既有状态（调用方未涉及账号）。
+          if (patch.quota && patch.quota.available === true) authenticated = true;
+        }
+        if (typeof patch.accountRefreshCooldownSec === 'number') {
+          syncAccountCooldown(patch.accountRefreshCooldownSec);
+        }
       }
       if (typeof patch.activeNodeId === 'string' && patch.activeNodeId.trim()) {
         activeNodeId = patch.activeNodeId.trim();
@@ -14021,6 +14351,7 @@ export function createConsoleModal(
       clearPromptToolDeleteArm();
       clearNodeDeleteArm();
       clearNodeExportPairingArm();
+      clearLogoutArm();
       clearUpgradeArm();
       leaveNodeView();
       nodeDialog = null;

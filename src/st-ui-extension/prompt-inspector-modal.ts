@@ -123,6 +123,11 @@ export const PROMPT_INSPECTOR_VIEWPORT_GUTTER = 16;
 export const PROMPT_INSPECTOR_THOUGHT_LABEL = '思考';
 /** 回复正文分段的展示标签。 */
 export const PROMPT_INSPECTOR_REPLY_LABEL = '正文';
+/** 首轮「AGY 内置」只读估算项的徽章文案。 */
+export const PROMPT_INSPECTOR_BASE_LABEL = 'AGY 内置';
+/** 首轮「AGY 内置」只读估算项的折叠摘要文案。 */
+export const PROMPT_INSPECTOR_BASE_SUMMARY =
+  '底层系统提示词与协议开销（含估算误差，无原文）';
 
 /** 角色徽章文案表（与服务端 role 枚举逐项对齐）。 */
 export const ACP_PROMPT_ROLE_LABELS: Readonly<Record<AcpPromptSegmentRole, string>> = {
@@ -327,6 +332,47 @@ export function formatTurnInputTooltip(turn: AcpPromptTurn): string {
   );
 }
 
+/**
+ * 估算第 1 轮（全量首轮）中 AGY 内置底座系统提示词与协议开销的 Token 差值。
+ *
+ * 算法：`第 1 轮官方总输入 - 酒馆实发估算`。
+ * 仅在 `turnNumber === 1` 且 `mode === 'full'`、两端数值均为正且存在正差值时
+ * 返回正整数；后续轮次总输入包含历史对话，一律返回 0。
+ */
+export function estimateTurnImplicitBaseTokens(turn: AcpPromptTurn): number {
+  if (!turn || turn.turnNumber !== 1 || turn.mode !== 'full') return 0;
+  const totalInput = formatTurnTotalInputTokens(turn);
+  if (totalInput <= 0) return 0;
+  let sent = Number(turn.sentTokens);
+  if (!Number.isFinite(sent) || sent <= 0) {
+    const segments = Array.isArray(turn.sentSegments) ? turn.sentSegments : [];
+    sent = 0;
+    for (const segment of segments) {
+      const n = Number(segment?.tokens);
+      if (Number.isFinite(n) && n > 0) sent += Math.trunc(n);
+    }
+  } else {
+    sent = Math.trunc(sent);
+  }
+  if (sent <= 0) return 0;
+  const diff = Math.trunc(totalInput - sent);
+  return diff > 0 ? diff : 0;
+}
+
+/** 构建「AGY 内置」只读说明项的展开解释文案。 */
+export function formatTurnImplicitBaseDetail(
+  totalInputTokens: number,
+  sentTokens: number,
+): string {
+  return (
+    '此项由第 1 轮官方总输入（' +
+    formatPromptTokens(totalInputTokens) +
+    '）减去酒馆实发估算（~' +
+    formatPromptTokens(sentTokens) +
+    '）动态得出，涵盖 AGY 内置系统提示词、叙事 Agent 定义、已启用的工具声明及本地估算与官方分词器的误差。原文由 AGY 内部注入，插件侧不可见。'
+  );
+}
+
 /* ------------------------------------------------------------------ *
  * 弹窗控制器
  * ------------------------------------------------------------------ */
@@ -336,6 +382,7 @@ export type PromptInspectorClient = Pick<BridgeClient, 'getAcpPrompts'>;
 
 /** 打开弹窗时可指定的目标会话。 */
 export interface PromptInspectorTarget {
+  nodeId?: string;
   sessionId?: string;
   chatKey?: string;
   /** 打开后自动定位并高亮的轮次号（缺省不定位）。 */
@@ -484,6 +531,7 @@ export function createPromptInspectorModal(
   let data: AcpPromptsResponse | null = null;
   let targetSessionId = '';
   let targetChatKey = '';
+  let targetNodeId = '';
   let focusTurnNumber = 0;
   let searchText = '';
   let onlyMatched = false;
@@ -507,6 +555,7 @@ export function createPromptInspectorModal(
   let dragging = false;
   let dockDragged = false;
   const openIds = new Set<string>();
+  const openBaseIds = new Set<string>();
   const collapsedTurns = new Set<number>();
   const collapsedLanes = new Set<string>();
   const copyTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -1281,6 +1330,71 @@ export function createPromptInspectorModal(
     return card;
   };
 
+  /** 渲染首轮「AGY 内置」只读估算说明项（独立类名，绝不污染酒馆发送分段计数与复制）。 */
+  const buildBaseNoticeItem = (
+    turnNumber: number,
+    baseTokens: number,
+    sentTokens: number,
+    totalInputTokens: number,
+  ): HTMLElement => {
+    const id = 'turn-' + turnNumber + '-agy-base';
+    const isOpen = openBaseIds.has(id);
+    const card = createNode(doc, 'div', 'agy-pi-base-item');
+    card.dataset.itemId = id;
+    card.dataset.role = 'agy_base';
+    card.dataset.open = isOpen ? 'true' : 'false';
+    card.dataset.tokens = String(baseTokens);
+
+    const headRow = createNode(doc, 'div', 'agy-pi-base-head');
+    headRow.title = isOpen ? '点击收起说明' : '点击展开说明';
+    const left = createNode(doc, 'div', 'agy-pi-item-left');
+    const badge = createNode(doc, 'span', 'agy-pi-base-badge', PROMPT_INSPECTOR_BASE_LABEL);
+    const summary = createNode(
+      doc,
+      'span',
+      'agy-pi-base-summary',
+      PROMPT_INSPECTOR_BASE_SUMMARY,
+    );
+    left.append(badge, summary);
+
+    const right = createNode(doc, 'div', 'agy-pi-item-right');
+    right.append(
+      createNode(
+        doc,
+        'span',
+        'agy-pi-base-tokens',
+        '~' + formatPromptTokens(baseTokens) + ' toks',
+      ),
+      createNode(
+        doc,
+        'span',
+        'agy-pi-chevron' + (isOpen ? ' is-open' : ''),
+        isOpen ? '▾' : '▸',
+      ),
+    );
+    headRow.append(left, right);
+    card.append(headRow);
+
+    if (isOpen) {
+      card.append(
+        createNode(
+          doc,
+          'div',
+          'agy-pi-base-detail',
+          formatTurnImplicitBaseDetail(totalInputTokens, sentTokens),
+        ),
+      );
+    }
+
+    attach(headRow as unknown as EventTargetLike, 'click', () => {
+      if (openBaseIds.has(id)) openBaseIds.delete(id);
+      else openBaseIds.add(id);
+      render();
+    });
+
+    return card;
+  };
+
   /* ---------------- 分区（泳道）渲染 ---------------- */
 
   const buildLane = (
@@ -1290,6 +1404,7 @@ export function createPromptInspectorModal(
     tokensText: string,
     items: InspectorItem[],
     query: string,
+    preambleNode?: HTMLElement | null,
   ): HTMLElement => {
     const laneKey = turnNumber + ':' + kind;
     const laneCollapsed = collapsedLanes.has(laneKey);
@@ -1320,6 +1435,7 @@ export function createPromptInspectorModal(
     });
     lane.append(laneHead);
     if (!laneCollapsed) {
+      if (preambleNode) lane.append(preambleNode);
       for (const item of items) lane.append(buildItem(item, query));
     }
     return lane;
@@ -1417,14 +1533,22 @@ export function createPromptInspectorModal(
     if (visible.sent.length > 0) {
       let sentSum = 0;
       for (const item of visible.sent) sentSum += item.tokens;
+      const effectiveSent = turn.sentTokens || sentSum;
+      const baseTokens =
+        !(onlyMatched && query.length > 0) ? estimateTurnImplicitBaseTokens(turn) : 0;
+      const baseNode =
+        baseTokens > 0
+          ? buildBaseNoticeItem(turn.turnNumber, baseTokens, effectiveSent, totalInput)
+          : null;
       turnBody.append(
         buildLane(
           turn.turnNumber,
           'send',
           PROMPT_INSPECTOR_SEND_LANE_TITLE,
-          '~' + formatPromptTokens(turn.sentTokens || sentSum) + ' toks',
+          '~' + formatPromptTokens(effectiveSent) + ' toks',
           visible.sent,
           query,
+          baseNode,
         ),
       );
     }
@@ -1557,11 +1681,13 @@ export function createPromptInspectorModal(
     loading = true;
     errorText = '';
     openIds.clear();
+    openBaseIds.clear();
     render();
     let response: AcpPromptsResponse | null = null;
     try {
       if (client) {
         response = await client.getAcpPrompts({
+          ...(targetNodeId ? { nodeId: targetNodeId } : {}),
           ...(targetSessionId ? { sessionId: targetSessionId } : {}),
           ...(targetChatKey ? { chatKey: targetChatKey } : {}),
         });
@@ -1599,6 +1725,7 @@ export function createPromptInspectorModal(
   attach(collapseAllButton as unknown as EventTargetLike, 'click', () => {
     if (disposed) return;
     openIds.clear();
+    openBaseIds.clear();
     const source = Array.isArray(data?.turns) ? data!.turns : [];
     for (const turn of source) collapsedTurns.add(turn.turnNumber);
     render();
@@ -1684,6 +1811,7 @@ export function createPromptInspectorModal(
   const open = async (target: PromptInspectorTarget = {}): Promise<void> => {
     if (disposed) return;
     targetSessionId = String(target?.sessionId ?? '').trim();
+    targetNodeId = String(target?.nodeId ?? '').trim();
     targetChatKey = String(target?.chatKey ?? '').trim();
     const nextFocus = Number(target?.focusTurnNumber);
     if (Number.isFinite(nextFocus) && nextFocus > 0) {

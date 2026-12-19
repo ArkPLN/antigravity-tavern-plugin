@@ -1,4 +1,11 @@
-import { AcpAuthManager, type AcpAuthManagerOptions } from '../st-server-plugin/acp-auth-manager.js';
+import { estimatePromptTextTokens } from '../shared/token-estimator.js';
+import {
+  ACP_AUTH_MESSAGES,
+  AcpAuthManager,
+  checkOfficialAuthStatus,
+  type OfficialAuthCliStatus,
+  type AcpAuthManagerOptions,
+} from '../st-server-plugin/acp-auth-manager.js';
 import type { AcpAuthStatusResponse } from '../shared/protocol.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -12,6 +19,10 @@ import {
   DEFAULT_ACP_MODEL_ID,
   composeNarrativeSystemPromptAppend,
   createDefaultAcpLogger,
+  buildNarrativeAgentMarkdown,
+  getWorkspaceNarrativeAgentPath,
+  syncWorkspaceNarrativeAgent,
+  withNarrativeAgentLock,
   normalizeAcpChatKey,
   normalizeAcpModelId,
   normalizeAcpSessionId,
@@ -65,6 +76,7 @@ import {
 import {
   isValidAcpSessionId,
   readAcpTranscriptTurns,
+  resolveAcpSessionIdPrefix,
   resolveAcpAppDataDir,
   resolveAcpTranscriptPath,
 } from '../st-server-plugin/acp-prompt-inspector.js';
@@ -88,6 +100,7 @@ import {
   withClientTailDispatch,
 } from './workspace-sync.js';
 
+const REMOTE_LOGIN_GRACE_MS = 30_000;
 const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_TURN_ID_LENGTH = 128;
@@ -127,6 +140,8 @@ export interface RemoteNodeServerOptions {
   maxBodyBytes?: number;
   probeAgyAvailable?: () => boolean | Promise<boolean>;
   authOptions?: Pick<AcpAuthManagerOptions, 'spawnLogin' | 'probeAccountEmailDetailed'>;
+  officialAuthCacheTtlMs?: number;
+  probeOfficialAuthStatus?: () => Promise<OfficialAuthCliStatus>;
   probeAuthState?: () => RemoteNodeAuthState | Promise<RemoteNodeAuthState>;
   fetchModels?: () => Promise<{ models: AcpModelInfo[]; defaultModelId: string }>;
   execUsageCli?: () => Promise<string>;
@@ -407,10 +422,6 @@ function isBinaryResolvableInPath(binaryName: string): boolean {
   return false;
 }
 
-function defaultTokenEstimator(text: string): number {
-  return Math.ceil(text.length / 4);
-}
-
 function normalizeGuardrailMode(raw: unknown): NarrativeToolGuardrailMode {
   if (raw === 'none' || raw === 'always' || raw === 'on_demand') {
     return raw;
@@ -526,10 +537,20 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         configuredAppDataDir ? { appDataDir: configuredAppDataDir } : undefined,
       ));
 
+  const agentHostDir = path.join(dataDir, 'acp-agent-host');
+  const agentFile = getWorkspaceNarrativeAgentPath(agentHostDir);
+  fs.mkdirSync(path.dirname(agentFile), { recursive: true });
+  try {
+    fs.writeFileSync(agentFile, buildNarrativeAgentMarkdown(false), { flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+
   const transportFactory =
     options.transportFactory ??
     (() =>
       new AcpClient({
+        cwd: agentHostDir,
         logger,
         ...(options.appDataDir ? { appDataDir: options.appDataDir } : {}),
       }));
@@ -541,6 +562,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const activeTurns = new Map<string, ActiveTurnEntry>();
   const isBusy = () => activeTurns.size > 0;
   let maintenance = false;
+  let authMutating = false;
   const sessionMutex = new SessionMutex();
 
   let modelsCache: ModelsCacheEntry | null = null;
@@ -582,7 +604,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const ensureTransportConnected = async (): Promise<AcpTransport> => {
     const activeTransport = getOrCreateTransport();
     await activeTransport.ensureConnected();
-    syncConnectionEpoch(activeTransport);
+    if (transport === activeTransport) syncConnectionEpoch(activeTransport);
     return activeTransport;
   };
 
@@ -624,21 +646,63 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
 
   let accountEpoch = 0;
+  let officialAuthInFlight: Promise<OfficialAuthCliStatus> | null = null;
+  let officialAuthCache: { status: OfficialAuthCliStatus; at: number } | null = null;
+  const cachedOfficialStatus = () =>
+    officialAuthCache && now() - officialAuthCache.at < (options.officialAuthCacheTtlMs ?? 30_000)
+      ? officialAuthCache.status : undefined;
+  const probeOfficialAuthStatusCached = (): Promise<OfficialAuthCliStatus> => {
+    const cached = cachedOfficialStatus();
+    if (cached) return Promise.resolve(cached);
+    if (officialAuthInFlight) return officialAuthInFlight;
+    const epoch = accountEpoch;
+    officialAuthInFlight = Promise.resolve().then((): OfficialAuthCliStatus | Promise<OfficialAuthCliStatus> => {
+      if (options.probeOfficialAuthStatus) return options.probeOfficialAuthStatus();
+      if (options.probeAuthState) return 'unknown';
+      return checkOfficialAuthStatus({ timeoutMs: 3_500 });
+    }).catch((): OfficialAuthCliStatus => 'unknown').then(status => {
+      if (epoch !== accountEpoch) return 'unknown';
+      officialAuthCache = { status, at: now() };
+      return status;
+    }).finally(() => {
+      if (epoch === accountEpoch) officialAuthInFlight = null;
+    });
+    return officialAuthInFlight;
+  };
+
+  let transportResetPending = false;
+  let transportReset: Promise<void> | null = null;
+  const flushTransportReset = async (): Promise<void> => {
+    if (isBusy()) return;
+    transportResetPending = false;
+    transportReset ??= disposeTransport().finally(() => { transportReset = null; });
+    await transportReset;
+  };
+  const authTransition = () => authMutating || transportResetPending || transportReset !== null;
+
+  const clearAccountCaches = (): void => {
+    accountEpoch++;
+    officialAuthInFlight = null;
+    officialAuthCache = null;
+    modelsCache = null;
+    modelsInFlight = null;
+    lastQuotaSnapshot = null;
+    quotaInFlight = null;
+    lastQuotaFetchedAtMs = 0;
+  };
+
+  const resetAccountRuntimeState = async (): Promise<void> => {
+    clearAccountCaches();
+    transportResetPending = true;
+    await flushTransportReset();
+  };
   const auth = new AcpAuthManager({
     ...options.authOptions,
     pluginDataDir: dataDir,
     workspaceDir: path.join(dataDir, 'auth-probe-workspace'),
-    onboardingMeansSignedOut: true,
     now,
-    onAuthChanged: async () => {
-      accountEpoch++;
-      modelsCache = null;
-      modelsInFlight = null;
-      lastQuotaSnapshot = null;
-      quotaInFlight = null;
-      lastQuotaFetchedAtMs = 0;
-      await disposeTransport();
-    },
+    onAuthChanged: resetAccountRuntimeState,
+    onLoggedOut: resetAccountRuntimeState,
   });
 
   const defaultProbeAuthState = (): RemoteNodeAuthState => {
@@ -656,15 +720,70 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
-  const readAuthState = async (): Promise<RemoteNodeAuthState> => {
-    if (auth.isAuthenticated()) return 'authenticated';
-    const { probe } = auth.getAccountEvidence();
-    if (probe === 'onboarding' || probe === 'empty') return 'unauthenticated';
-    try {
-      return await (options.probeAuthState ?? defaultProbeAuthState)();
-    } catch {
-      return 'unknown';
+  const hasFreshLogin = (): boolean => {
+    const status = auth.getStatus();
+    if (status.state !== 'success' || status.lastLoginAt == null) return false;
+    const age = now() - status.lastLoginAt;
+    return age >= 0 && age < REMOTE_LOGIN_GRACE_MS;
+  };
+  const immediateAuthState = (): RemoteNodeAuthState | undefined =>
+    auth.isExplicitlySignedOut() ? 'unauthenticated' : hasFreshLogin() ? 'authenticated' : undefined;
+  const freshQuota = () => lastQuotaSnapshot?.available && !lastQuotaSnapshot.error &&
+    now() - lastQuotaFetchedAtMs < 30 * 60_000;
+  const freshModels = () => modelsCache?.models.length && now() - modelsCache.fetchedAtMs < modelsCacheTtlMs;
+  const positiveEvidence = () => auth.isAuthenticated() || freshQuota() || freshModels();
+  const quickAuthState = (): RemoteNodeAuthState => {
+    const immediate = immediateAuthState();
+    if (immediate) return immediate;
+    const official = cachedOfficialStatus();
+    if (official && official !== 'unknown') return official;
+    return positiveEvidence() ? 'authenticated' : 'unknown';
+  };
+
+  const readAuthState = async (withAccount = false): Promise<RemoteNodeAuthState> => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const immediate = immediateAuthState();
+      if (immediate) return immediate;
+      const epoch = accountEpoch;
+      const [official] = await Promise.all([
+        probeOfficialAuthStatusCached(),
+        withAccount ? ensureAccount() : undefined,
+      ]);
+      if (epoch !== accountEpoch) continue;
+      const afterOfficial = immediateAuthState();
+      if (afterOfficial) return afterOfficial;
+      if (official === 'authenticated') return official;
+      if (official === 'unauthenticated') {
+        if (auth.isAuthenticated() || auth.getAccountEvidence().source !== 'none' || modelsCache || lastQuotaSnapshot ||
+            modelsInFlight || quotaInFlight) {
+          auth.invalidateAuthCache();
+          await resetAccountRuntimeState();
+        }
+        return official;
+      }
+      if (positiveEvidence()) return 'authenticated';
+      let token: RemoteNodeAuthState = 'unknown';
+      try {
+        token = await (options.probeAuthState ?? defaultProbeAuthState)();
+      } catch {
+        // Token evidence unavailable.
+      }
+      if (epoch !== accountEpoch) continue;
+      const afterToken = immediateAuthState();
+      if (afterToken) return afterToken;
+      if (positiveEvidence()) return 'authenticated';
+      // Weak negative evidence can only drop stale snapshots, never a live session.
+      if (token === 'unauthenticated') {
+        if (!freshQuota()) {
+          lastQuotaSnapshot = null;
+          lastQuotaFetchedAtMs = 0;
+        }
+        if (!freshModels()) modelsCache = null;
+      }
+      return token === 'unknown' && auth.getAccountEvidence().probe === 'empty'
+        ? 'unauthenticated' : token;
     }
+    return immediateAuthState() ?? 'unknown';
   };
 
   const ensureAccount = async (): Promise<void> => {
@@ -673,15 +792,42 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
-  const sendAuth = async (res: http.ServerResponse, status: AcpAuthStatusResponse) => {
-    const remoteAuthState = await readAuthState();
+  type AuthWrite = 'start' | 'submit' | 'logout' | 'cancel';
+  const sendAuth = async (
+    res: http.ServerResponse,
+    action: AuthWrite | 'status' | 'refresh-account',
+    actionStatus?: AcpAuthStatusResponse,
+  ) => {
+    const remoteAuthState = action === 'status' || action === 'refresh-account'
+      ? await readAuthState(action === 'status')
+      : action === 'logout' && actionStatus?.ok ? 'unauthenticated' : quickAuthState();
+    const status = actionStatus ?? auth.getStatus();
+    const accountLabel = remoteAuthState === 'unauthenticated' ? '' : status.accountLabel;
     sendJson(res, 200, {
       ...status,
       accountLabelSource: auth.getAccountEvidence().source,
-      ...(status.accountLabel ? { accountEmail: status.accountLabel } : {}),
+      accountLabel,
+      ...(accountLabel ? { accountEmail: accountLabel } : {}),
       authenticated: remoteAuthState === 'authenticated',
       remoteAuthState,
     });
+  };
+
+  const writeAuth = async (res: http.ServerResponse, action: AuthWrite, code?: unknown) => {
+    if (action !== 'cancel' && isBusy()) {
+      throw new HttpBodyError(409, 'REMOTE_NODE_BUSY',
+        action === 'logout' ? ACP_AUTH_MESSAGES.logoutBusy : ACP_AUTH_MESSAGES.loginBusy);
+    }
+    if (authMutating) {
+      throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
+    }
+    authMutating = true;
+    try {
+      const status = action === 'submit' ? await auth.submit(code) : await auth[action]();
+      await sendAuth(res, action, status);
+    } finally {
+      authMutating = false;
+    }
   };
 
   const handleHealth = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -694,9 +840,11 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       agyAvailable = false;
     }
 
-    await ensureAccount();
-    const authState = await readAuthState();
-    const accountEmail = auth.getAccountLabel();
+    const [agyVersion, authState] = await Promise.all([
+      (options.probeAgyVersionFn ?? probeAgyVersion)(deps).catch(() => ''),
+      readAuthState(true),
+    ]);
+    const accountEmail = authState === 'unauthenticated' ? '' : auth.getAccountLabel();
     const clientId = normalizeClientInstanceId(
       getHeaderString(req, REMOTE_NODE_CLIENT_ID_HEADER),
     );
@@ -709,7 +857,6 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       }
     }
 
-    const agyVersion = await (options.probeAgyVersionFn ?? probeAgyVersion)(deps).catch(() => '');
     const payload: RemoteNodeHealthResponse = {
       ok: true,
       protocolVersion: REMOTE_NODE_PROTOCOL_VERSION,
@@ -836,11 +983,16 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     if (options.fetchModels) {
       return options.fetchModels();
     }
+    // A deferred reset leaves the previous account's transport alive only for active turns.
+    if (transportResetPending || transportReset) return { models: [], defaultModelId: DEFAULT_ACP_MODEL_ID };
     const activeTransport = await ensureTransportConnected();
     const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
-    const created = await activeTransport.createSession({
-      cwd: workspaceDir,
-      systemPromptAppend: composeNarrativeSystemPromptAppend('', 'none'),
+    const created = await withNarrativeAgentLock(agentHostDir, async () => {
+      syncWorkspaceNarrativeAgent(agentHostDir, false);
+      return activeTransport.createSession({
+        cwd: workspaceDir,
+        systemPromptAppend: composeNarrativeSystemPromptAppend('', 'none'),
+      });
     });
     try {
       await activeTransport.closeSession(created.sessionId);
@@ -873,7 +1025,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       const epoch = accountEpoch;
       modelsInFlight = fetchModelsFromTransport(clientId)
         .then((result) => {
-          if (accountEpoch !== epoch) return result;
+          if (accountEpoch !== epoch || result.models.length === 0) return result;
           modelsCache = {
             models: result.models,
             defaultModelId: result.defaultModelId || DEFAULT_ACP_MODEL_ID,
@@ -886,8 +1038,17 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         });
     }
 
+    const requestEpoch = accountEpoch;
     try {
       const result = await modelsInFlight;
+      if (accountEpoch !== requestEpoch) {
+        sendJson(res, 200, {
+          ok: true,
+          models: [],
+          defaultModelId: DEFAULT_ACP_MODEL_ID,
+        } satisfies RemoteNodeModelsResponse);
+        return;
+      }
       const payload: RemoteNodeModelsResponse = {
         ok: true,
         models: result.models,
@@ -909,7 +1070,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const handleQuotaRefresh = async (res: http.ServerResponse): Promise<void> => {
     const nowMs = now();
     if (
-      lastQuotaSnapshot &&
+      lastQuotaSnapshot?.available && !lastQuotaSnapshot.error &&
       !quotaInFlight &&
       quotaCooldownMs > 0 &&
       nowMs - lastQuotaFetchedAtMs < quotaCooldownMs
@@ -934,43 +1095,58 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     if (!quotaInFlight) {
       const epoch = accountEpoch;
       quotaInFlight = (async (): Promise<OfficialQuotaSnapshot> => {
-        const fetchedAt = now();
+        const previous = lastQuotaSnapshot;
+        let error = 'OFFICIAL_QUOTA_UNPARSEABLE';
         try {
-          const stdout = await execUsageCli();
-          const pools = parseAgyUsageTsv(stdout);
-          const snapshot: OfficialQuotaSnapshot = {
-            available: pools.length > 0,
-            pools,
-            fetchedAt,
-            cooldownRemainingSec: Math.ceil(quotaCooldownMs / 1000),
-          };
-          if (accountEpoch !== epoch) return snapshot;
-          lastQuotaSnapshot = snapshot;
-          lastQuotaFetchedAtMs = fetchedAt;
-          return snapshot;
+          const pools = parseAgyUsageTsv(await execUsageCli());
+          if (pools.length > 0) {
+            const fetchedAt = now();
+            const snapshot = {
+              available: true, pools, fetchedAt,
+              cooldownRemainingSec: Math.ceil(quotaCooldownMs / 1000),
+            };
+            if (accountEpoch === epoch) {
+              lastQuotaSnapshot = snapshot;
+              lastQuotaFetchedAtMs = fetchedAt;
+            }
+            return snapshot;
+          }
         } catch (err) {
-          const errorCode = describeQuotaError(err);
-          const snapshot: OfficialQuotaSnapshot = {
-            available: false,
-            pools: [],
-            fetchedAt,
-            cooldownRemainingSec: Math.ceil(quotaCooldownMs / 1000),
-            error: errorCode,
-          };
-          if (accountEpoch !== epoch) return snapshot;
-          lastQuotaSnapshot = snapshot;
-          lastQuotaFetchedAtMs = fetchedAt;
-          return snapshot;
+          error = describeQuotaError(err);
         }
+        // Only successful samples advance the cache timestamp and start cooldown.
+        return {
+          available: previous?.available ?? false,
+          pools: previous?.pools ?? [],
+          fetchedAt: previous?.fetchedAt ?? null,
+          cooldownRemainingSec: 0,
+          error,
+        };
       })().finally(() => {
         if (accountEpoch === epoch) quotaInFlight = null;
       });
     }
 
+    const requestEpoch = accountEpoch;
     const quota = await quotaInFlight;
+    if (accountEpoch !== requestEpoch) {
+      const emptyQuota: OfficialQuotaSnapshot = {
+        available: false,
+        pools: [],
+        fetchedAt: null,
+        cooldownRemainingSec: 0,
+      };
+      sendJson(res, 200, {
+        ok: false,
+        refreshed: false,
+        cooldown: false,
+        quota: emptyQuota,
+      } satisfies RemoteNodeQuotaRefreshResponse);
+      return;
+    }
     const payload: RemoteNodeQuotaRefreshResponse = {
-      ok: true,
-      refreshed: true,
+      ok: quota.available && !quota.error,
+      refreshed: quota.available && !quota.error,
       cooldown: false,
       quota,
     };
@@ -1024,6 +1200,13 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> => {
+    const epoch = accountEpoch;
+    const checkAccount = () => {
+      if (epoch !== accountEpoch || authTransition()) {
+        throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
+      }
+    };
+    checkAccount();
     const body = await readJsonBody(req, maxBodyBytes);
     if (!isRecord(body)) {
       sendJson(res, 400, {
@@ -1033,6 +1216,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
 
+    checkAccount();
     const ensureReq = body as unknown as RemoteEnsureSessionRequest;
     const chatKey = normalizeAcpChatKey(ensureReq.chatKey);
     if (!chatKey) {
@@ -1053,6 +1237,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
     const activeTransport = await ensureTransportConnected();
 
+    checkAccount();
     let sessionId = '';
     let resumed = false;
     let recreated = false;
@@ -1068,6 +1253,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
             sessionId: requestedSessionId,
             cwd: workspaceDir,
           });
+          checkAccount();
           sessionId = resumedSession.sessionId;
           resumed = true;
           loadedSessions.add(sessionId);
@@ -1077,6 +1263,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
             resumedSession.models?.currentModelId,
           );
         } catch {
+          checkAccount();
           // Fall back to creating a fresh session below.
         }
       }
@@ -1087,10 +1274,12 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
     if (!sessionId) {
       const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode);
-      const created = await activeTransport.createSession({
-        cwd: workspaceDir,
-        systemPromptAppend: composedAppend,
+      const created = await withNarrativeAgentLock(agentHostDir, async () => {
+        checkAccount();
+        syncWorkspaceNarrativeAgent(agentHostDir, guardrailMode !== 'none');
+        return activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
       });
+      checkAccount();
       sessionId = created.sessionId;
       recreated = true;
       resumed = false;
@@ -1102,6 +1291,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     let effectiveModelId = currentModelId || DEFAULT_ACP_MODEL_ID;
     if (requestedModelId && requestedModelId !== currentModelId) {
       await activeTransport.setModel({ sessionId, modelId: requestedModelId });
+      checkAccount();
       effectiveModelId = requestedModelId;
     }
     sessionModels.set(sessionId, effectiveModelId);
@@ -1129,6 +1319,8 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> => {
+    const epoch = accountEpoch;
+    if (authTransition()) throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
     const body = await readJsonBody(req, maxBodyBytes);
     if (!isRecord(body)) {
       sendJson(res, 400, {
@@ -1189,6 +1381,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     if (maintenance) {
       releaseLock();
       throw new UpdateError(409, 'REMOTE_NODE_UPDATE_IN_PROGRESS', '节点正在更新或升级，请稍后再试。');
+    }
+    if (authTransition() || epoch !== accountEpoch) {
+      releaseLock();
+      throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
     }
     const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
     const abortController = new AbortController();
@@ -1325,6 +1521,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       }
       activeTurns.delete(turnId);
       releaseLock();
+      if (!isBusy() && transportResetPending) await flushTransportReset();
       if (!res.writableEnded) {
         res.end();
       }
@@ -1357,10 +1554,14 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     for (const active of activeTurns.values()) {
       active.cancel();
     }
+    clearAccountCaches();
     await disposeTransport();
     const activeTransport = await ensureTransportConnected();
     const connectionEpoch = activeTransport.getConnectionEpoch();
+    const authState = await readAuthState(true);
     const payload: RemoteReconnectResponse = {
+      authState,
+      accountEmail: authState === 'authenticated' ? auth.getAccountLabel() : '',
       ok: true,
       reconnected: true,
       connectionEpoch,
@@ -1381,7 +1582,8 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     const resolvedAppDataDir = resolveAcpAppDataDir({
       acpAppDataDir: options.appDataDir ?? resolveDefaultAcpAppDataDirName(),
     });
-    const transcriptPath = resolveAcpTranscriptPath(resolvedAppDataDir, sessionId);
+    const resolvedId = resolveAcpSessionIdPrefix(resolvedAppDataDir, sessionId);
+    const transcriptPath = resolveAcpTranscriptPath(resolvedAppDataDir, resolvedId);
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
       const payload: RemoteTranscriptResponse = {
         ok: true,
@@ -1393,10 +1595,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
 
-    const turns = readAcpTranscriptTurns(transcriptPath, defaultTokenEstimator);
+    const turns = readAcpTranscriptTurns(transcriptPath, estimatePromptTextTokens);
     const payload: RemoteTranscriptResponse = {
       ok: true,
-      sessionId,
+      sessionId: resolvedId,
       found: true,
       turns,
     };
@@ -1535,8 +1737,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
     // All auth operations share the protocol, client, rate and Bearer checks.
     if (method === 'GET' && pathname === '/node/v1/auth/status') {
-      await ensureAccount();
-      return sendAuth(res, auth.getStatus());
+      return sendAuth(res, 'status');
     }
     if (method === 'POST') {
       switch (pathname) {
@@ -1549,15 +1750,17 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         case '/node/v1/restart':
           return handleRestart(req, res);
         case '/node/v1/auth/start':
-          return sendAuth(res, await auth.start());
+          return writeAuth(res, 'start');
         case '/node/v1/auth/submit': {
           const body = await readJsonBody(req, Math.min(maxBodyBytes, 16_384));
-          return sendAuth(res, await auth.submit((body as { code?: unknown } | null)?.code));
+          return writeAuth(res, 'submit', (body as { code?: unknown } | null)?.code);
         }
         case '/node/v1/auth/cancel':
-          return sendAuth(res, auth.cancel());
+          return writeAuth(res, 'cancel');
+        case '/node/v1/auth/logout':
+          return writeAuth(res, 'logout');
         case '/node/v1/auth/refresh-account':
-          return sendAuth(res, await auth.refreshAccountEmail());
+          return sendAuth(res, 'refresh-account', await auth.refreshAccountEmail());
       }
     }
 

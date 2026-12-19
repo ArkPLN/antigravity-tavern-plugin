@@ -82,6 +82,7 @@ import {
 } from './acp-handler.js';
 import {
   emptyAcpPromptsResponse,
+  latestPromptModel,
   isValidAcpSessionId,
   type AcpPromptsResponse,
 } from './acp-prompt-inspector.js';
@@ -790,6 +791,7 @@ export interface AcpModeControllerOptions {
   diagnosticLog?: AcpDiagnosticLog;
   /** 运行节点注册表（可选注入；用于本地/远端手动切换与状态聚合）。 */
   nodeRegistry?: AcpNodeRegistry | null;
+  getAccountSnapshot?: () => Record<string, unknown>;
   /** 运行节点路由器（可选注入；与 nodeRegistry 配套使用）。 */
   nodeRouter?: AcpNodeRouter | null;
 }
@@ -797,6 +799,19 @@ export interface AcpModeControllerOptions {
 /* ------------------------------------------------------------------ *
  * 控制器实现
  * ------------------------------------------------------------------ */
+
+export function normalizeRemoteQuotaRefresh(
+  result: Partial<AcpQuotaRefreshResponse> | null,
+): AcpQuotaRefreshResponse {
+  const quota = result?.quota ?? {
+    available: false, pools: [], fetchedAt: null, cooldownRemainingSec: 0,
+  };
+  const cooldown = result?.cooldown === true;
+  const usable = quota.available === true && !quota.error;
+  const ok = usable && (cooldown ? result?.ok !== false : result?.ok === true);
+  const refreshed = ok && !cooldown && result?.refreshed !== false;
+  return { ok, refreshed, cooldown, quota };
+}
 
 /**
  * ACP 独立模式控制器。
@@ -842,9 +857,11 @@ export class AcpModeController {
   private systemPromptNeedsSessionRefresh = false;
   /** 当前活跃会话实际生效的 `systemPrompt` 基线（用于精确判定是否需要刷新）。 */
   private promptLayersSessionBaseline = '';
+  private promptLayersGuardrailBaseline: NarrativeToolGuardrailMode = 'none';
   /** 是否已完成首次应用（首次应用绝不误报「需要刷新」）。 */
   private promptLayersInitialized = false;
   private readonly manager: AcpManagerLike | null;
+  private readonly getAccountSnapshot: AcpModeControllerOptions['getAccountSnapshot'];
   private readonly nodeRegistry: AcpNodeRegistry | null;
   private readonly nodeRouter: AcpNodeRouter | null;
   private modelSwitchSequence = 0;
@@ -997,6 +1014,7 @@ export class AcpModeController {
     this.nodeRouter =
       options.nodeRouter ??
       (options.manager instanceof AcpNodeRouter ? options.manager : null);
+    this.getAccountSnapshot = options.getAccountSnapshot;
     this.nodeRegistry = options.nodeRegistry ?? this.nodeRouter?.registry ?? null;
     if (this.nodeRouter) {
       this.nodeRouter.setBusyChecker(() => {
@@ -1148,9 +1166,31 @@ export class AcpModeController {
     return this.nodeRegistry ? this.nodeRegistry.toPublicState() : null;
   }
 
-  /** 清空活跃远端节点额度缓存（节点被切换或编辑时调用）。 */
+  /** 清空活跃远端节点额度缓存（节点被切换、编辑、登出或换号时调用），同时令在途旧额度刷新失效。 */
   clearActiveRemoteQuotaCache(): void {
+    this.modelSwitchSequence += 1;
     this.remoteQuotaSnapshot = null;
+  }
+
+  clearAccountRuntimeState(nodeId?: string): void {
+    this.engine.clearAccountRuntimeState(nodeId);
+  }
+
+  /** 仅回收本机 ACP 子进程（忽略当前活跃是否为远端，供本机登出/换号锁定目标使用）。 */
+  async reconnectLocalAcp(): Promise<boolean> {
+    if (this.disposed) return false;
+    try {
+      await this.engine.reloadIdleAcpDriver();
+      try {
+        this.broadcastStatus();
+      } catch {
+        // 广播异常绝不影响回收结果。
+      }
+      return true;
+    } catch (error) {
+      this.log('warn', '本机 ACP 回收失败 code=' + describeControllerErrorCode(error));
+      return false;
+    }
   }
 
   /** 当前活跃远端节点的最近一次账号展示标签（仅展示用途）。 */
@@ -1269,22 +1309,22 @@ export class AcpModeController {
       const stillActive = () => sequence === this.modelSwitchSequence && this.nodeRouter?.getActiveNodeId() === targetId;
       try {
         const remoteResult = await this.nodeRouter.refreshActiveRemoteQuota();
-        const quota: OfficialQuotaSnapshot = remoteResult?.quota ?? {
-          available: false,
-          pools: [],
-          fetchedAt: Date.now(),
-          cooldownRemainingSec: 0,
-        };
-        if (stillActive()) this.remoteQuotaSnapshot = quota;
-        const refreshed = remoteResult?.refreshed === true || quota.available === true;
-        if (refreshed && stillActive()) {
-          this.broadcastStatus();
+        const result = normalizeRemoteQuotaRefresh(remoteResult);
+        if (stillActive()) {
+          this.remoteQuotaSnapshot = result.quota;
+          if (result.ok && result.refreshed) this.broadcastStatus();
+          if (result.ok && !result.cooldown && result.quota?.available === true &&
+              this.nodeRouter.getStatus().availableModels.length === 0) {
+            const router = this.nodeRouter;
+            void router.getAvailableModels(false).then(models => {
+              if (!this.disposed && stillActive() && models.length > 0) {
+                this.broadcastModelsUpdated(models.map(m => ({ id: m.modelId, label: m.name })), Date.now());
+              }
+            }).catch(() => {});
+          }
         }
         return {
-          ok: remoteResult?.ok !== false,
-          refreshed,
-          cooldown: remoteResult?.cooldown === true,
-          quota,
+          ...result,
           accountLabel: this.getActiveRemoteAccountLabel(),
         };
       } catch (error) {
@@ -1325,7 +1365,9 @@ export class AcpModeController {
     let reconnected = false;
     if (this.nodeRouter?.isActiveRemote()) {
       try {
+        const nodeId = this.nodeRouter.getActiveNodeId();
         reconnected = (await this.nodeRouter.reconnect()) === true;
+        if (reconnected) this.clearAccountRuntimeState(nodeId);
       } catch (error) {
         this.log('warn', '远端 ACP 重连失败 code=' + describeControllerErrorCode(error));
       }
@@ -1371,7 +1413,7 @@ export class AcpModeController {
    *
    * 纯只读：RAM 轨迹 + `agy acp` 自己的 transcript（只读），绝不写盘、绝不写日志。
    */
-  getPrompts(query?: { sessionId?: string; chatKey?: string }): AcpPromptsResponse {
+  getPrompts(query?: { sessionId?: string; chatKey?: string; nodeId?: string }): AcpPromptsResponse {
     try {
       return this.engine.handleGetPrompts(query);
     } catch {
@@ -1383,51 +1425,53 @@ export class AcpModeController {
     }
   }
 
-  /**
-   * `GET /ui/acp/prompts`（异步版）：活跃节点为远端且本地 RAM 无轨迹时，
-   * 按需从远端 `GET /node/v1/transcript/:sessionId` 拉取只读 transcript 兜底。
-   */
+  /** Pin the read to one node even if the active node changes during fetch. */
   async getPromptsAsync(query?: {
     sessionId?: string;
     chatKey?: string;
+    nodeId?: string;
   }): Promise<AcpPromptsResponse> {
-    const base = this.getPrompts(query);
-    if (!this.nodeRouter?.isActiveRemote()) {
-      return base;
-    }
-    const targetSessionId = String(query?.sessionId ?? base.sessionId ?? '').trim();
-    if (!targetSessionId || !isValidAcpSessionId(targetSessionId)) {
-      return base;
-    }
-    // 已有内存轨迹时直接返回，减少多余网络往返；为空时再向远端拉取。
-    if (base.turns.length > 0) {
-      return base;
-    }
+    const nodeId = query?.nodeId?.trim() || this.nodeRouter?.getActiveNodeId() || 'local';
+    const base = this.getPrompts({ ...query, nodeId });
+    if (nodeId === 'local' || !this.nodeRouter || !base.sessionId) return base;
+    const target = base.sessionId;
+    if (!isValidAcpSessionId(target)) return base;
     try {
-      const remote = await this.nodeRouter.fetchActiveRemoteTranscript(targetSessionId);
-      if (remote && remote.ok && Array.isArray(remote.turns) && remote.turns.length > 0) {
-        return {
-          ...base,
-          sessionId: targetSessionId,
-          source: 'transcript',
-          turns: remote.turns as AcpPromptsResponse['turns'],
-        };
+      const remote = await this.nodeRouter.fetchActiveRemoteTranscript(target, nodeId);
+      if (!remote?.ok || !remote.found || !Array.isArray(remote.turns) ||
+          !isValidAcpSessionId(remote.sessionId) || !remote.sessionId.startsWith(target)) {
+        return base;
       }
+      const resolved = remote.sessionId === target
+        ? base
+        : this.getPrompts({ ...query, nodeId, sessionId: remote.sessionId });
+      const turns = remote.turns as AcpPromptsResponse['turns'];
+      if (turns.length <= resolved.turns.length) return resolved;
+      return {
+        ...resolved,
+        sessionId: remote.sessionId,
+        model: resolved.model || latestPromptModel(turns),
+        source: 'transcript',
+        totalSavedTokens: turns.reduce((sum, turn) =>
+          sum + Math.max(0, (turn.rawStTokens ?? 0) - turn.sentTokens), 0),
+        turns,
+      };
     } catch {
-      // 远端 transcript 读取失败静默回落到本地 RAM 视图。
+      return base;
     }
-    return base;
   }
 
   /** `GET /ui/acp/prompts` 的 HTTP 处理器（ACP 模式）。 */
   handleGetPrompts(req: AcpModeRequestLike, res: AcpResponseLike): void {
     const sessionId = readQueryValue(req, 'sessionId');
     const chatKey = readQueryValue(req, 'chatKey');
+    const nodeId = readQueryValue(req, 'nodeId');
     const query = {
+      ...(nodeId ? { nodeId } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(chatKey ? { chatKey } : {}),
     };
-    if (this.nodeRouter?.isActiveRemote()) {
+    if (nodeId ? nodeId !== 'local' : this.nodeRouter?.isActiveRemote()) {
       void this.getPromptsAsync(query)
         .then((payload) => this.writeJson(res, 200, payload))
         .catch(() => this.writeJson(res, 200, this.getPrompts(query)));
@@ -1538,6 +1582,17 @@ export class AcpModeController {
   }
 
   /** 某作用域当前生效的 `systemPrompt`（读取异常时为空串）。 */
+  private safeEffectiveToolGuardrailMode(chatKey?: string): NarrativeToolGuardrailMode {
+    try {
+      const config = this.promptLayersStore?.getConfig(chatKey || undefined);
+      return getEnabledToolPrompts(config?.toolPrompts).length
+        ? resolveToolPromptReadPolicy(config?.toolPromptReadPolicy)
+        : 'none';
+    } catch {
+      return 'none';
+    }
+  }
+
   private safeEffectiveSystemPrompt(chatKey?: string): string {
     const store = this.promptLayersStore;
     if (!store) return '';
@@ -1556,42 +1611,23 @@ export class AcpModeController {
    * - 活跃对话已启用专属定制时，改全局默认不影响它 → `false`；
    * - 否则交给引擎按「建档快照 !== 当前生效值」精确比较。
    *
-   * 向后兼容：极简 stub engine（没有 `needsSystemPromptRefreshForChat`）时
-   * 降级回控制器原有的 `systemPromptNeedsSessionRefresh` 字段，绝不破坏任何
-   * 历史纯 mock 单元测试。
+   * 旧版引擎缺少逐会话查询时，比较控制器保存的系统提示词和工具护栏基线。
    */
   private computeSystemPromptNeedsRefresh(
     scope: PromptLayersScope,
     chatKey: string,
     activeChatKey: string,
   ): boolean {
-    const engine = this.engine as AcpChatEngine & {
-      hasActiveSessionForChat?: (chatKey: string) => boolean;
-      needsSystemPromptRefreshForChat?: (chatKey: string, current: string) => boolean;
-    };
-    if (typeof engine.needsSystemPromptRefreshForChat !== 'function') {
-      return this.systemPromptNeedsSessionRefresh === true;
+    const key = scope === 'chat' ? chatKey : activeChatKey;
+    if (!key) return false;
+    if (scope !== 'chat' && this.promptLayersStore?.hasChatOverride?.(key)) return false;
+    const systemPrompt = this.safeEffectiveSystemPrompt(key);
+    const mode = this.safeEffectiveToolGuardrailMode(key);
+    if (typeof this.engine.needsSystemPromptRefreshForChat === 'function') {
+      return this.engine.needsSystemPromptRefreshForChat(key, systemPrompt, mode) === true;
     }
-    if (scope === 'chat') {
-      if (!chatKey) return false;
-      return (
-        engine.needsSystemPromptRefreshForChat(
-          chatKey,
-          this.safeEffectiveSystemPrompt(chatKey),
-        ) === true
-      );
-    }
-    if (!activeChatKey) return false;
-    const store = this.promptLayersStore;
-    if (store && typeof store.hasChatOverride === 'function' && store.hasChatOverride(activeChatKey)) {
-      // 活跃对话用的是专属定制：改全局默认绝不会影响它，绝不能误亮刷新提示。
-      return false;
-    }
-    return (
-      engine.needsSystemPromptRefreshForChat(
-        activeChatKey,
-        this.safeEffectiveSystemPrompt(activeChatKey),
-      ) === true
+    return this.promptLayersInitialized && this.hasActiveSession(key) && (
+      systemPrompt !== this.promptLayersSessionBaseline || mode !== this.promptLayersGuardrailBaseline
     );
   }
 
@@ -1785,15 +1821,7 @@ export class AcpModeController {
     }
 
     // 2) Layer 0 系统层：恒由会话管理器前置内置禁工具护栏（启用工具提示词时自动豁免白名单 read_file）。
-    let desiredToolGuardrailMode: NarrativeToolGuardrailMode = 'none';
-    try {
-      const effectiveCfg = store.getConfig(chatKey || undefined);
-      if (getEnabledToolPrompts(effectiveCfg?.toolPrompts).length > 0) {
-        desiredToolGuardrailMode = resolveToolPromptReadPolicy(effectiveCfg?.toolPromptReadPolicy);
-      }
-    } catch {
-      desiredToolGuardrailMode = 'none';
-    }
+    const desiredToolGuardrailMode = this.safeEffectiveToolGuardrailMode(chatKey);
     try {
       const engine = this.engine as AcpChatEngine & {
         setToolGuardrailMode?: (mode: NarrativeToolGuardrailMode) => boolean;
@@ -1836,6 +1864,7 @@ export class AcpModeController {
     // 3) 刷新标记：只有相对「当前活跃会话实际生效值」发生变化才置位。
     if (input?.initial === true) {
       this.promptLayersSessionBaseline = sections.systemPrompt;
+      this.promptLayersGuardrailBaseline = desiredToolGuardrailMode;
       this.systemPromptNeedsSessionRefresh = false;
       this.promptLayersInitialized = true;
       return;
@@ -1845,9 +1874,11 @@ export class AcpModeController {
       : typeof input?.previousEffectiveSystemPrompt === 'string'
         ? input.previousEffectiveSystemPrompt
         : sections.systemPrompt;
+    if (!this.promptLayersInitialized) this.promptLayersGuardrailBaseline = desiredToolGuardrailMode;
     this.promptLayersSessionBaseline = baseline;
     this.promptLayersInitialized = true;
-    this.systemPromptNeedsSessionRefresh = sections.systemPrompt !== baseline;
+    this.systemPromptNeedsSessionRefresh = sections.systemPrompt !== baseline ||
+      desiredToolGuardrailMode !== this.promptLayersGuardrailBaseline;
   }
 
   /**
@@ -2335,7 +2366,9 @@ export class AcpModeController {
     const store = this.promptLayersStore;
     if (store) {
       try {
-        this.promptLayersSessionBaseline = store.getEffectiveSections().systemPrompt;
+        const key = normalizeAcpChatKey(this.getActiveChatKey()) || undefined;
+        this.promptLayersSessionBaseline = store.getEffectiveSections(key).systemPrompt;
+        this.promptLayersGuardrailBaseline = this.safeEffectiveToolGuardrailMode(key);
       } catch {
         // 读取失败时保留旧基线：宁可多提示刷新，绝不误报已生效。
       }
@@ -3001,6 +3034,7 @@ export class AcpModeController {
       compatAssistantPrefill: this.getCompatAssistantPrefill(),
       ...this.buildBatch2Fields(this.getActiveChatKey()),
       ...this.buildNodeStatusFields(),
+      ...this.getAccountSnapshot?.(),
     });
   }
 
@@ -3020,8 +3054,18 @@ export class AcpModeController {
     fallback?: () => Promise<AcpFallbackModels | null>,
   ): Promise<AcpModelsPayload> {
     const refresh = readQueryValue(req, 'refresh');
+    const isRemote = this.nodeRouter?.isActiveRemote() === true;
+    const sequence = this.modelSwitchSequence;
+    const targetId = this.nodeRouter?.getActiveNodeId() ?? '';
     const payload = await this.engine.listModels({
       refresh: refresh === '1' || refresh === 'true',
+      allowLazyProbe: isRemote,
+      onLateModelsResolved: isRemote ? (models, fetchedAt) => {
+        if (!this.disposed && sequence === this.modelSwitchSequence &&
+            this.nodeRouter?.getActiveNodeId() === targetId && models.length > 0) {
+          this.broadcastModelsUpdated(models, fetchedAt);
+        }
+      } : undefined,
       ...(typeof fallback === 'function' ? { fallback } : {}),
     });
     this.writeJson(res, 200, {
@@ -3167,6 +3211,7 @@ export class AcpModeController {
       compatAssistantPrefill: this.getCompatAssistantPrefill(),
       ...this.buildBatch2Fields(this.getActiveChatKey()),
       ...this.buildNodeStatusFields(),
+      ...this.getAccountSnapshot?.(),
     };
   }
 
@@ -3182,6 +3227,7 @@ export class AcpModeController {
     return {
       ok: true,
       ...fields,
+      officialQuota: this.getActiveOfficialQuotaSnapshot(),
       // 兼容预填总开关（与 /ui/config 同一真相源）。
       compatAssistantPrefill: this.getCompatAssistantPrefill(),
       // 上下文窗口占用：无数据时恒为 null（前端据此隐藏百分比胶囊）。
@@ -3194,6 +3240,7 @@ export class AcpModeController {
       conversationEnabled: true,
       ...this.buildBatch2Fields(chatKeyHint),
       ...this.buildNodeStatusFields(),
+      ...this.getAccountSnapshot?.(),
     } as AcpStatusPayload & Record<string, unknown>;
   }
 
@@ -3569,6 +3616,7 @@ export function createAcpModeController(
     onAuthInvalidated?: () => void;
     /** 复用外部持有的运行节点注册表（生产由 index.ts 注入同一份）。 */
     nodeRegistry?: AcpNodeRegistry | null;
+    getAccountSnapshot?: () => Record<string, unknown>;
     /** 复用外部持有的运行节点路由器（可选；缺省自动创建）。 */
     nodeRouter?: AcpNodeRouter | null;
     /** 本机 agy 可用性探测函数（单测可注入模拟无本机 agy 场景）。 */
@@ -3674,6 +3722,7 @@ export function createAcpModeController(
     pluginDataDir: dir,
     manager,
     ...(nodeRegistry ? { nodeRegistry } : {}),
+    ...(options.getAccountSnapshot ? { getAccountSnapshot: options.getAccountSnapshot } : {}),
     ...(nodeRouter ? { nodeRouter } : {}),
     ...(options.engine ? { engine: options.engine } : {}),
     ...(options.humanIntentGate ? { humanIntentGate: options.humanIntentGate } : {}),

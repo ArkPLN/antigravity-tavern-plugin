@@ -14,6 +14,8 @@
  * - 子进程参数**恒为静态** `['models']`，绝不把任何外部输入拼进 shell 命令；
  * - 永不 throw，绝不打印环境变量或密钥。
  */
+import os from 'node:os';
+import { buildWindowsCmdInvocation } from './windows-cmd.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -109,12 +111,49 @@ export interface FetchAvailableAgyModelsResult {
   error?: string;
 }
 
+interface AgyRuntimeOptions {
+  platform?: string;
+  env?: NodeJS.ProcessEnv;
+  fileExists?: (file: string) => boolean;
+  homeDir?: string;
+}
+
+function isRegularFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Only models and usage allow batch launchers. Login stays shell-free. */
+function resolveAgyRuntimeCandidates(options: AgyRuntimeOptions = {}): string[] {
+  if ((options.platform ?? process.platform) !== 'win32') return ['agy'];
+  const env = options.env ?? process.env;
+  const exists = options.fileExists ?? isRegularFile;
+  const candidates = ['agy', 'agy.exe'];
+  const local = (env.LOCALAPPDATA ?? env.LocalAppData ?? '').trim() ||
+    path.join(options.homeDir ?? os.homedir(), 'AppData', 'Local');
+  const directExe = path.join(local, 'agy', 'bin', 'agy.exe');
+  if (exists(directExe)) candidates.push(directExe);
+
+  for (const entry of (env.PATH ?? env.Path ?? env.path ?? '').split(';')) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    for (const name of ['agy.cmd', 'agy.bat']) {
+      const file = path.resolve(dir, name);
+      if (exists(file)) return [...candidates, file];
+    }
+  }
+  return candidates;
+}
+
 /**
  * P1-5：Windows 上 Node >= 20 对 `.cmd` / `.bat` 直接 `execFile` 会抛
- * `EINVAL`，必须显式 `shell: true`；候选名始终来自静态常量表，绝不含用户输入。
+ * `EINVAL`，用 shell 标志通知 runner 显式构造 cmd.exe 参数。
  */
-function needsShell(file: string): boolean {
-  return process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(file);
+function needsShell(file: string, platform: string): boolean {
+  return platform === 'win32' && /\.(?:cmd|bat)$/i.test(file);
 }
 
 /**
@@ -122,12 +161,14 @@ function needsShell(file: string): boolean {
  *
  * 参数**恒定**为静态的 `['models']`，绝不拼接任何用户输入；
  * Windows 下 `agy` 常以 `agy.cmd` 分发，`execFile` 直接调用 `agy` 会
- * `ENOENT`，因此按 `agy` → `agy.exe` → `agy.cmd` 顺序平滑重试。
+ * `ENOENT`，因此优先尝试原生程序，再尝试 PATH 中存在的批处理文件。
  */
 function runAgyModelsOnce(
   bin: string,
   timeoutMs: number,
   runner: AgyModelsExecRunner,
+  platform: string,
+  env: NodeJS.ProcessEnv,
 ): Promise<{ ok: boolean; stdout: string; errorCode: string }> {
   return new Promise((resolve) => {
     let settled = false;
@@ -144,10 +185,10 @@ function runAgyModelsOnce(
           timeout: timeoutMs,
           windowsHide: true,
           env: {
-            ...process.env,
+            ...env,
             [AGY_DISABLE_AUTO_UPDATE_ENV_KEY]: AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
           },
-          ...(needsShell(bin) ? { shell: true } : {}),
+          ...(needsShell(bin, platform) ? { shell: true } : {}),
         },
         (error: Error | null, stdout: string) => {
           const text = typeof stdout === 'string' ? stdout : '';
@@ -174,13 +215,13 @@ function runAgyModelsOnce(
  * 动态拉取当前账号真实可用的模型列表（`agy models`）。
  *
  * - 默认超时 {@link DEFAULT_FETCH_AGY_MODELS_TIMEOUT_MS}（25 秒）；
- * - Windows 下依次尝试 `agy` / `agy.exe` / `agy.cmd`（其它平台只试 `agy`）；
+ * - Windows 下优先使用原生程序，最后尝试批处理文件（其它平台只试 `agy`）；
  * - 参数**恒为静态** `['models']`，绝不把任何外部输入拼进 shell 命令；
  * - **永不 throw**：任何失败都降级为 `{ ok:false, available:false, models:[] }`；
  * - 绝不打印 / 返回环境变量或密钥，`error` 只保留脱敏错误码。
  */
 export async function fetchAvailableAgyModels(
-  options: {
+  options: AgyRuntimeOptions & {
     agyBin?: string;
     timeoutMs?: number;
     execRunner?: AgyModelsExecRunner;
@@ -192,19 +233,22 @@ export async function fetchAvailableAgyModels(
     DEFAULT_FETCH_AGY_MODELS_TIMEOUT_MS,
   );
   const explicitBin = String(options?.agyBin ?? '').trim();
-  const candidates = explicitBin
-    ? [explicitBin]
-    : process.platform === 'win32'
-      ? ['agy', 'agy.exe', 'agy.cmd']
-      : ['agy'];
-  const runner: AgyModelsExecRunner =
-    typeof options?.execRunner === 'function'
-      ? options.execRunner
-      : (execFile as unknown as AgyModelsExecRunner);
+  const platform = options.platform ?? process.platform;
+  const candidates = explicitBin ? [explicitBin] : resolveAgyRuntimeCandidates(options);
+  const runner: AgyModelsExecRunner = options.execRunner ?? ((file, args, opts, callback) => {
+    if (opts.shell) {
+      const invocation = buildWindowsCmdInvocation(file, args, opts.env ?? process.env);
+      execFile(invocation.command, invocation.args, {
+        ...opts, shell: false, windowsVerbatimArguments: true,
+      }, callback);
+      return;
+    }
+    execFile(file, args, opts, callback);
+  });
 
   let lastCode = '';
   for (const bin of candidates) {
-    const attempt = await runAgyModelsOnce(bin, timeoutMs, runner);
+    const attempt = await runAgyModelsOnce(bin, timeoutMs, runner, platform, options.env ?? process.env);
     if (attempt.ok) {
       const stdout = attempt.stdout.slice(0, FETCH_AGY_MODELS_MAX_STDOUT_BYTES);
       const models = parseAgyModelsOutput(stdout);
@@ -337,6 +381,18 @@ export function writePersistedAgyModelsCache(
   }
 }
 
+/** 原子删除磁盘上的模型列表持久化缓存（幂等；任何异常静默忽略）。 */
+export function removePersistedAgyModelsCache(dataDir: string): boolean {
+  const dir = typeof dataDir === 'string' ? dataDir.trim() : '';
+  if (!dir) return false;
+  try {
+    fs.rmSync(path.join(path.resolve(dir), AGY_MODELS_CACHE_FILE_NAME), { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Stale-While-Revalidate 模型列表缓存控制器。 */
 export interface AgyModelsSwrCache {
   /** 读取当前内存/磁盘快照（零 I/O、零子进程）。 */
@@ -352,6 +408,12 @@ export interface AgyModelsSwrCache {
   seed(models: AgyModelOption[], fetchedAt?: number): void;
   /** 将缓存标为待刷新（如换号完成后）：下次请求立刻返回旧值并触发后台更新。 */
   markStale(): void;
+  /**
+   * 立即清空内存与磁盘持久化缓存，并使所有在途拉取失效（退出登录 / 换号时调用）。
+   *
+   * 通过代际号防并发回写：旧请求晚到时绝不会把旧账号的模型列表写回内存或磁盘。
+   */
+  clear(): void;
   /** 释放控制器（退出后在途后台刷新不再落盘或改状态）。 */
   dispose(): void;
 }
@@ -387,11 +449,16 @@ export function createAgyModelsSwrCache(options: {
   let needsInitialDiskRevalidate = cached !== null;
   let lastBackgroundAttemptAt = 0;
   let inFlight: Promise<FetchAvailableAgyModelsResult> | null = null;
+  let generation = 0;
   let disposed = false;
 
-  const commit = (models: AgyModelOption[], fetchedAt: number): PersistedAgyModelsCache | null => {
+  const commit = (
+    models: AgyModelOption[],
+    fetchedAt: number,
+    expectedGeneration = generation,
+  ): PersistedAgyModelsCache | null => {
     const normalized = normalizeAgyModelOptions(models);
-    if (normalized.length === 0 || disposed) return null;
+    if (normalized.length === 0 || disposed || expectedGeneration !== generation) return null;
     const hadPrevious = cached !== null;
     const changed = hadPrevious ? !areAgyModelOptionsEqual(cached!.models, normalized) : true;
     const safeFetchedAt =
@@ -421,11 +488,22 @@ export function createAgyModelsSwrCache(options: {
 
   const runLiveFetch = (): Promise<FetchAvailableAgyModelsResult> => {
     if (inFlight) return inFlight;
-    const task = (async (): Promise<FetchAvailableAgyModelsResult> => {
+    const fetchGeneration = generation;
+    let task!: Promise<FetchAvailableAgyModelsResult>;
+    task = (async (): Promise<FetchAvailableAgyModelsResult> => {
       try {
         const fetched = await fetcher();
+        if (disposed || fetchGeneration !== generation) {
+          return {
+            ok: false,
+            available: false,
+            models: [],
+            fetchedAt: now(),
+            error: 'AGY_MODELS_INVALIDATED',
+          };
+        }
         if (fetched && fetched.available === true && Array.isArray(fetched.models) && fetched.models.length > 0) {
-          const saved = commit(fetched.models, fetched.fetchedAt);
+          const saved = commit(fetched.models, fetched.fetchedAt, fetchGeneration);
           if (saved) {
             return {
               ok: true,
@@ -452,7 +530,7 @@ export function createAgyModelsSwrCache(options: {
           error: code || 'AGY_MODELS_FAILED',
         };
       } finally {
-        inFlight = null;
+        if (inFlight === task) inFlight = null;
       }
     })();
     inFlight = task;
@@ -494,7 +572,17 @@ export function createAgyModelsSwrCache(options: {
           fetchedAt: cached.fetchedAt,
         };
       }
+      const requestGeneration = generation;
       const live = await runLiveFetch();
+      if (requestGeneration !== generation) {
+        return {
+          ok: false,
+          available: false,
+          models: [],
+          fetchedAt: now(),
+          error: 'AGY_MODELS_INVALIDATED',
+        };
+      }
       if (live.available && live.models.length > 0) {
         return live;
       }
@@ -532,8 +620,18 @@ export function createAgyModelsSwrCache(options: {
         cached = { ...cached, fetchedAt: 0 };
       }
     },
+    clear(): void {
+      generation += 1;
+      cached = null;
+      needsInitialDiskRevalidate = false;
+      lastBackgroundAttemptAt = 0;
+      inFlight = null;
+      removePersistedAgyModelsCache(dataDir);
+    },
     dispose(): void {
+      generation += 1;
       disposed = true;
+      inFlight = null;
     },
   };
 }

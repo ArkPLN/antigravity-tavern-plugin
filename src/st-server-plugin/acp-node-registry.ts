@@ -39,6 +39,7 @@ import {
   AcpProtocolError,
   normalizeAcpModelId,
   type AcpDriverStatus,
+  type AcpEnsureSessionOptions,
   type AcpEnsureSessionResult,
   type AcpModelInfo,
   type AcpPromptResult,
@@ -468,6 +469,23 @@ export class AcpNodeRegistry {
   private remoteNodes: RemoteNodeRecord[];
   private localAgyAvailable: boolean;
   private readonly authenticatedNodes = new Set<string>();
+  private readonly signedOutNodes = new Set<string>();
+  private readonly nodeAuthEpochs = new Map<string, number>();
+
+  getRemoteAuthEpoch(id: string): number {
+    return this.nodeAuthEpochs.get(id) ?? 0;
+  }
+
+  bumpRemoteAuthEpoch(id: string): number {
+    const next = this.getRemoteAuthEpoch(id) + 1;
+    this.nodeAuthEpochs.set(id, next);
+    return next;
+  }
+
+  getRemoteAuthState(id: string): RemoteNodeAuthState {
+    if (this.authenticatedNodes.has(id)) return 'authenticated';
+    return this.signedOutNodes.has(id) ? 'unauthenticated' : 'unknown';
+  }
   private testedDraft?: { key: string; email: string; testedAt: number };
 
   isRemoteAuthenticated(id: string): boolean {
@@ -678,7 +696,9 @@ export class AcpNodeRegistry {
       ...(activate ? { activeNodeId: record.id } : {}),
     });
     if (draft) this.testedDraft = undefined;
+    this.bumpRemoteAuthEpoch(record.id);
     if (changed) {
+      this.signedOutNodes.delete(record.id);
       if (record.lastKnownEmail) this.authenticatedNodes.add(record.id);
       else this.authenticatedNodes.delete(record.id);
     }
@@ -686,13 +706,25 @@ export class AcpNodeRegistry {
   }
 
   // Display metadata must not invalidate the client's configuration timestamp.
-  rememberAccount(id: string, email: unknown, state?: RemoteNodeAuthState, clear = false): void {
-    const signedOut = state === 'unauthenticated';
-    if (signedOut) this.authenticatedNodes.delete(id);
-    else if (state === 'authenticated') this.authenticatedNodes.add(id);
+  rememberAccount(id: string, email: unknown, state?: RemoteNodeAuthState, clear = false, expectedAuthEpoch?: number): void {
+    if (expectedAuthEpoch !== undefined && expectedAuthEpoch !== this.getRemoteAuthEpoch(id)) return;
     const record = this.remoteNodes.find(node => node.id === id);
+    if (!record) return;
+    const signedOut = state === 'unauthenticated';
+    if (signedOut) {
+      // 登录、登出与重连在替换账号前已推进代际。只读探针发现失效时在此推进。
+      if (!clear || expectedAuthEpoch === undefined) this.bumpRemoteAuthEpoch(id);
+      this.authenticatedNodes.delete(id);
+      this.signedOutNodes.add(id);
+    } else if (state === 'authenticated') {
+      this.signedOutNodes.delete(id);
+      this.authenticatedNodes.add(id);
+    } else if (clear) {
+      this.authenticatedNodes.delete(id);
+      this.signedOutNodes.delete(id);
+    } else if (this.signedOutNodes.has(id)) return;
     const value = signedOut ? '' : displayEmail(email);
-    if (!record || (!value && !signedOut && !clear) || value === (record.lastKnownEmail ?? '')) return;
+    if ((!value && !signedOut && !clear) || value === (record.lastKnownEmail ?? '')) return;
     const next = { ...record };
     if (value) next.lastKnownEmail = value;
     else delete next.lastKnownEmail;
@@ -886,6 +918,8 @@ export class AcpNodeRegistry {
       activeNodeId: this.activeNodeId === id ? UNSELECTED_NODE_ID : this.activeNodeId,
       usageNodeScope: this.usageNodeScope === id ? USAGE_NODE_SCOPE_ACTIVE : this.usageNodeScope,
     });
+    this.bumpRemoteAuthEpoch(id);
+    this.signedOutNodes.delete(id);
     this.authenticatedNodes.delete(id);
     cleanupManagedCaPemIfOwned(this.getDataDir(), removed.tlsCaPath);
     this.notifySecretsChanged();
@@ -1370,19 +1404,17 @@ export class AcpNodeRouter implements AcpManagerLike {
   async ensureSession(
     chatKey: string,
     requestedModel?: string,
-    options?: { switchModel?: boolean; title?: string },
+    options?: AcpEnsureSessionOptions,
   ): Promise<AcpEnsureSessionResult> {
     const target = this.requireActiveTarget();
     return target.ensureSession(chatKey, requestedModel, options);
   }
 
-  async promptStream(options: {
+  async promptStream(options: AcpEnsureSessionOptions & {
     chatKey: string;
     text: string;
     modelId?: string;
     abortSignal?: AbortSignal;
-    switchModel?: boolean;
-    title?: string;
     onThoughtDelta?: (text: string) => void;
     onContentDelta?: (text: string) => void;
     onUsageUpdate?: (usage: { used: number; size: number }) => void;
@@ -1648,9 +1680,10 @@ export class AcpNodeRouter implements AcpManagerLike {
       throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '未找到指定的远端节点。', 404);
     }
     const secret = this.registry.getRemoteNode(trimmed)!.secret;
+    const epoch = this.registry.getRemoteAuthEpoch(trimmed);
     const result = this.sanitizeRemoteResult(await client.testConnection(), secret);
     if (result.health && this.remoteClients.get(trimmed)?.client === client) {
-      this.registry.rememberAccount(trimmed, result.health.accountEmail, result.health.authState);
+      this.registry.rememberAccount(trimmed, result.health.accountEmail, result.health.authState, false, epoch);
     }
     return result;
   }
@@ -1685,8 +1718,9 @@ export class AcpNodeRouter implements AcpManagerLike {
       ...(validated.tlsCaPem ? { tlsCaPem: validated.tlsCaPem } : {}),
     });
     try {
+      const epoch = this.registry.getRemoteAuthEpoch(tempRecord.id);
       const result = await client.testConnection();
-      if (result.health) this.registry.rememberTest(tempRecord, result.health);
+      if (result.health && epoch === this.registry.getRemoteAuthEpoch(tempRecord.id)) this.registry.rememberTest(tempRecord, result.health);
       return result;
     } finally {
       await client.dispose().catch(() => {});
@@ -1703,7 +1737,18 @@ export class AcpNodeRouter implements AcpManagerLike {
   async reconnect(): Promise<boolean> {
     const activeRemote = this.getActiveRemoteClient();
     if (activeRemote) {
-      return activeRemote.reconnect();
+      const id = this.registry.getActiveNodeId();
+      const epoch = this.registry.getRemoteAuthEpoch(id);
+      const result = await activeRemote.reconnectWithStatus();
+      if (!result.ok || !result.reconnected) return false;
+      // Older nodes only report transport readiness.
+      const evidence = result.authState ? result :
+        await activeRemote.checkHealth(8_000).then(r => r.health).catch(() => null);
+      if (epoch !== this.registry.getRemoteAuthEpoch(id)) return true;
+      const state = evidence?.authState ?? 'unknown';
+      const nextEpoch = this.registry.bumpRemoteAuthEpoch(id);
+      this.registry.rememberAccount(id, evidence?.accountEmail, state, true, nextEpoch);
+      return true;
     }
     const local = this.resolveActiveTarget();
     if (typeof local?.reconnect === 'function') {
@@ -1717,19 +1762,23 @@ export class AcpNodeRouter implements AcpManagerLike {
   async refreshActiveRemoteQuota(): Promise<RemoteNodeQuotaRefreshResponse | null> {
     const activeRemote = this.getActiveRemoteClient();
     if (!activeRemote) return null;
-    return activeRemote.refreshOfficialQuota();
+    const id = this.registry.getActiveNodeId();
+    const epoch = this.registry.getRemoteAuthEpoch(id);
+    const result = await activeRemote.refreshOfficialQuota();
+    return epoch === this.registry.getRemoteAuthEpoch(id) ? result : null;
   }
 
-  /** 按需只读当前活跃远端节点的会话 transcript（提示词检视器使用）。 */
-  async fetchActiveRemoteTranscript(sessionId: string): Promise<RemoteTranscriptResponse | null> {
-    const activeRemote = this.getActiveRemoteClient();
-    if (!activeRemote) return null;
-    return activeRemote.fetchTranscript(sessionId);
+  /** Read the specified node without activating it. Omission selects the active remote. */
+  async fetchActiveRemoteTranscript(
+    sessionId: string,
+    nodeId?: string,
+  ): Promise<RemoteTranscriptResponse | null> {
+    const remote = nodeId ? this.getRemoteClientForNode(nodeId) : this.getActiveRemoteClient();
+    return remote ? remote.fetchTranscript(sessionId) : null;
   }
 
-  /** `AcpManagerLike.fetchTranscript` 别名：按需只读当前活跃远端节点的会话 transcript。 */
-  async fetchTranscript(sessionId: string): Promise<RemoteTranscriptResponse | null> {
-    return this.fetchActiveRemoteTranscript(sessionId);
+  async fetchTranscript(sessionId: string, nodeId?: string): Promise<RemoteTranscriptResponse | null> {
+    return this.fetchActiveRemoteTranscript(sessionId, nodeId);
   }
 
   /** 按需只读探测当前活跃远端节点的健康态与登录态。 */
@@ -1737,9 +1786,14 @@ export class AcpNodeRouter implements AcpManagerLike {
     const activeRemote = this.getActiveRemoteClient();
     if (!activeRemote) return null;
     const id = this.registry.getActiveNodeId();
+    const updatedAt = this.registry.getRemoteNode(id)?.updatedAt;
+    const authEpoch = this.registry.getRemoteAuthEpoch(id);
     const { health } = await activeRemote.checkHealth(8_000);
-    if (this.remoteClients.get(id)?.client === activeRemote) {
-      this.registry.rememberAccount(id, health.accountEmail, health.authState);
+    if (authEpoch !== this.registry.getRemoteAuthEpoch(id)) return null;
+    if (this.registry.getActiveNodeId() === id && updatedAt !== undefined &&
+      this.registry.getRemoteNode(id)?.updatedAt === updatedAt &&
+      this.remoteClients.get(id)?.client === activeRemote) {
+      this.registry.rememberAccount(id, health.accountEmail, health.authState, false, authEpoch);
     }
     return health;
   }

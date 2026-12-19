@@ -30,10 +30,6 @@ import {
   normalizeEngineModeResponse,
   normalizeOfficialQuotaSnapshot,
   formatOfficialQuotaErrorText,
-  OFFICIAL_QUOTA_ACCOUNT_NOT_ELIGIBLE,
-  OFFICIAL_QUOTA_NOT_SIGNED_IN,
-  ACP_QUOTA_NOT_ELIGIBLE_TEXT,
-  ACP_QUOTA_NOT_SIGNED_IN_TEXT,
   readTailSwipeState,
   resolveAuthStatusAuthenticated,
   normalizeAcpAutoRefreshConfig,
@@ -1328,7 +1324,7 @@ export function mountAcpStatusBar(
     /** 零可用节点时点击「待添加运行节点」或账号胶囊，直达控制台添加远端节点。 */
     onOpenAddNode?: () => void;
     /** 打开「提示词查看器」（上下文悬停卡片末尾的入口）。 */
-    onInspectPrompts?: (opts: { sessionId?: string; chatKey?: string }) => void;
+    onInspectPrompts?: (opts: { sessionId?: string; chatKey?: string; nodeId?: string }) => void;
     /** 人类手动点击状态栏额度胶囊时触发一次按需获取（绝不自动轮询）。 */
     onRefreshQuota?: () => void;
     onToggleCollapsed?: (collapsed: boolean) => void;
@@ -3025,6 +3021,17 @@ export function writeAcpModelsLocalCache(
   }
 }
 
+/** 清除浏览器 localStorage 中的模型列表缓存（登出时调用，防止旧账号模型短暂复活）。 */
+export function clearAcpModelsLocalCache(): void {
+  try {
+    const storage = (globalThis as unknown as { localStorage?: Storage })?.localStorage;
+    if (!storage || typeof storage.removeItem !== 'function') return;
+    storage.removeItem(ACP_MODELS_LOCAL_CACHE_KEY);
+  } catch {
+    // 忽略隐私模式异常。
+  }
+}
+
 /** 只读采集当前活跃 OpenAI 预设摘要（仅 id / name / contentHash，绝不修改 ST 状态）。 */
 /** 纯 JS 双 32 位 FNV-1a 哈希（对宏展开后的精确正文去重，保留空白与换行）。 */
 export function hashToolPromptExpandedContent(content: string): string {
@@ -3719,6 +3726,11 @@ export async function bootAcpMode(
     ...(initialReadiness ? { readiness: initialReadiness } : {}),
   };
   let consoleModal: ConsoleModalHandle | null = null;
+  let accountContextGeneration = 0;
+  let currentActiveNodeId = '';
+  let quotaRefreshing = false;
+  let quotaCooldownUntil = 0;
+  let lastKnownAuthenticated = false;
   const ensureBound = async (opts: { force?: boolean } = {}): Promise<boolean> => {
     if (!opts.force && bindingState === 'connected') return true;
     if (bindInFlight) return bindInFlight;
@@ -3741,12 +3753,16 @@ export async function bootAcpMode(
         }
         // #10：启动拉取 /ui/acp/status 记住最新地址，并把旧端口的 custom_url 无缝对齐。
         try {
+          const generation = accountContextGeneration;
           const status = await client.getAcpPluginStatus();
+          if (generation === accountContextGeneration && !currentActiveNodeId && status?.ok) {
+            currentActiveNodeId = status.activeNodeId?.trim() ?? '';
+          }
           rememberActiveBridgeV1Url(status?.bridgeV1Url);
           if (status?.ok && (status.pluginCommit !== undefined || status.dockerRemoteOnly !== undefined || status.updateMode !== undefined)) {
             const { pluginVersion, pluginCommit, installedVersion, installedCommit, restartRequired,
               agyVersion, agyOutdated, minRecommendedAgyVersion,
-              agyCliUpdateRequired, updateMode, activeNodeId, dockerRemoteOnly, canRestartService: statusCanRestart } = status;
+              agyCliUpdateRequired, updateMode, dockerRemoteOnly, canRestartService: statusCanRestart } = status;
             versionPatch = {
               ...versionPatch,
               pluginVersion,
@@ -3759,7 +3775,7 @@ export async function bootAcpMode(
               minRecommendedAgyVersion,
               agyCliUpdateRequired,
               updateMode,
-              activeNodeId,
+              activeNodeId: currentActiveNodeId || undefined,
               ...(typeof dockerRemoteOnly === 'boolean' ? { dockerRemoteOnly } : {}),
               ...(typeof statusCanRestart === 'boolean' ? { canRestartService: statusCanRestart } : {}),
             };
@@ -3812,25 +3828,78 @@ export async function bootAcpMode(
   let promptInspector: PromptInspectorHandle | null = null;
   /** 登录 / 重连后模型补拉的账号去重键（空串 = 尚未补拉过）。 */
   let lastAuthModelRefreshKey = '';
+  let explicitlySignedOutUi = false;
+  let modelsGeneration = 0;
+
+  function advanceAccountContext(): void {
+    accountContextGeneration++;
+    quotaCooldownUntil = 0;
+    quotaRefreshing = false;
+    statusBar?.setQuotaState(undefined, { loading: false });
+  }
+
+  function changeActiveNode(nodeId: string, name?: string): void {
+    const hadNode = Boolean(currentActiveNodeId);
+    currentActiveNodeId = nodeId;
+    advanceAccountContext();
+    lastKnownAuthenticated = false;
+    explicitlySignedOutUi = false;
+    lastAuthModelRefreshKey = '';
+    if (hadNode) {
+      modelsGeneration++;
+      displayedModels = [];
+      displayedSelectedModel = '';
+      clearAcpModelsLocalCache();
+      statusBar?.setModelUnavailable?.({ selectedModel: '', reason: '' });
+      statusBar?.setQuotaState(null, { loading: false, accountLabel: '', authenticated: false });
+    }
+    consoleModal?.updateState({
+      activeNodeId: nodeId, activeNodeType: nodeId === 'local' ? 'local' : 'remote',
+      ...(name ? { activeNodeName: name } : {}),
+      ...(hadNode ? { quota: null, accountLabel: '', authenticated: false } : {}),
+    });
+  }
 
   /**
-   * 登录成功 / 重连 ACP 成功之后的**单次**模型补拉（同一账号去重）。
-   *
-   * 红线：
-   * - 只在账号真的可用（本次回调已带回账号名）时触发，登出 / 取消绝不打请求；
-   * - 纯按需单次请求 + 同账号去重，**绝不 setInterval 轮询**；
-   * - 任何失败静默收口，绝不影响状态栏额度胶囊早已完成的账号同步。
+   * 登录成功 / 重连 ACP 成功之后的**单次**模型补拉（同一账号去重；切号或无邮箱登录同样触发）。
    */
-  async function refreshModelsAfterAuth(accountLabel: string): Promise<void> {
+  async function refreshModelsAfterAuth(
+    accountLabel: string,
+    opts?: { force?: boolean; authenticated?: boolean },
+  ): Promise<void> {
     const label = String(accountLabel ?? '').trim();
-    if (disposed || !label) return;
-    if (label === lastAuthModelRefreshKey) return;
-    lastAuthModelRefreshKey = label;
+    const force = opts?.force === true;
+    const isAuthed = opts?.authenticated === true || Boolean(label);
+    if (disposed || (!label && !(force && isAuthed))) return;
+    const dedupeKey = label || '__signed_in_unnamed__';
+    if (!force && dedupeKey === lastAuthModelRefreshKey) return;
+    lastAuthModelRefreshKey = dedupeKey;
     try {
       await refreshModels();
     } catch {
       // 模型补拉失败绝不影响登录成功的主链路。
     }
+  }
+
+  /** 显式退出登录后的前端收口：清空状态栏账号/额度/浏览器本地模型缓存，阻断在途模型回写。 */
+  function handleAuthLoggedOutUi(): void {
+    advanceAccountContext();
+    lastKnownAuthenticated = false;
+    explicitlySignedOutUi = true;
+    modelsGeneration += 1;
+    lastAuthModelRefreshKey = '';
+    displayedModels = [];
+    clearAcpModelsLocalCache();
+    statusBar?.setAccountLabel('', false);
+    statusBar?.setQuotaState(null, {
+      loading: false,
+      accountLabel: '',
+      authenticated: false,
+    });
+    statusBar?.setModelUnavailable?.({
+      selectedModel: displayedSelectedModel,
+      reason: '',
+    });
   }
   /**
    * 从控制台「调用明细」跳进提示词查看器时要恢复的 Tab。
@@ -3857,6 +3926,10 @@ export async function bootAcpMode(
     });
     consoleModal = createConsoleModal({
       ...versionPatch,
+      ...(currentActiveNodeId ? {
+        activeNodeId: currentActiveNodeId,
+        activeNodeType: currentActiveNodeId === 'local' ? 'local' : 'remote',
+      } : {}),
       noAvailableNodes,
       document: doc,
       client: client as unknown as ConsoleModalClient,
@@ -3886,24 +3959,68 @@ export async function bootAcpMode(
         restoreConsoleTabOnInspectorClose = 'details';
         consoleModal?.close();
         void promptInspector.open({
+          ...(opts?.nodeId ? { nodeId: opts.nodeId } : {}),
           ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
           ...(opts?.chatKey ? { chatKey: opts.chatKey } : {}),
         });
       },
-      // 网页登录 / 账号刷新 / 重连 ACP 成功之后：状态栏额度胶囊 tooltip 立即同步账号。
+      onQuotaRefreshed: (opts) => {
+        statusBar?.setQuotaState(opts.quota, {
+          loading: false,
+          accountLabel: opts.accountLabel,
+          authenticated: opts.authenticated,
+        });
+        maybeSelfHealModelsAfterQuota(opts);
+      },
+      // 网页登录 / 账号刷新 / 重连 ACP / 退出登录之后：状态栏与模型缓存立即同步。
       onAccountLabelChange: (opts) => {
+        if (opts.reason === 'logout') {
+          handleAuthLoggedOutUi();
+          return;
+        }
+        if (opts.reason === 'login' || opts.reason === 'reconnect') advanceAccountContext();
+        if (opts.authenticated === true || opts.accountLabel) {
+          lastKnownAuthenticated = true;
+          explicitlySignedOutUi = false;
+        }
         statusBar?.setAccountLabel(opts.accountLabel, opts.authenticated);
-        if (opts.quota) statusBar?.setQuotaState(opts.quota, { loading: false });
+        if (opts.quota === null) {
+          statusBar?.setQuotaState(null, {
+            loading: false,
+            accountLabel: opts.accountLabel,
+            authenticated: opts.authenticated,
+          });
+        } else if (opts.quota) {
+          statusBar?.setQuotaState(opts.quota, { loading: false });
+        }
+        const forceRefresh = opts.reason === 'login' || opts.reason === 'reconnect';
+        if (forceRefresh) {
+          modelsGeneration += 1;
+          displayedModels = [];
+          clearAcpModelsLocalCache();
+        }
         // 刚完成登录 / 重连后模型列表通常才真正可用：按需补拉一次，
         // 让下拉框立刻从「暂不可用」恢复成真实模型（依旧零轮询）。
-        void refreshModelsAfterAuth(opts.accountLabel);
+        // Passive account updates from quota responses use onQuotaRefreshed.
+        if (forceRefresh || opts.reason === 'refresh') {
+          void refreshModelsAfterAuth(opts.accountLabel, {
+            force: forceRefresh,
+            authenticated: opts.authenticated,
+          });
+        }
         // #1：网页登录成功 / 手动重连 ACP 成功后，顺手补一次静默自动连接。
         // 红线不变：只有 custom_url 仍指向本插件且尚未绿灯时才会真正点击。
-        void ensureBridgeApiConnected(false);
+        if (opts.authenticated !== false) {
+          void ensureBridgeApiConnected(false);
+        }
+      },
+      onAuthLogout: () => {
+        handleAuthLoggedOutUi();
       },
       // 阶段 2：用户在控制台显式点击「保存并启用」或手动切换启用节点后，
       // 清除零节点空态并在此前尚未绑定桥接时自动触发 ensureBound() 完成酒馆 API 绑定。
-      onNodeActivated: async () => {
+      onNodeActivated: async (nodeId) => {
+        changeActiveNode(nodeId);
         noAvailableNodes = false;
         deferredBindForNodeSetup = false;
         if (versionPatch.readiness) {
@@ -3930,9 +4047,13 @@ export async function bootAcpMode(
     });
   }
 
+  let extensionMenu: ExtensionMenuHandle | null = null;
   let statusBar: AcpStatusBarHandle | null = null;
   if (doc) {
     statusBar = mountAcpStatusBar(doc, {
+      onToggleCollapsed: (collapsed) => {
+        extensionMenu?.setStatusBarCollapsed(collapsed);
+      },
       onSelectModel: (modelId) => {
         void onSelectAcpModel(modelId);
       },
@@ -3971,6 +4092,7 @@ export async function bootAcpMode(
         const sessionId = String(opts?.sessionId ?? '').trim() || inspectorSessionId;
         const chatKey = String(opts?.chatKey ?? '').trim() || inspectorChatKey;
         void promptInspector.open({
+          ...(opts?.nodeId ? { nodeId: opts.nodeId } : {}),
           ...(sessionId ? { sessionId } : {}),
           ...(chatKey ? { chatKey } : {}),
         });
@@ -4026,9 +4148,15 @@ export async function bootAcpMode(
     }
   };
 
-  const extensionMenu: ExtensionMenuHandle | null = doc
+  extensionMenu = doc
     ? mountExtensionMenu({
         document: doc,
+        statusBarCollapsed: statusBar?.root.dataset.collapsed === 'true',
+        onToggleStatusBar: (nextCollapsed) => {
+          if (isPaused || !statusBar) return;
+          statusBar.setCollapsed(nextCollapsed);
+          if (!nextCollapsed) statusBar.ensureMounted();
+        },
         ...(win ? { toast } : {}),
         fetchHealthInfo: () => client.fetchHealthInfo(),
         onPause: async (): Promise<boolean> => {
@@ -4096,6 +4224,7 @@ export async function bootAcpMode(
         },
       })
     : null;
+  extensionMenu?.setStatusBarCollapsed(statusBar?.root.dataset.collapsed === 'true');
 
   /**
    * 宿主后到补挂：一次性 DOM 观察器（**零 setInterval 轮询**）。
@@ -4608,9 +4737,13 @@ export async function bootAcpMode(
     });
   }
 
-  const onStatusPayload = (payload: unknown): void => {
+  const onStatusPayload = (payload: unknown, hello = false): void => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
     const raw = payload as Record<string, unknown>;
+    const nodeId = typeof raw.activeNodeId === 'string' ? raw.activeNodeId.trim() : '';
+    if (nodeId && nodeId !== currentActiveNodeId) {
+      changeActiveNode(nodeId, typeof raw.activeNodeName === 'string' ? raw.activeNodeName.trim() : '');
+    }
     if (typeof raw.acpConnected === 'boolean') connected = raw.acpConnected;
     // 服务端下发的实际字段是 `busy`（见 ACP 状态载荷构造器）；`generating` 是
     // 旧口径的兼容字段。优先读 `busy`，否则状态胶囊永远切不到「ACP 生成中」。
@@ -4726,18 +4859,30 @@ export async function bootAcpMode(
     // #8 / W8 项 2：HELLO / STATUS_UPDATE 携带的**纯内存**账号快照。
     // 首屏不必等 `GET /ui/acp/usage` 落地，额度胶囊 tooltip 首行即可正确渲染；
     // 与控制台账号行共用同一条判定规则，保证两处文案逐字一致。
-    if ('accountLabel' in raw || 'authenticated' in raw) {
+    if ('accountLabel' in raw || 'authenticated' in raw || 'authState' in raw) {
       const label = typeof raw.accountLabel === 'string' ? raw.accountLabel.trim() : '';
-      const isAuthed = resolveAuthStatusAuthenticated({
-        authenticated: typeof raw.authenticated === 'boolean' ? raw.authenticated : undefined,
-        accountLabel: label,
-        quota:
-          'officialQuota' in raw && raw.officialQuota
-            ? normalizeOfficialQuotaSnapshot(raw.officialQuota)
-            : null,
-      });
-      statusBar?.setAccountLabel(label, isAuthed);
-      consoleModal?.updateState({ accountLabel: label, authenticated: isAuthed });
+      const isAuthed = raw.authState === undefined
+        ? resolveAuthStatusAuthenticated({
+            authenticated: typeof raw.authenticated === 'boolean' ? raw.authenticated : undefined,
+            accountLabel: label,
+            quota: raw.officialQuota ? normalizeOfficialQuotaSnapshot(raw.officialQuota) : null,
+          })
+        : raw.authState === 'authenticated';
+      const signedOut = raw.authState === 'unauthenticated' ||
+        (raw.authState === undefined && raw.authenticated === false && !label && lastKnownAuthenticated);
+      if (signedOut) {
+        handleAuthLoggedOutUi();
+        consoleModal?.updateState({ accountLabel: '', authenticated: false, quota: null });
+      } else if (raw.authState === 'unknown') {
+        lastKnownAuthenticated = false;
+      } else {
+        const needsModels = isAuthed && !lastKnownAuthenticated && displayedModels.length === 0;
+        lastKnownAuthenticated = isAuthed;
+        if (isAuthed) explicitlySignedOutUi = false;
+        statusBar?.setAccountLabel(label, isAuthed);
+        consoleModal?.updateState({ accountLabel: label, authenticated: isAuthed });
+        if (needsModels && !hello) void refreshModels();
+      }
       if (typeof raw.accountCooldownRemainingSec === 'number') {
         consoleModal?.updateState({
           accountRefreshCooldownSec: Math.max(0, Math.trunc(raw.accountCooldownRemainingSec)),
@@ -4773,9 +4918,9 @@ export async function bootAcpMode(
     if (sawHello) consoleModal?.notifyServiceRestarted();
     sawHello = true;
     sawConnection = true;
-    onStatusPayload(payload);
+    onStatusPayload(payload, true);
     paintStatus();
-    void refreshModels();
+    if (!explicitlySignedOutUi) void refreshModels();
   });
 
   /**
@@ -4860,9 +5005,10 @@ export async function bootAcpMode(
    * 若列表内容与当前展示完全一致则静默不打扰；确有增删改时刷新下拉框并弹出短暂提示。
    */
   const offModelsUpdated = client.on('MODELS_UPDATED', (payload: unknown) => {
-    if (disposed) return;
+    if (disposed || explicitlySignedOutUi) return;
     const event = normalizeModelsUpdatedEvent(payload);
     if (event.models.length === 0) return;
+    modelsGeneration += 1;
     applyFetchedModels(event.models, event.selectedModel || displayedSelectedModel, {
       notifyIfChanged: true,
     });
@@ -4926,9 +5072,18 @@ export async function bootAcpMode(
   }
 
   /* ---------------- 5) 状态栏交互实现 ---------------- */
-  let quotaRefreshing = false;
-  /** 官方额度刷新的本地冷却截止时间戳（只做点击拦截，绝不常驻倒计时）。 */
-  let quotaCooldownUntil = 0;
+  function maybeSelfHealModelsAfterQuota(opts: {
+    ok: boolean;
+    refreshed: boolean;
+    cooldown: boolean;
+    quota?: OfficialQuotaSnapshot | null;
+    authenticated?: boolean;
+  }): void {
+    if (disposed || explicitlySignedOutUi || displayedModels.length > 0) return;
+    if (opts.ok === true && opts.refreshed === true && opts.cooldown !== true && opts.quota?.available === true) {
+      void refreshModels();
+    }
+  }
 
   async function onRefreshOfficialQuota(): Promise<void> {
     if (quotaRefreshing || disposed) return;
@@ -4937,15 +5092,20 @@ export async function bootAcpMode(
       toast(ACP_QUOTA_COOLDOWN_HINT_TEXT);
       return;
     }
+    const reqGen = accountContextGeneration;
+    const reqNodeId = currentActiveNodeId;
     quotaRefreshing = true;
     statusBar?.setQuotaState(undefined, { loading: true });
     try {
       const res = await client.refreshAcpQuota();
-      if (disposed) return;
+      if (disposed || reqGen !== accountContextGeneration || reqNodeId !== currentActiveNodeId ||
+        (res.activeNodeId && currentActiveNodeId && res.activeNodeId !== currentActiveNodeId)) return;
+      maybeSelfHealModelsAfterQuota(res);
       // 刷新额度同时带回当前登录账号：额度胶囊 tooltip 与控制台额度卡片一起更新。
       const label = typeof res.accountLabel === 'string' ? res.accountLabel.trim() : '';
       const authenticated =
         typeof res.authenticated === 'boolean' ? res.authenticated : Boolean(label);
+      if (authenticated) lastKnownAuthenticated = true;
       const accountCooldown = Math.max(
         0,
         Math.trunc(Number(res.accountCooldownRemainingSec) || 0),
@@ -4974,18 +5134,7 @@ export async function bootAcpMode(
       }
       if (!res.ok) {
         const code = res.quota?.error || '';
-        // #4：账号资格类错误码必须给出可执行的清晰文案（其余代码保持既有文案）。
-        const reason =
-          code === OFFICIAL_QUOTA_ACCOUNT_NOT_ELIGIBLE
-            ? ACP_QUOTA_NOT_ELIGIBLE_TEXT
-            : code === OFFICIAL_QUOTA_NOT_SIGNED_IN
-              ? ACP_QUOTA_NOT_SIGNED_IN_TEXT
-              : code === 'OFFICIAL_QUOTA_TIMEOUT'
-                ? '获取官方额度超时，请稍后重试'
-                : code === 'OFFICIAL_QUOTA_UNAVAILABLE' || code === 'ENOENT'
-                  ? '未找到 agy CLI，请确认已安装'
-                  : '获取官方剩余额度失败，请稍后重试';
-        toast(reason);
+        toast(code ? formatOfficialQuotaErrorText(code) : '获取官方剩余额度失败，请稍后重试');
       } else if (res.cooldown) {
         // 本地未记录冷却但服务端拦截：同步本地截止时间并给出同一条短提示。
         if (Date.now() >= quotaCooldownUntil) {
@@ -4994,13 +5143,15 @@ export async function bootAcpMode(
         toast(ACP_QUOTA_COOLDOWN_HINT_TEXT);
       }
     } catch {
-      if (!disposed) {
+      if (!disposed && reqGen === accountContextGeneration) {
         statusBar?.setQuotaState(undefined, { loading: false });
         toast('获取官方剩余额度失败，请稍后重试');
       }
     } finally {
-      quotaRefreshing = false;
-      if (!disposed) statusBar?.setQuotaState(undefined, { loading: false });
+      if (!disposed && reqGen === accountContextGeneration) {
+        quotaRefreshing = false;
+        statusBar?.setQuotaState(undefined, { loading: false });
+      }
     }
   }
 
@@ -5025,15 +5176,19 @@ export async function bootAcpMode(
    */
   async function syncFirstPaintAccount(): Promise<void> {
     if (disposed) return;
+    const reqGen = accountContextGeneration;
     let response: AcpUsageDashboardResponse;
     try {
       response = await client.getAcpUsageDashboard('today');
     } catch {
       return;
     }
-    if (disposed) return;
+    if (disposed || reqGen !== accountContextGeneration ||
+      (response.activeNodeId && currentActiveNodeId && response.activeNodeId !== currentActiveNodeId)) return;
+    if (response.activeNodeId && !currentActiveNodeId) changeActiveNode(response.activeNodeId);
     const label = String(response.accountLabel ?? '').trim();
     const authenticated = resolveAuthStatusAuthenticated(response);
+    if (authenticated) lastKnownAuthenticated = true;
     // 账号与额度必须同源落地：状态栏 tooltip 首行与「额度双环」都来自同一次响应，
     // 这样「不点刷新额度」时首屏 tooltip 就与控制台 100% 一致。
     if (response.quota) {
@@ -5073,8 +5228,10 @@ export async function bootAcpMode(
   }
 
   async function refreshModels(): Promise<void> {
-    // 正常进入且尚未拿到本次响应前：若浏览器本地有上次缓存，先立即渲染供用户正常查看与选型。
-    if (displayedModels.length === 0) {
+    // 较早的冷启动空列表不能覆盖认证确认后的补拉结果。
+    const requestGeneration = ++modelsGeneration;
+    // 正常进入且尚未拿到本次响应前：若浏览器本地有上次缓存（且未显式退出登录），先立即渲染。
+    if (!explicitlySignedOutUi && displayedModels.length === 0) {
       const localCached = readAcpModelsLocalCache();
       if (localCached && localCached.models.length > 0) {
         displayedModels = localCached.models.map((item) => ({ id: item.id, label: item.label }));
@@ -5087,12 +5244,12 @@ export async function bootAcpMode(
       res = await client.listModels();
     } catch {
       // 极端情况下 client 自身抛错：无缓存时退出加载态；已有缓存时保留可用列表。
-      if (!disposed && displayedModels.length === 0) {
+      if (!disposed && requestGeneration === modelsGeneration && displayedModels.length === 0) {
         statusBar?.setModelUnavailable?.({});
       }
       return;
     }
-    if (disposed) return;
+    if (disposed || requestGeneration !== modelsGeneration || explicitlySignedOutUi) return;
     const models = res?.models ?? [];
     if (res?.available === true && models.length > 0) {
       applyFetchedModels(models, res?.selectedModel ?? '', { notifyIfChanged: true });

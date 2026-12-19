@@ -218,6 +218,8 @@ export type AcpUsagePeriod = 'today' | '7d' | '30d' | 'all';
 /** 单轮 ACP 调用脱敏账本记录（严禁含正文、提示词、密钥或令牌）。 */
 export interface AcpUsageLedgerRecord {
   id: number;
+  /** 所属会话内的步序（按同一 ACP 会话从 1 开始计数，仅视图层下发，旧服务端缺省）。 */
+  stepNumber?: number;
   ts: number;
   modelId: string;
   shortSessionId: string;
@@ -347,6 +349,7 @@ export interface AcpUsageDashboardResponse {
 
 /** `POST /ui/acp/quota/refresh` 响应体。 */
 export interface AcpQuotaRefreshResponse {
+  authenticated?: boolean;
   ok: boolean;
   refreshed: boolean;
   cooldown: boolean;

@@ -54,6 +54,9 @@ export const EXT_MENU_PAUSE_TEXT = '暂停桥接';
 export const EXT_MENU_RESUME_TEXT = '开启桥接';
 /** 「打开控制台」按钮文案。 */
 export const EXT_MENU_CONSOLE_TEXT = '打开控制台';
+export const EXT_MENU_EXPAND_STATUSBAR_TEXT = '展开状态栏';
+export const EXT_MENU_COLLAPSE_STATUSBAR_TEXT = '收起状态栏';
+export const EXT_MENU_STATUSBAR_PAUSED_TOOLTIP = '桥接已暂停，请先点击开启桥接';
 /** 「检查更新」按钮文案。 */
 export const EXT_MENU_CHECK_TEXT = '检查更新';
 /** 「准备卸载」按钮文案。 */
@@ -235,6 +238,8 @@ export interface MountExtensionMenuOptions {
   onResume?: () => Promise<boolean | void> | boolean | void;
   /** 打开既有「用量与控制台」弹窗（暂停 / 收起状态下同样可用）。 */
   onOpenConsole?: () => void;
+  statusBarCollapsed?: boolean;
+  onToggleStatusBar?: (nextCollapsed: boolean) => void;
   /** 恢复原 API + 停后端 + 隐藏状态栏；可顺带返回最新健康快照。 */
   onPrepareUninstall?: () =>
     | Promise<PrepareUninstallResult>
@@ -261,6 +266,8 @@ export interface ExtensionMenuHandle {
   setPaused: (paused: boolean) => void;
   /** 当前是否处于暂停态。 */
   isPaused: () => boolean;
+  setStatusBarCollapsed: (collapsed: boolean) => void;
+  isStatusBarCollapsed: () => boolean;
   /** 「准备卸载」是否处于二次确认武装态。 */
   isUninstallArmed: () => boolean;
   /** 卸载：清掉全部定时器并移除自建节点。 */
@@ -300,6 +307,8 @@ export function mountExtensionMenu(
       getHealth: () => null,
       setPaused: () => {},
       isPaused: () => false,
+      setStatusBarCollapsed: () => {},
+      isStatusBarCollapsed: () => false,
       isUninstallArmed: () => false,
       destroy: () => {},
     };
@@ -315,6 +324,7 @@ export function mountExtensionMenu(
   /* ---------------- 本地状态 ---------------- */
   let health: BridgeHealthInfo | null = options.health ?? null;
   let paused = health?.paused === true;
+  let statusBarCollapsed = options.statusBarCollapsed === true;
   let checkKind: ExtMenuCheckKind = 'idle';
   let uninstallArmed = false;
   let uninstallPrepared = false;
@@ -424,6 +434,9 @@ export function mountExtensionMenu(
     'agy-ext-menu-btn agy-ext-menu-console-btn',
     EXT_MENU_CONSOLE_TEXT,
   );
+  const statusBarButton = typeof options.onToggleStatusBar === 'function'
+    ? createButton(doc, 'agy-ext-menu-btn agy-ext-menu-statusbar-btn', EXT_MENU_COLLAPSE_STATUSBAR_TEXT)
+    : null;
   const checkButton = createButton(
     doc,
     'agy-ext-menu-btn agy-ext-menu-check-btn',
@@ -434,7 +447,9 @@ export function mountExtensionMenu(
     'agy-ext-menu-btn agy-ext-menu-uninstall-btn',
     EXT_MENU_UNINSTALL_TEXT,
   );
-  actions.append(toggleButton, consoleButton, checkButton, uninstallButton);
+  actions.append(toggleButton, consoleButton);
+  if (statusBarButton) actions.append(statusBarButton);
+  actions.append(checkButton, uninstallButton);
 
   /* ---------------- 结果区（检查更新） ---------------- */
   const result = createNode(doc, 'div', 'agy-ext-menu-result');
@@ -538,6 +553,17 @@ export function mountExtensionMenu(
       : '暂停桥接：停止后端 ACP 子进程并恢复酒馆原 API';
     toggleButton.dataset.paused = paused ? 'true' : 'false';
     toggleButton.disabled = busy;
+
+    if (statusBarButton) {
+      statusBarButton.textContent = statusBarCollapsed
+        ? EXT_MENU_EXPAND_STATUSBAR_TEXT
+        : EXT_MENU_COLLAPSE_STATUSBAR_TEXT;
+      statusBarButton.dataset.collapsed = statusBarCollapsed ? 'true' : 'false';
+      statusBarButton.disabled = paused || busy;
+      const tip = paused ? EXT_MENU_STATUSBAR_PAUSED_TOOLTIP : statusBarButton.textContent;
+      statusBarButton.title = tip;
+      statusBarButton.setAttribute('aria-label', tip);
+    }
 
     warn.hidden = !versionsMismatch();
   };
@@ -670,11 +696,22 @@ export function mountExtensionMenu(
     }
   });
 
+  if (statusBarButton) {
+    attach(statusBarButton as unknown as EventTargetLike, 'click', () => {
+      if (destroyed || paused || busy) return;
+      const nextCollapsed = !statusBarCollapsed;
+      options.onToggleStatusBar?.(nextCollapsed);
+      statusBarCollapsed = nextCollapsed;
+      renderState();
+    });
+  }
+
   /* ---------------- 检查更新（只由人类点击触发） ---------------- */
   attach(checkButton as unknown as EventTargetLike, 'click', () => {
     if (busy || destroyed) return;
     void (async () => {
       busy = true;
+      renderState();
       checkButton.disabled = true;
       checkButton.dataset.busy = 'true';
       try {
@@ -721,6 +758,7 @@ export function mountExtensionMenu(
     disarmUninstall();
     void (async () => {
       busy = true;
+      renderState();
       uninstallButton.disabled = true;
       uninstallButton.textContent = EXT_MENU_UNINSTALL_BUSY_TEXT;
       try {
@@ -750,6 +788,7 @@ export function mountExtensionMenu(
         options.toast?.(EXT_MENU_UNINSTALL_FAILED_TEXT);
       } finally {
         busy = false;
+        if (!destroyed) renderState();
       }
     })();
   });
@@ -816,6 +855,12 @@ export function mountExtensionMenu(
       renderState();
     },
     isPaused: (): boolean => paused,
+    setStatusBarCollapsed: (collapsed: boolean): void => {
+      if (destroyed) return;
+      statusBarCollapsed = collapsed;
+      renderState();
+    },
+    isStatusBarCollapsed: (): boolean => statusBarCollapsed,
     isUninstallArmed: (): boolean => uninstallArmed,
     destroy: (): void => {
       destroyed = true;

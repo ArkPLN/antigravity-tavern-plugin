@@ -32,6 +32,13 @@ export {
 } from './acp-client.js';
 export {
   ACP_AGENTS_DIR_NAME,
+  ACP_AGENTS_SUBDIR_NAME,
+  ACP_NARRATIVE_AGENT_NAME,
+  ACP_NARRATIVE_AGENT_FILE_NAME,
+  buildNarrativeAgentMarkdown,
+  getWorkspaceNarrativeAgentPath,
+  syncWorkspaceNarrativeAgent,
+  withNarrativeAgentLock,
   ACP_AGENTS_MD_FILE_NAME,
   ACP_AGENTS_MD_MAX_BYTES,
   ACP_DENY_TOOLS_SCRIPT_NAME,

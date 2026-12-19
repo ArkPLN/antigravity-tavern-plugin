@@ -262,6 +262,8 @@ export interface RemoteTurnCancelResponse {
 }
 
 export interface RemoteReconnectResponse {
+  authState?: RemoteNodeAuthState;
+  accountEmail?: string;
   ok: boolean;
   reconnected: boolean;
   connectionEpoch: number;

@@ -35,13 +35,15 @@ export const ACP_USER_INPUT_HARD_LIMIT_BYTES = 192_000;
 /**
  * 单片的精确 UTF-8 字节安全上限。
  *
- * 距 {@link ACP_USER_INPUT_HARD_LIMIT_BYTES} 预留 12,000 B 缓冲：即便底层在
- * 计数口径上存在细微偏差（换行归一化、BOM、包装层追加），也绝不会真的触到
- * 192,000 B 硬线。
+ * 实测依据（本机 `agy 1.6.1` `session/prompt` 逐字节边界探测）：
+ * - 底层 {@link ACP_USER_INPUT_HARD_LIMIT_BYTES} 硬截断上限为精确 `192,000 B`（约 `187.5 KB`）；
+ * - `agy` 包装外壳约 `416 B`（后续轮约 `140 B`），全平台零 CRLF 膨胀，Remote Node 零追加；
+ * - 取 `188,000 B`（约 `183.6 KiB`）距硬线预留 `4,000 B`（约实测外壳开销的 9.6 倍），
+ *   减少 176～183 KiB 正常输入被提前拆片的同时，为跨端与小版本升级保留充足安全余量。
  */
-export const ACP_USER_INPUT_SAFE_CHUNK_BYTES = 180_000;
+export const ACP_USER_INPUT_SAFE_CHUNK_BYTES = 188_000;
 
-/** 安全分片数上限：6 片 ≈ 1.08 MB。 */
+/** 安全分片数上限：6 片 ≈ 1.13 MB。 */
 export const ACP_USER_INPUT_MAX_CHUNKS = 6;
 
 /** 上下文窗口硬占用比例：估算总量超过窗口的 85% 即拒绝发送。 */
@@ -295,6 +297,10 @@ function splitByCodePoints(text: string, budget: number): string[] {
   return out;
 }
 
+function appendAll(target: string[], items: readonly string[]): void {
+  for (const item of items) target.push(item);
+}
+
 /**
  * 把单个超大块按第 2 / 3 / 4 级逐级细化到 `budget` bytes 以内。
  *
@@ -317,7 +323,7 @@ function splitOversized(text: string, budget: number, startLevel = 0): string[] 
           out.push(part);
         } else {
           // 同一级切完仍超限：继续下一级，绝不在本级硬切字节。
-          out.push(...splitOversized(part, budget, level + 1));
+          appendAll(out, splitOversized(part, budget, level + 1));
         }
       }
       return out;
@@ -337,10 +343,10 @@ function splitLevelOne(text: string): string[] {
   for (const section of splitKeepSeparators(text, SECTION_HEADING_RE)) {
     const entries = splitKeepSeparators(section, DIALOGUE_ENTRY_RE);
     if (entries.length > 1) {
-      atoms.push(...entries);
+      appendAll(atoms, entries);
       continue;
     }
-    atoms.push(...splitKeepSeparators(section, PARAGRAPH_RE));
+    appendAll(atoms, splitKeepSeparators(section, PARAGRAPH_RE));
   }
   return atoms;
 }
@@ -352,7 +358,7 @@ function buildAtoms(text: string, budget: number): string[] {
     if (utf8Bytes(atom) <= budget) {
       out.push(atom);
     } else {
-      out.push(...splitOversized(atom, budget, 0));
+      appendAll(out, splitOversized(atom, budget, 0));
     }
   }
   return out;
@@ -395,13 +401,21 @@ function packAtoms(atoms: readonly string[], budget: number): string[] {
  * ------------------------------------------------------------------ */
 
 function buildChunkedNoticeMessage(input: {
-  totalKb: number;
+  totalBytes: number;
+  maxChunkBytes: number;
   chunkCount: number;
 }): string {
+  const safeLimitKb = Math.floor(input.maxChunkBytes / 1024);
+  const hardLimitKb = Math.floor(ACP_USER_INPUT_HARD_LIMIT_BYTES / 1024);
+  const displayTotalKb = Math.max(0, Math.ceil(Math.max(0, input.totalBytes) / 1024));
   return (
     '本轮输入共 ' +
-    String(input.totalKb) +
-    ' KB，超过底层单轮 192 KB 限制，已按语义边界自动分 ' +
+    String(displayTotalKb) +
+    ' KB，超过单轮安全上限 ' +
+    String(safeLimitKb) +
+    ' KB（底层硬限约 ' +
+    String(hardLimitKb) +
+    ' KB，需预留协议包装空间），已按语义边界自动分 ' +
     String(input.chunkCount) +
     ' 片送入以防止规则被截断；超大输入分片会略微增加首字等待，且可能影响正文生成质量，建议适度控制单次输入体积。'
   );
@@ -563,7 +577,11 @@ export function planAcpPromptChunks(
     estimatedTokens,
     chunkCount: total,
     chunks,
-    noticeMessage: buildChunkedNoticeMessage({ totalKb, chunkCount: total }),
+    noticeMessage: buildChunkedNoticeMessage({
+      totalBytes,
+      maxChunkBytes,
+      chunkCount: total,
+    }),
   };
 }
 

@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline, { type Interface as ReadlineInterface } from 'node:readline';
+import { ACP_NARRATIVE_AGENT_NAME } from './workspace-guard.js';
 import {
   AcpProtocolError,
   createDefaultAcpLogger,
@@ -292,6 +293,9 @@ export interface AcpClientKillOptions {
   killProcessTree?: (pid: number) => void;
 }
 
+const UNSUPPORTED_AGENT_FLAG =
+  /(?:(?:unknown|unsupported|unrecognized)\s+(?:flag|option|argument)s?[:\s]+['"]?--agent|flag\s+provided\s+but\s+not\s+defined:\s*-*agent)(?=$|[\s'",.:=])/i;
+
 /** 普通 RPC 默认超时（毫秒）。 */
 export const DEFAULT_ACP_REQUEST_TIMEOUT_MS = 60_000;
 
@@ -491,6 +495,7 @@ export class AcpClient {
   private readonly spawnedChildren = new WeakSet<object>();
 
   private child: ChildProcessWithoutNullStreams | null = null;
+  private disableAgentArgFallback = false;
   private stdoutReader: ReadlineInterface | null = null;
   private connectingPromise: Promise<void> | null = null;
   private initialized = false;
@@ -503,7 +508,10 @@ export class AcpClient {
   private defaultKillProcessTree: ((pid: number) => void) | null = null;
 
   constructor(options: (AcpClientOptions & AcpClientKillOptions) = {}) {
-    this.options = options ?? {};
+    const command = options?.command;
+    this.options = command && /[\\/]/.test(command) && !path.isAbsolute(command)
+      ? { ...options, command: path.resolve(command) }
+      : options ?? {};
     this.logger = typeof this.options.logger === 'function'
       ? this.options.logger
       : createDefaultAcpLogger();
@@ -549,15 +557,15 @@ export class AcpClient {
       typeof this.options.appDataDir === 'string' ? this.options.appDataDir.trim() : '';
     const appDataDir =
       explicitAppDataDir !== '' ? explicitAppDataDir : resolveDefaultAcpAppDataDirName();
-    const args =
-      Array.isArray(this.options.args) && this.options.args.length > 0
-        ? this.options.args.map((item) => String(item))
-        : [
-            'acp',
-            '--stdio',
-            '--app-data-dir',
-            appDataDir,
-          ];
+    const customArgs = this.options.args;
+    const agentName = this.options.agentName === undefined
+      ? ACP_NARRATIVE_AGENT_NAME
+      : this.options.agentName?.trim();
+    const useAgent = !customArgs?.length && !this.disableAgentArgFallback && !!agentName;
+    const args = customArgs?.length
+      ? customArgs.map((item) => String(item))
+      : ['acp', '--stdio', '--app-data-dir', appDataDir];
+    if (useAgent) args.push('--agent', agentName);
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (typeof value === 'string') env[key] = value;
@@ -597,6 +605,16 @@ export class AcpClient {
     this.spawnedChildren.add(child);
     this.child = child;
     this.attachChild(child);
+    // 仅握手期间保留跨分片匹配所需的短尾，绝不记录原文。
+    let stderrTail = '';
+    let unsupported = false;
+    const inspectStartup = (chunk: string): void => {
+      const diagnostic = stderrTail + chunk;
+      // 分片边界可能截断 --agent-host 等其他参数，待下一个字符或 EOF 再确认。
+      unsupported ||= UNSUPPORTED_AGENT_FLAG.test(diagnostic + '_');
+      stderrTail = diagnostic.slice(-256);
+    };
+    if (useAgent) child.stderr.on('data', inspectStartup);
 
     await new Promise<void>((resolve, reject) => {
       const onSpawn = (): void => {
@@ -621,6 +639,30 @@ export class AcpClient {
         : new AcpProtocolError('ACP 子进程启动失败', 'ACP_SPAWN_FAILED');
     });
 
+    try {
+      await this.initializeChild();
+    } catch (error) {
+      const code = error instanceof AcpProtocolError ? error.code : '';
+      const flagRejected = code === 'ACP_UNSUPPORTED_AGENT_FLAG' ||
+        (code === ACP_ERROR_PROCESS_EXITED && child.exitCode !== null &&
+          (unsupported || UNSUPPORTED_AGENT_FLAG.test(stderrTail)));
+      if (!useAgent || !flagRejected || this.disposed || this.disableAgentArgFallback) {
+        throw error;
+      }
+      if (this.child === child) this.teardown('unsupported-agent-flag');
+      this.disableAgentArgFallback = true;
+      this.log('warn', 'ACP CLI 不支持 --agent，移除此参数后重试一次');
+      return this.connect();
+    } finally {
+      child.stderr.removeListener('data', inspectStartup);
+    }
+
+    this.initialized = true;
+    this.connectionEpoch += 1;
+    this.log('info', 'ACP 子进程已就绪 epoch=' + String(this.connectionEpoch));
+  }
+
+  private async initializeChild(): Promise<void> {
     await this.sendRequest(
       'initialize',
       {
@@ -634,10 +676,6 @@ export class AcpClient {
       normalizeTimeoutMs(this.options.requestTimeoutMs, DEFAULT_ACP_REQUEST_TIMEOUT_MS),
       'initialize',
     );
-
-    this.initialized = true;
-    this.connectionEpoch += 1;
-    this.log('info', 'ACP 子进程已就绪 epoch=' + String(this.connectionEpoch));
   }
 
   private attachChild(child: ChildProcessWithoutNullStreams): void {
@@ -675,6 +713,10 @@ export class AcpClient {
       this.log('warn', 'ACP reader 异常 code=' + describeErrorCode(error));
     });
     child.on('exit', (code, signal) => {
+      // 握手失败时等 close，确保已读完 CLI 的 stderr 诊断。
+      if (this.initialized) this.handleChildExit(child, code, signal);
+    });
+    child.on('close', (code, signal) => {
       this.handleChildExit(child, code, signal);
     });
   }
@@ -803,6 +845,12 @@ export class AcpClient {
       // JSON-RPC 码 + 固定安全描述」构造消息；`rpcCode` / `upstreamCode`
       // 两个结构性字段照旧保留，供上层 `classifyAcpError` 精确分类。
       const upstreamCode = extractSanitizedUpstreamCode(error);
+      if (entry.method === 'initialize' && error && typeof error === 'object' &&
+          'message' in error && typeof error.message === 'string' &&
+          UNSUPPORTED_AGENT_FLAG.test(error.message)) {
+        entry.reject(new AcpProtocolError('ACP CLI 不支持 --agent', 'ACP_UNSUPPORTED_AGENT_FLAG'));
+        return;
+      }
       const codeTag = Number.isFinite(code) ? String(code) : 'UNKNOWN';
       const message =
         'ACP JSON-RPC 错误 (' + (upstreamCode || codeTag) + ') · ' + entry.method;

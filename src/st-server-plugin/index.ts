@@ -20,7 +20,7 @@ import {
   checkRemoteRepoLatest, detectUpdateMode, getUpdateState, normalizeRuntimePlatform,
   probeAgyVersion, readBuildMeta, runAgyCliUpgrade, runLocalPluginUpdate, scheduleSelfRestart, UpdateError,
 } from '../shared/update-core.js';
-import type { SystemUpdateStatusResponse } from '../shared/remote-node-protocol.js';
+import type { RemoteNodeAuthState, SystemUpdateStatusResponse } from '../shared/remote-node-protocol.js';
 import {
   BRIDGE_MODEL,
   BRIDGE_V1_PATH,
@@ -42,7 +42,8 @@ import {
   sanitizeTraceBody,
 } from './bridge-log.js';
 import { buildChatKey } from './diff-engine.js';
-import { estimatePromptTextTokens, normalizeAcpChatKey } from './acp-handler.js';
+import { estimatePromptTextTokens } from '../shared/token-estimator.js';
+import { normalizeAcpChatKey } from './acp-handler.js';
 import {
   AcpModeController,
   BRIDGE_CONFIG_FILE_NAME,
@@ -51,6 +52,7 @@ import {
   mergeBridgeConfig,
   readBridgeConfigForMerge,
   persistAcpPreferences,
+  normalizeRemoteQuotaRefresh,
   persistEngineMode,
   readAcpRuntimeConfig,
   resolveAcpAutoCleanOnDirty,
@@ -272,6 +274,23 @@ let usageLedgerRef: AcpUsageLedger | null = null;
 /** ACP 内存环形诊断日志（纯内存、上限 200 条、严格脱敏、绝不落盘）。 */
 const acpDiagnosticLog = new AcpDiagnosticLog();
 
+function recordQuotaRefresh(refreshed: AcpQuotaRefreshResponse, nodeId?: string): void {
+  const available = refreshed.quota?.available === true;
+  const pools = refreshed.quota?.pools?.length ?? 0;
+  const meta = { available, pools, ...(nodeId ? { nodeId } : {}) };
+  if (refreshed.cooldown === true) {
+    acpDiagnosticLog.record({ level: 'info', category: 'quota', summary: '冷却期返回缓存快照', meta });
+  } else if (refreshed.ok === true && refreshed.refreshed === true && available) {
+    acpDiagnosticLog.record({ level: 'info', category: 'quota', summary: '已刷新官方剩余额度', meta });
+  } else {
+    acpDiagnosticLog.record({
+      level: 'warn', category: 'quota', summary: '官方剩余额度查询失败或暂无可用数据',
+      errorCode: String(refreshed.quota?.error ?? '').trim() || 'ACP_QUOTA_UNAVAILABLE',
+      meta,
+    });
+  }
+}
+
 /**
  * 官方网页登录控制器单例（双模式通用：安全模式下同样可读可改备注）。
  *
@@ -427,6 +446,8 @@ function ensureAuthManager(): AcpAuthManager | null {
       logger: (message: string) => bridgeLog('acp-auth ' + String(message ?? '')),
       // 登录成功 / 手动重连：回收旧子进程 + 强刷一次官方额度。
       onAuthChanged: () => handleAuthChanged(),
+      // 退出登录成功：立即清空本机模型/额度缓存 + 回收旧子进程 + 广播未登录。
+      onLoggedOut: () => handleLocalLoggedOut(),
       getQuotaSnapshot: () => currentQuotaSnapshot(),
       // 单测 / 显式禁用环境：登录子进程工厂恒抛错 → 控制器如实降级为
       // 「未找到官方 CLI」，**绝不**在测试进程里拉起真实 agy acp --login。
@@ -453,6 +474,26 @@ function ensureAuthManager(): AcpAuthManager | null {
 let cachedModelsSnapshot: AgyModelsResponse | null = null;
 /** 本机磁盘持久化 + Stale-While-Revalidate 模型缓存控制器（exit() 时释放）。 */
 let localModelsSwrRef: AgyModelsSwrCache | null = null;
+/** 本机模型缓存代际号：登出 / 换号递增，防止在途旧请求把旧账号模型回写进缓存。 */
+let localModelCacheGeneration = 0;
+/** 本机退出登录进行中门禁：阻止登出关键窗口内开启新的本机生成回合。 */
+let localAuthMutating = false;
+
+/** 清空本机全部 4 层模型缓存（内存快照 + SWR 内存/磁盘 + Coordinator）。 */
+function invalidateLocalModelCaches(): void {
+  localModelCacheGeneration += 1;
+  cachedModelsSnapshot = null;
+  try {
+    localModelsSwrRef?.clear();
+  } catch {
+    // 清理异常绝不影响主流程。
+  }
+  try {
+    coordinator?.clearModelsCache();
+  } catch {
+    // 同上。
+  }
+}
 
 function hasCachedAvailableModels(): boolean {
   const cached = cachedModelsSnapshot;
@@ -492,22 +533,29 @@ function currentQuotaSnapshot(): OfficialQuotaSnapshot | null {
  *
  * 时序（严格）：
  * 1. ACP 分支活跃 → 回收并重连后台 `agy acp --stdio` 子进程（绝不销毁控制器）；
- * 2. **无条件**强刷一次官方额度（`bypassCooldown: true`），让新号秒级生效；
+ * 2. 当前仍启用本机时强刷一次官方额度（`bypassCooldown: true`），让新号秒级生效；
  * 3. 把最新额度快照回传给登录控制器，由其带回 `/ui/acp/auth/*` 响应。
  *
  * 任何异常只记脱敏日志：登录本身已成功，绝不因重连 / 刷新失败而回滚。
  */
 async function handleAuthChanged(): Promise<AcpAuthChangedOutcome> {
-  if (!canUseLocalAgy()) return { reconnected: false, quota: null };
+  // 换号 / 重连前先清空旧账号模型与额度缓存，防止新号在额度刷新失败时继承旧号残留。
+  invalidateLocalModelCaches();
+  try {
+    ensureUsageLedger()?.clearQuotaSnapshot();
+  } catch {
+    // 清理失败绝不影响后续重连。
+  }
   let reconnected = false;
   if (isAcpBranchActive()) {
     try {
-      reconnected = await acpController!.reconnectAcp();
+      reconnected = await acpController!.reconnectLocalAcp();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       bridgeLog('acp reconnect failed: ' + previewText(message));
     }
   }
+  if (!canUseLocalAgy()) return { reconnected, quota: null };
   let quota: OfficialQuotaSnapshot | null = null;
   try {
     const ledger = ensureUsageLedger();
@@ -518,15 +566,50 @@ async function handleAuthChanged(): Promise<AcpAuthChangedOutcome> {
         // 单测 / 显式禁用环境：绝不拉起任何真实额度 CLI，只回缓存快照。
         quota = ledger.getQuotaSnapshot();
       } else {
-        quota = (await ledger.refreshOfficialQuota({ bypassCooldown: true })).quota;
+        const result = await ledger.refreshOfficialQuota({ bypassCooldown: true });
+        quota = result.quota;
+        if (result.refreshed && quota.available && canUseLocalAgy() && isAcpBranchActive()) {
+          acpController?.broadcastStatus();
+        }
       }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     bridgeLog('official quota refresh after login failed: ' + previewText(message));
   }
+  if (!canUseLocalAgy()) return { reconnected, quota: null };
   if (!quota) quota = currentQuotaSnapshot();
   return { reconnected, quota };
+}
+
+/**
+ * 本机退出登录成功后的统一收口：
+ * 1. 立即同步清空 4 层模型缓存与官方额度快照（绝不清空历史 Token 账本）；
+ * 2. 仅回收本机 `agy acp --stdio` 子进程（不影响已切换的远端节点）；
+ * 3. 若本机仍为当前活跃节点，向所有在线前端广播未登录状态。
+ */
+async function handleLocalLoggedOut(): Promise<void> {
+  invalidateLocalModelCaches();
+  try {
+    ensureUsageLedger()?.clearQuotaSnapshot();
+  } catch {
+    // 清理失败绝不掩盖官方登出成功。
+  }
+  if (isAcpBranchActive()) {
+    try {
+      await acpController!.reconnectLocalAcp();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      bridgeLog('acp reconnect after logout failed: ' + previewText(message));
+    }
+    if (!getActiveRemoteNodeInfo()) {
+      try {
+        acpController!.broadcastStatus();
+      } catch {
+        // 忽略广播异常。
+      }
+    }
+  }
 }
 
 /**
@@ -656,6 +739,7 @@ function ensureAcpController(): boolean {
     // acpAppDataDir）：提示词检视器据此只读解析 transcript_full.jsonl。
     const acpAppDataDir = readAcpRuntimeConfig(pluginDataDirRef).acpAppDataDir ?? '';
     acpController = createAcpModeController(pluginDataDirRef, {
+      getAccountSnapshot: () => buildAccountSnapshotFields(),
       logger: (level, message) => bridgeLog('acp[' + level + '] ' + message),
       canRestartService: () => !!serviceManager(pluginDataDirRef),
       resolveBridgeSecretId: () => bridgeSecretId,
@@ -1617,6 +1701,52 @@ async function triggerLauncherReload(
   };
 }
 
+interface RemoteAuthProbeEntry {
+  updatedAt: number;
+  inFlight: boolean;
+  completed: boolean;
+  retryAfter: number;
+}
+
+const remoteAuthProbes = new WeakMap<AcpNodeRegistry, Map<string, RemoteAuthProbeEntry>>();
+
+function ensureActiveRemoteAuthProbedOnce(): void {
+  const registry = ensureNodeRegistry();
+  const active = registry?.getActiveNodeInfo();
+  if (!registry || active?.type !== 'remote') return;
+  const record = registry.getRemoteNode(active.id);
+  if (!record) return;
+  const probed = remoteAuthProbes.get(registry) ?? new Map<string, RemoteAuthProbeEntry>();
+  const previous = probed.get(active.id);
+  // 已有登录证据时跳过首次预热，但配置版本变化必须重新确认。
+  if (!previous && registry.isRemoteAuthenticated(active.id)) return;
+  if (previous?.updatedAt === record.updatedAt &&
+    (previous.completed || previous.inFlight || Date.now() < previous.retryAfter)) return;
+  const router = ensureNodeRouter();
+  if (!router) return;
+  const entry: RemoteAuthProbeEntry = {
+    updatedAt: record.updatedAt, inFlight: true, completed: false, retryAfter: 0,
+  };
+  probed.set(active.id, entry);
+  remoteAuthProbes.set(registry, probed);
+  void (async () => {
+    try {
+      const health = await router.probeActiveRemoteHealth();
+      const current = registry.getRemoteNode(active.id);
+      if (registry !== ensureNodeRegistry() || registry.getActiveNodeId() !== active.id ||
+        current?.updatedAt !== entry.updatedAt || probed.get(active.id) !== entry) return;
+      entry.completed = health?.authState === 'authenticated' || health?.authState === 'unauthenticated';
+      if (health && isAcpBranchActive() && (entry.completed ||
+        current.lastKnownEmail !== record.lastKnownEmail)) acpController?.broadcastStatus();
+    } catch {
+      // 离线时等待下次按需请求。
+    } finally {
+      entry.inFlight = false;
+      if (!entry.completed) entry.retryAfter = Date.now() + 10_000;
+    }
+  })();
+}
+
 /** 当前真实账号邮箱（控制器缺失 / 异常时恒为空串，绝不抛错）。 */
 function currentAccountLabel(): string {
   try {
@@ -1670,10 +1800,15 @@ function buildAccountSnapshotFields(): {
   accountLabel: string;
   authenticated: boolean;
   accountCooldownRemainingSec: number;
+  authState: RemoteNodeAuthState;
 } {
+  const remote = getActiveRemoteNodeInfo();
+  const authenticated = currentAuthenticated();
   return {
     accountLabel: currentAccountLabel(),
-    authenticated: currentAuthenticated(),
+    authenticated,
+    authState: remote ? ensureNodeRegistry()?.getRemoteAuthState(remote.id) ?? 'unknown'
+      : authenticated ? 'authenticated' : authManagerRef?.isExplicitlySignedOut() ? 'unauthenticated' : 'unknown',
     accountCooldownRemainingSec: currentAccountCooldownRemainingSec(),
   };
 }
@@ -4268,7 +4403,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         fetchedAt: entry.fetchedAt,
       };
       // 仅当模型列表相对旧缓存确实发生变化时，才通过 SSE 推送给前端刷新并提示；无变化保持静默。
-      if (info.changed && info.hadPrevious && isAcpBranchActive() && canUseLocalAgy()) {
+      if (info.changed && isAcpBranchActive() && canUseLocalAgy()) {
         acpController?.broadcastModelsUpdated(entry.models, entry.fetchedAt);
       }
     },
@@ -4289,6 +4424,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   const fetchAgyModelsLocally = async (
     refresh: boolean,
   ): Promise<AgyModelsResponse> => {
+    const requestGen = localModelCacheGeneration;
     const fetched = await localModelsSwr.get(refresh);
     const response: AgyModelsResponse = {
       ok: fetched.ok === true,
@@ -4299,8 +4435,11 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       fetchedAt: fetched.fetchedAt,
       ...(fetched.error ? { error: fetched.error } : {}),
     };
-    // #8：把「最近一次真实的模型可用性」留在模块级只读快照里，供登录态判定复用。
-    cachedModelsSnapshot = response;
+    // #8：把「最近一次真实的模型可用性」留在模块级只读快照里，供登录态判定复用；
+    // 若期间发生了登出/换号（代际号变化），绝不回写陈旧快照。
+    if (requestGen === localModelCacheGeneration && fetched.error !== 'AGY_MODELS_INVALIDATED') {
+      cachedModelsSnapshot = response;
+    }
     return { ...response };
   };
 
@@ -4953,6 +5092,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       // P1 修复：本端点**绝不**同步等待 4.5s 的账号 PTY 探测超时（真机未登录
       // 容器首拍曾阻塞 4.52s）。这里只读纯内存快照：未探测过时仅后台
       // fire-and-forget 预热一次，本地用量账本统计立刻毫秒级返回。
+      ensureActiveRemoteAuthProbedOnce();
       warmAccountEmailWithoutBlocking();
       const accountLabel = currentAccountLabel();
       const accountCooldownRemainingSec = currentAccountCooldownRemainingSec();
@@ -5002,6 +5142,9 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const activeRemote = getActiveRemoteNodeInfo();
       if (activeRemote) {
         setNoStore(res);
+        const registry = ensureNodeRegistry();
+        const record = registry?.getRemoteNode(activeRemote.id);
+        const authEpoch = registry?.getRemoteAuthEpoch(activeRemote.id);
         let refreshed: AcpQuotaRefreshResponse;
         if (isAcpBranchActive() && acpController) {
           refreshed = await acpController.refreshOfficialQuota();
@@ -5012,18 +5155,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           } else {
             try {
               const remoteRes = await nodeRouter.refreshActiveRemoteQuota();
-              const quota: OfficialQuotaSnapshot = remoteRes?.quota ?? {
-                available: false,
-                pools: [],
-                fetchedAt: Date.now(),
-                cooldownRemainingSec: 0,
-              };
-              refreshed = {
-                ok: remoteRes?.ok !== false,
-                refreshed: remoteRes?.refreshed === true || quota.available === true,
-                cooldown: remoteRes?.cooldown === true,
-                quota,
-              };
+              refreshed = normalizeRemoteQuotaRefresh(remoteRes);
             } catch (error) {
               const code =
                 error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
@@ -5045,27 +5177,24 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           }
         }
         const quotaAvailable = refreshed.quota?.available === true;
-        const quotaPools = Array.isArray(refreshed.quota?.pools) ? refreshed.quota.pools.length : 0;
-        if (quotaAvailable) {
-          acpDiagnosticLog.record({
-            level: 'info',
-            category: 'quota',
-            summary: `已刷新远端节点「${activeRemote.name}」官方剩余额度`,
-            meta: { available: true, pools: quotaPools, nodeId: activeRemote.id },
-          });
-        } else {
-          acpDiagnosticLog.record({
-            level: 'warn',
-            category: 'quota',
-            summary: `远端节点「${activeRemote.name}」官方剩余额度查询失败或暂无可用数据`,
-            errorCode: String(refreshed.quota?.error ?? '').trim() || 'ACP_QUOTA_UNAVAILABLE',
-            meta: { available: false, pools: quotaPools, nodeId: activeRemote.id },
-          });
+        if (registry?.getRemoteAuthEpoch(activeRemote.id) !== authEpoch) {
+          sendJson(res, 200, { ...emptyQuotaRefresh(), activeNodeId: activeRemote.id });
+          return;
+        }
+        recordQuotaRefresh(refreshed, activeRemote.id);
+        if (refreshed.ok && refreshed.refreshed && quotaAvailable) {
+          const current = registry?.getRemoteNode(activeRemote.id);
+          if (registry && current && current.updatedAt === record?.updatedAt &&
+            registry.getActiveNodeId() === activeRemote.id) {
+            const changed = !registry.isRemoteAuthenticated(activeRemote.id);
+            registry.rememberAccount(activeRemote.id, current.lastKnownEmail ?? '', 'authenticated', false, authEpoch);
+            if (changed && isAcpBranchActive()) acpController?.broadcastStatus();
+          }
         }
         sendJson(res, 200, {
           ...refreshed,
           accountLabel: ensureNodeRegistry()?.getRemoteNode(activeRemote.id)?.lastKnownEmail ?? '',
-          authenticated: quotaAvailable || currentAuthenticated(),
+          authenticated: quotaAvailable || registry?.isRemoteAuthenticated(activeRemote.id) === true,
           activeNodeId: activeRemote.id,
           activeNodeName: activeRemote.name,
           activeNodeType: 'remote',
@@ -5115,32 +5244,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       // 1) 冷却期内命中缓存快照 → info；
       // 2) 真正刷新到可用额度 → info；
       // 3) 查询失败 / 暂无可用数据 → warn + 精确错误码（前端据此展示可展开解释）。
-      const quotaPools = Array.isArray(refreshed.quota?.pools) ? refreshed.quota.pools.length : 0;
-      if (refreshed.cooldown === true) {
-        acpDiagnosticLog.record({
-          level: 'info',
-          category: 'quota',
-          summary: '额度查询处于冷却期内，返回缓存快照',
-          meta: { available: quotaAvailable, pools: quotaPools },
-        });
-      } else if (quotaAvailable) {
-        acpDiagnosticLog.record({
-          level: 'info',
-          category: 'quota',
-          summary: '已刷新官方剩余额度',
-          meta: { available: true, pools: quotaPools },
-        });
-      } else {
-        acpDiagnosticLog.record({
-          level: 'warn',
-          category: 'quota',
-          summary: '官方剩余额度查询失败或暂无可用数据',
-          errorCode: String(refreshed.quota?.error ?? '').trim() || 'ACP_QUOTA_UNAVAILABLE',
-          meta: { available: false, pools: quotaPools },
-        });
-      }
+      recordQuotaRefresh(refreshed);
       sendJson(res, 200, {
         ...refreshed,
+        activeNodeId: LOCAL_NODE_ID,
         accountLabel: currentAccountLabel(),
         authenticated: currentAuthenticated(),
         accountCooldownRemainingSec: currentAccountCooldownRemainingSec(),
@@ -5275,15 +5382,53 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     lastLoginAt: null,
   });
 
+  const rejectBusyLocalAuth = (
+    res: BridgeResponseLike, manager: AcpAuthManager, action: 'start' | 'submit' | 'logout',
+  ): boolean => {
+    const generating = isAcpBranchActive() && acpController?.engine.isLocalBusy();
+    if (!generating && !localAuthMutating) return false;
+    sendJson(res, 409, {
+      ...manager.getStatus(),
+      ok: false,
+      activeNodeId: LOCAL_NODE_ID,
+      activeNodeName: '本机 (Local)',
+      activeNodeType: 'local',
+      authMode: 'local_web',
+      error: { type: 'auth_busy' },
+      message: generating
+        ? action === 'logout' ? ACP_AUTH_MESSAGES.logoutBusy : ACP_AUTH_MESSAGES.loginBusy
+        : ACP_AUTH_MESSAGES.authBusy,
+    });
+    return true;
+  };
+
+  const expectedAuthNode = (req: BridgeRequestLike): string => {
+    const id = bodyOf(req).expectedNodeId;
+    return typeof id === 'string' ? id.trim() : '';
+  };
+
   const proxyRemoteAuth = async (
-    action: 'status' | 'start' | 'submit' | 'cancel' | 'refresh-account',
+    action: 'status' | 'start' | 'submit' | 'cancel' | 'logout' | 'refresh-account',
     res: BridgeResponseLike,
     code?: unknown,
+    expectedNodeId?: string,
   ): Promise<boolean> => {
     const active = getActiveRemoteNodeInfo();
     setNoStore(res);
+    const targetId = active?.id ?? (canUseLocalAgy() ? LOCAL_NODE_ID : '');
+    if (expectedNodeId && expectedNodeId !== targetId) {
+      sendJson(res, 409, {
+        ...authUnavailable(), state: 'idle', error: { type: 'node_mismatch' },
+        activeNodeId: targetId,
+        activeNodeName: active?.name ?? '本机 (Local)',
+        activeNodeType: active ? 'remote' : 'local',
+        message: action === 'logout' ? '当前活跃节点已切换，请重新确认后再退出登录。'
+          : '当前活跃节点已切换，请重新在当前节点发起登录。',
+      });
+      return true;
+    }
     if (!active) {
-      if (canUseLocalAgy()) return false;
+      if (targetId === LOCAL_NODE_ID) return false;
       if (action === 'submit' && (typeof code !== 'string' || !code.trim())) {
         sendJson(res, 400, { ...authUnavailable(), message: ACP_AUTH_MESSAGES.emptyCode });
         return true;
@@ -5304,7 +5449,15 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       activeNodeType: 'remote',
       authMode: allowed ? 'remote_web' : 'remote_terminal',
     };
-    if (!allowed && (action === 'start' || action === 'submit')) {
+    const mutating = action === 'start' || action === 'submit' || action === 'logout';
+    if (mutating && ensureNodeRouter()?.isNodeBusy(active.id)) {
+      sendJson(res, 409, {
+        ...authUnavailable(), ...node, busy: true, error: { type: 'auth_busy' },
+        message: action === 'logout' ? ACP_AUTH_MESSAGES.logoutBusy : ACP_AUTH_MESSAGES.loginBusy,
+      });
+      return true;
+    }
+    if (!allowed && mutating) {
       sendJson(res, 400, {
         ...authUnavailable(), ...node,
         error: REMOTE_NODE_AUTH_LOCAL_ONLY,
@@ -5318,24 +5471,71 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       sendJson(res, 503, { ...authUnavailable(), ...node });
       return true;
     }
+    const authEpoch = registry.getRemoteAuthEpoch(active.id);
     try {
       const status = await {
         status: () => client.getAuthStatus(),
         start: () => client.startAuth(),
         submit: () => client.submitAuthCode(typeof code === 'string' ? code : ''),
         cancel: () => client.cancelAuth(),
+        logout: () => client.logoutAuth(),
         'refresh-account': () => client.refreshAccount(),
       }[action]();
+      if ((action === 'status' || action === 'refresh-account') && registry.getRemoteAuthEpoch(active.id) !== authEpoch) {
+        const state = registry.getRemoteAuthState(active.id);
+        sendJson(res, 200, {
+          ...authUnavailable(), ...node, ok: true, state: 'idle', message: '',
+          authenticated: state === 'authenticated', remoteAuthState: state,
+          accountLabel: state === 'authenticated' ? registry.getRemoteNode(active.id)?.lastKnownEmail ?? '' : '',
+        });
+        return true;
+      }
       if (!['idle', 'starting', 'waiting_code', 'exchanging', 'success', 'error'].includes(status.state)) {
         throw new Error('Invalid auth state');
       }
       const remoteAuthState = status.remoteAuthState === 'authenticated' || status.remoteAuthState === 'unauthenticated'
         ? status.remoteAuthState : 'unknown';
       const email = displayEmail(status.accountEmail ?? status.accountLabel);
-      const success = action === 'submit' && status.ok && status.state === 'success';
-      if (registry.getRemoteNode(active.id)?.updatedAt === record.updatedAt) {
-        registry.rememberAccount(active.id, email, remoteAuthState, success);
-        if (success && registry.getActiveNodeId() === active.id) acpController?.clearActiveRemoteQuotaCache();
+      const loginSuccess =
+        action === 'submit' &&
+        status.ok === true &&
+        status.state === 'success' &&
+        status.authenticated === true &&
+        remoteAuthState !== 'unauthenticated';
+      const unconfirmedSubmit =
+        action === 'submit' && status.ok === true && status.state === 'success' && !loginSuccess;
+      if (unconfirmedSubmit) {
+        sendJson(res, 200, {
+          ...authUnavailable(), ...node,
+          authenticated: registry.isRemoteAuthenticated(active.id) === true,
+          accountLabel: record.lastKnownEmail ?? '',
+          accountLabelSource: record.lastKnownEmail ? 'cached' : 'none',
+          remoteAuthState,
+          message: '远端节点未确认登录，请重新登录。',
+        });
+        return true;
+      }
+      const logoutSuccess = action === 'logout' && status.ok === true;
+      const previous = registry.getRemoteNode(active.id);
+      if (previous?.updatedAt === record.updatedAt) {
+        const previousState = registry.getRemoteAuthState(active.id);
+        const replaceAccount = loginSuccess || logoutSuccess;
+        const epoch = replaceAccount ? registry.bumpRemoteAuthEpoch(active.id) : authEpoch;
+        const state = logoutSuccess ? 'unauthenticated' : loginSuccess ? 'authenticated' : remoteAuthState;
+        registry.rememberAccount(active.id, logoutSuccess ? '' : email, state, replaceAccount, epoch);
+        const changed = previousState !== registry.getRemoteAuthState(active.id) ||
+          previous.lastKnownEmail !== registry.getRemoteNode(active.id)?.lastKnownEmail;
+        if (replaceAccount) {
+          client.invalidateAccountCaches();
+          acpController?.clearAccountRuntimeState(active.id);
+        }
+        if (registry.getActiveNodeId() === active.id) {
+          if (replaceAccount) acpController?.clearActiveRemoteQuotaCache();
+          if ((changed || replaceAccount) && isAcpBranchActive()) acpController?.broadcastStatus();
+          if (loginSuccess && isAcpBranchActive() && !isAcpDisabledByEnv()) {
+            void acpController?.refreshOfficialQuota().catch(() => {});
+          }
+        }
       }
       // Only forward known fields. Never relay child output or arbitrary remote errors.
       const authUrl = allowed && status.state === 'waiting_code' ? extractAuthUrl(status.authUrl) : null;
@@ -5344,18 +5544,51 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         ok: status.ok === true,
         state: status.state,
         authUrl,
-        accountLabel: remoteAuthState === 'unauthenticated' ? '' : email,
-        accountLabelSource: status.accountLabelSource === 'live' || status.accountLabelSource === 'cached'
-          ? status.accountLabelSource : 'none',
-        authenticated: status.authenticated === true,
-        remoteAuthState,
+        accountLabel: logoutSuccess || remoteAuthState === 'unauthenticated' ? '' : email,
+        accountLabelSource: logoutSuccess
+          ? 'none'
+          : status.accountLabelSource === 'live' || status.accountLabelSource === 'cached'
+            ? status.accountLabelSource : 'none',
+        authenticated: logoutSuccess ? false : status.authenticated === true,
+        remoteAuthState: logoutSuccess ? 'unauthenticated' : remoteAuthState,
         accountCooldownRemainingSec: Number(status.accountCooldownRemainingSec) || 0,
         expiresAt: Number(status.expiresAt) || null,
-        lastLoginAt: Number(status.lastLoginAt) || null,
+        lastLoginAt: logoutSuccess ? null : Number(status.lastLoginAt) || null,
         busy: status.busy === true,
         message: Object.values<string>(ACP_AUTH_MESSAGES).includes(status.message) ? status.message : '',
       });
-    } catch {
+    } catch (error) {
+      const err = error as { statusCode?: unknown; httpStatus?: unknown; code?: unknown };
+      const httpStatus = Number(err?.statusCode ?? err?.httpStatus ?? 0);
+      const errCode = typeof err?.code === 'string' ? err.code : '';
+      if (action === 'logout' && httpStatus === 404) {
+        sendJson(res, 200, {
+          ...authUnavailable(),
+          ...node,
+          ok: false,
+          state: 'idle',
+          authenticated: registry.isRemoteAuthenticated(active.id) === true,
+          accountLabel: record.lastKnownEmail ?? '',
+          message: ACP_AUTH_MESSAGES.logoutUnsupportedRemote,
+        });
+        return true;
+      }
+      if (httpStatus === 409 && ['start', 'submit', 'cancel', 'logout'].includes(action)) {
+        const busyMessage = errCode === 'REMOTE_NODE_BUSY'
+          ? action === 'logout' ? ACP_AUTH_MESSAGES.logoutBusy : ACP_AUTH_MESSAGES.loginBusy
+          : ACP_AUTH_MESSAGES.authBusy;
+        sendJson(res, 409, {
+          ...authUnavailable(),
+          ...node,
+          ok: false,
+          state: 'idle',
+          authenticated: registry.isRemoteAuthenticated(active.id) === true,
+          accountLabel: record.lastKnownEmail ?? '',
+          message: busyMessage,
+          error: { type: 'auth_busy' },
+        });
+        return true;
+      }
       sendJson(res, 502, { ...authUnavailable(), ...node, message: '远端节点登录服务不可用，请检查连接和节点版本。' });
     }
     return true;
@@ -5392,13 +5625,19 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     '/ui/acp/auth/start',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
-      if (await proxyRemoteAuth('start', res)) return;
+      if (await proxyRemoteAuth('start', res, undefined, expectedAuthNode(req as BridgeRequestLike))) return;
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
         return;
       }
-      sendJson(res, 200, await manager.start());
+      if (rejectBusyLocalAuth(res, manager, 'start')) return;
+      localAuthMutating = true;
+      try {
+        sendJson(res, 200, await manager.start());
+      } finally {
+        localAuthMutating = false;
+      }
     }),
   );
 
@@ -5407,21 +5646,18 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
       const code = bodyOf(req as BridgeRequestLike)[ACP_AUTH_CODE_KEY];
-      if (await proxyRemoteAuth('submit', res, code)) return;
-      if (typeof code !== 'string' || !code.trim()) {
-        const manager = ensureAuthManager();
-        sendJson(res, 400, {
-          ...(manager ? manager.getStatus() : authUnavailable()),
-          ok: false,
-          message: '授权码不能为空。',
-        });
-        return;
-      }
+      if (await proxyRemoteAuth('submit', res, code, expectedAuthNode(req as BridgeRequestLike))) return;
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
         return;
       }
+      if (rejectBusyLocalAuth(res, manager, 'submit')) return;
+      if (typeof code !== 'string' || !code.trim()) {
+        sendJson(res, 400, { ...manager.getStatus(), ok: false, message: ACP_AUTH_MESSAGES.emptyCode });
+        return;
+      }
+      localAuthMutating = true;
       try {
         // 账号展示值恒由服务端自动探测（官方启动横幅里的真实谷歌邮箱），
         // 请求体里的任何额外字段一律忽略：**不存在手动备注入口**。
@@ -5437,6 +5673,8 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           authUrl: null,
           message: '官方登录未能完成，请重新发起登录。',
         });
+      } finally {
+        localAuthMutating = false;
       }
     }),
   );
@@ -5446,13 +5684,49 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     '/ui/acp/auth/cancel',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
-      if (await proxyRemoteAuth('cancel', res)) return;
+      if (await proxyRemoteAuth('cancel', res, undefined, expectedAuthNode(req as BridgeRequestLike))) return;
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
         return;
       }
       sendJson(res, 200, manager.cancel());
+    }),
+  );
+
+  /** `POST /ui/acp/auth/logout`：显式退出当前活跃节点的官方账号登录（本机或远端）。 */
+  router.post(
+    '/ui/acp/auth/logout',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      const payload = bodyOf(req as BridgeRequestLike);
+      const rawExpected =
+        typeof payload.expectedNodeId === 'string'
+          ? payload.expectedNodeId.trim()
+          : typeof payload.nodeId === 'string'
+            ? payload.nodeId.trim()
+            : '';
+      if (await proxyRemoteAuth('logout', res, undefined, rawExpected || undefined)) return;
+      const manager = requireAuthManager();
+      if (!manager) {
+        sendJson(res, 503, authUnavailable());
+        return;
+      }
+      if (rejectBusyLocalAuth(res, manager, 'logout')) return;
+      localAuthMutating = true;
+      try {
+        const result = await manager.logout();
+        sendJson(res, 200, {
+          ...result,
+          activeNodeId: LOCAL_NODE_ID,
+          activeNodeName: '本机 (Local)',
+          activeNodeType: 'local',
+          authMode: 'local_web',
+        });
+      } finally {
+        localAuthMutating = false;
+      }
     }),
   );
 
@@ -5502,14 +5776,19 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const activeRemote = getActiveRemoteNodeInfo();
       if (activeRemote) {
         setNoStore(res);
+        acpController?.clearActiveRemoteQuotaCache();
         const reconnected = isAcpBranchActive() && acpController
           ? await acpController.reconnectAcp()
           : Boolean(await ensureNodeRouter()?.reconnect().catch(() => false));
+        const registry = ensureNodeRegistry();
+        const authState = registry?.getRemoteAuthState(activeRemote.id) ?? 'unknown';
+        const authenticated = authState === 'authenticated';
         sendJson(res, 200, {
           ok: reconnected,
           state: 'idle',
-          accountLabel: acpController?.getActiveRemoteAccountLabel() ?? '',
-          authenticated: reconnected,
+          remoteAuthState: authState,
+          accountLabel: authenticated ? registry?.getRemoteNode(activeRemote.id)?.lastKnownEmail ?? '' : '',
+          authenticated,
           authUrl: null,
           message: reconnected
             ? `已通知远端节点「${activeRemote.name}」重连 ACP 子进程。`
@@ -6012,7 +6291,8 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const bridgeReq = req as BridgeRequestLike;
       const requestedSessionId = readOptionalQuery(bridgeReq, 'sessionId');
       const requestedChatKey = readOptionalQuery(bridgeReq, 'chatKey');
-      const sessionId = isValidAcpSessionId(requestedSessionId)
+      const nodeId = readOptionalQuery(bridgeReq, 'nodeId');
+      const sessionId = (!nodeId || nodeId === 'local') && isValidAcpSessionId(requestedSessionId)
         ? requestedSessionId
         : '';
       // 安全模式：显式给了合法 sessionId 就照常读历史 transcript（只读）。
@@ -6812,10 +7092,8 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     void controller
       .refreshOfficialQuota({ minIntervalMs: OFFICIAL_QUOTA_AUTO_COOLDOWN_MS })
       .then(async (refreshed) => {
-        if (refreshed.cooldown === true) return;
-        const quotaAvailable = refreshed.quota?.available === true;
-        const quotaPools = Array.isArray(refreshed.quota?.pools) ? refreshed.quota.pools.length : 0;
-        if (refreshed.refreshed === true && quotaAvailable) {
+        recordQuotaRefresh(refreshed);
+        if (!refreshed.cooldown && refreshed.ok && refreshed.refreshed && refreshed.quota?.available) {
           if (canUseLocalAgy() && !currentAccountLabel()) {
             try {
               const manager = ensureAuthManager();
@@ -6825,20 +7103,6 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
               // 自愈邮箱失败不影响已刷新的额度。
             }
           }
-          acpDiagnosticLog.record({
-            level: 'info',
-            category: 'quota',
-            summary: '进入网页已自动刷新官方剩余额度',
-            meta: { available: true, pools: quotaPools },
-          });
-        } else if (!quotaAvailable) {
-          acpDiagnosticLog.record({
-            level: 'warn',
-            category: 'quota',
-            summary: '进入网页自动刷新官方剩余额度未返回可用数据',
-            errorCode: String(refreshed.quota?.error ?? '').trim() || 'ACP_QUOTA_UNAVAILABLE',
-            meta: { available: false, pools: quotaPools },
-          });
         }
       })
       .catch(() => {
@@ -6852,6 +7116,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const bridgeReq = req as BridgeRequestLike;
       if (isAcpBranchActive()) {
         acpController!.attachSseClient(bridgeReq, res as BridgeResponseLike);
+        ensureActiveRemoteAuthProbedOnce();
         triggerPageOpenQuotaRefreshIfNeeded();
         return;
       }
@@ -7029,6 +7294,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       // 但它不构成生成链路 —— 真正的闸门在 /v1/chat/completions 入口。
       // 远端请求不可读写本机模型缓存，切换期间完成的请求也不能污染缓存。
       const local = canUseLocalAgy();
+      const modelsGen = localModelCacheGeneration;
       if (isAcpBranchActive()) {
         const listed = await acpController!.handleListModels(
           bridgeReq,
@@ -7040,8 +7306,12 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           } : undefined,
         );
         // 若磁盘缓存尚未建立且 ACP 内存会话已拿到真实模型列表，顺手回写磁盘缓存，重启后即刻 0ms 可选。
+        // 若期间发生了登出或换号（代际号变化），绝不把陈旧模型重新种回磁盘。
         if (
-          local && canUseLocalAgy() && listed?.available === true &&
+          local && canUseLocalAgy() &&
+          modelsGen === localModelCacheGeneration &&
+          authManagerRef?.isExplicitlySignedOut() !== true &&
+          listed?.available === true &&
           Array.isArray(listed.models) &&
           listed.models.length > 0 &&
           !localModelsSwr.peek()
@@ -7618,6 +7888,12 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     // 「人类意图票据校验 → Diff 装配 → ACP 正向真流式」。引擎内部已写好
     // HTTP 403 / SSE / JSON 响应，这里绝不再补发任何门禁错误。
     if (isAcpBranchActive()) {
+      if (localAuthMutating && !getActiveRemoteNodeInfo()) {
+        sendJson(bridgeRes, 409, {
+          error: { message: ACP_AUTH_MESSAGES.authBusy, type: 'auth_busy' },
+        });
+        return;
+      }
       await acpController!.handleChatCompletions(bridgeReq, bridgeRes);
       return;
     }
@@ -7758,6 +8034,8 @@ export async function exit(): Promise<void> {
   localModelsSwrRef?.dispose();
   localModelsSwrRef = null;
   cachedModelsSnapshot = null;
+  localModelCacheGeneration += 1;
+  localAuthMutating = false;
   v1PortOverride = null;
   authenticatedOverride = null;
   lastRestartTriggeredAt = 0;

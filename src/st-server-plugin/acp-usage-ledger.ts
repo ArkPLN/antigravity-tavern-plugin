@@ -9,7 +9,7 @@
  *    按小时 / 按天趋势桶与峰值、按模型 / 按会话排行（**不含任何美元费用列**）。
  * 3. **100% 合规的官方额度按需查询**：显式调用时执行一次
  *    `agy -p "/usage" --output-format text`（注入 `AGY_TAVERN_ACP_CHILD=1`、
- *    `windowsHide`、15s 超时、零内部 RPC），动态解析 4 列 TSV，并内置
+ *    `windowsHide`、30s 超时、零内部 RPC），动态解析 3 或 4 列 TSV，并内置
  *    最小冷却与单并发飞行中去重。
  *
  * 红线：
@@ -19,6 +19,7 @@
  *   shell 命令，杜绝命令注入。
  * - 任何异常都降级为脱敏错误码，绝不把子进程 stderr / 环境变量 / 密钥回传给调用方。
  */
+import { buildWindowsCmdInvocation } from '../shared/windows-cmd.js';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -99,6 +100,7 @@ export const AGY_DISABLE_AUTO_UPDATE_ENV_VALUE = 'true';
  *
  * 两者都只承载「分类结论」，绝不携带 stderr 原文。
  */
+export const OFFICIAL_QUOTA_UNSUPPORTED_APP_DATA_DIR = 'OFFICIAL_QUOTA_UNSUPPORTED_APP_DATA_DIR';
 export const OFFICIAL_QUOTA_ACCOUNT_NOT_ELIGIBLE = 'OFFICIAL_QUOTA_ACCOUNT_NOT_ELIGIBLE';
 export const OFFICIAL_QUOTA_NOT_SIGNED_IN = 'OFFICIAL_QUOTA_NOT_SIGNED_IN';
 
@@ -111,6 +113,10 @@ const OFFICIAL_QUOTA_STDERR_CLASSIFIERS: ReadonlyArray<{
   code: string;
   pattern: RegExp;
 }> = [
+  {
+    code: OFFICIAL_QUOTA_UNSUPPORTED_APP_DATA_DIR,
+    pattern: /flags?\s+provided\s+but\s+not\s+defined[\s\S]*app[-_]data[-_]dir|unknown\s+flag[\s\S]*app[-_]data[-_]dir/i,
+  },
   {
     code: OFFICIAL_QUOTA_ACCOUNT_NOT_ELIGIBLE,
     pattern: /eligibility\s+check\s+failed|not\s+eligible\s+for\s+antigravity|verify\s+your\s+account/i,
@@ -473,7 +479,7 @@ function isUnusedResetCell(raw: string): boolean {
  *     Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z
  *
  * 规则：
- * - 忽略空行与非 4 列噪音行（进度提示、表头等）；
+ * - 忽略空行与非 3 / 4 列噪音行（进度提示、表头等）；
  * - **动态**按第 1 列（池名）分组并保留首次出现顺序，不写死任何池名；
  * - 第 2 列不区分大小写匹配 `five hour` / `weekly`；
  * - 第 3 列解析 0..100 的百分比（负数 / 非数字视为噪音行丢弃）；
@@ -484,10 +490,14 @@ export function parseAgyUsageTsv(stdout: string): OfficialQuotaPool[] {
   if (typeof stdout !== 'string' || !stdout) return [];
   const pools: OfficialQuotaPool[] = [];
   const byPool = new Map<string, OfficialQuotaPool>();
-  for (const rawLine of stdout.split(/\r?\n/)) {
+  const clean = stdout
+    .replace(/\uFEFF/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  for (const rawLine of clean.split(/\r?\n/)) {
     if (!rawLine.trim()) continue;
     const cells = rawLine.split('\t').map((cell) => cell.trim());
-    if (cells.length !== 4) continue;
+    if (cells.length !== 3 && cells.length !== 4) continue;
     const poolName = cells[0] ?? '';
     const windowName = cells[1] ?? '';
     const percentRaw = cells[2] ?? '';
@@ -531,14 +541,50 @@ export interface OfficialQuotaExecOptions {
 /**
  * 返回当前平台下的 `agy` 候选可执行名（纯函数）。
  *
- * Windows 上官方 CLI 常以 `agy.cmd` 分发，直接 `execFile('agy')` 会 ENOENT，
- * 因此按 `agy` → `agy.exe` → `agy.cmd` 依次尝试；其它平台只试 `agy`。
+ * 保留静态候选名契约。实际执行时由 resolveOfficialQuotaRuntimeCandidates 解析路径。
  */
 export function resolveOfficialQuotaCommandCandidates(
   platform: string = process.platform,
 ): string[] {
   if (platform === 'win32') return ['agy', 'agy.exe', 'agy.cmd'];
   return ['agy'];
+}
+
+interface AgyRuntimeOptions {
+  platform?: string;
+  env?: NodeJS.ProcessEnv;
+  fileExists?: (file: string) => boolean;
+  homeDir?: string;
+}
+
+function isRegularFile(file: string): boolean {
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Only models and usage allow batch launchers. Login stays shell-free. */
+export function resolveOfficialQuotaRuntimeCandidates(options: AgyRuntimeOptions = {}): string[] {
+  if ((options.platform ?? process.platform) !== 'win32') return ['agy'];
+  const env = options.env ?? process.env;
+  const exists = options.fileExists ?? isRegularFile;
+  const candidates = ['agy', 'agy.exe'];
+  const local = (env.LOCALAPPDATA ?? env.LocalAppData ?? '').trim() ||
+    path.join(options.homeDir ?? os.homedir(), 'AppData', 'Local');
+  const directExe = path.join(local, 'agy', 'bin', 'agy.exe');
+  if (exists(directExe)) candidates.push(directExe);
+
+  for (const entry of (env.PATH ?? env.Path ?? env.path ?? '').split(';')) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    for (const name of ['agy.cmd', 'agy.bat']) {
+      const file = path.resolve(dir, name);
+      if (exists(file)) return [...candidates, file];
+    }
+  }
+  return candidates;
 }
 
 /** `.cmd` / `.bat` 在 Windows 上必须显式 shell（Node >= 20 直接 exec 会 EINVAL）。 */
@@ -607,32 +653,6 @@ export function buildOfficialQuotaArgs(appDataDir?: string): string[] {
   return [...OFFICIAL_QUOTA_ARGS, '--app-data-dir', trimmed];
 }
 
-/** 将单个参数安全转义为 Windows `cmd.exe` 可识别的字面量（防空格拆参、防 `%VAR%` 展开与元字符注入）。 */
-function quoteWindowsCmdToken(token: string): string {
-  if (token.length === 0) return '""';
-  if (/^[A-Za-z0-9._:/\\-]+$/.test(token)) return token;
-  const escaped = token
-    .replace(/(\\*)"/g, '$1$1\\"')
-    .replace(/(\\+)$/, '$1$1')
-    .replace(/%/g, '"^%"');
-  return `"${escaped}"`;
-}
-
-/** 为 Windows `.cmd` / `.bat` 构造 `cmd.exe /d /s /c` 安全命令行。 */
-function buildWindowsCmdQuotaInvocation(
-  bin: string,
-  args: readonly string[],
-  env: NodeJS.ProcessEnv,
-): { command: string; args: string[] } {
-  const comspecRaw = env.ComSpec ?? env.COMSPEC ?? 'cmd.exe';
-  const command = typeof comspecRaw === 'string' && comspecRaw.trim() ? comspecRaw.trim() : 'cmd.exe';
-  const inner = [quoteWindowsCmdToken(bin), ...args.map(quoteWindowsCmdToken)].join(' ');
-  return {
-    command,
-    args: ['/d', '/s', '/c', `"${inner}"`],
-  };
-}
-
 /**
  * 执行一次 `agy -p "/usage" --output-format text`（可选透传 `--app-data-dir`）并返回 stdout。
  *
@@ -663,17 +683,7 @@ export function execOfficialQuotaCli(
       ? timeoutOrOptions.env
       : extraOptions?.env ?? process.env;
   const cliArgs = buildOfficialQuotaArgs(appDataDir);
-  const candidates = [...resolveOfficialQuotaCommandCandidates()];
-  if (process.platform === 'win32') {
-    const localAppData =
-      typeof baseEnv.LOCALAPPDATA === 'string' && baseEnv.LOCALAPPDATA.trim()
-        ? baseEnv.LOCALAPPDATA.trim()
-        : path.join(os.homedir(), 'AppData', 'Local');
-    const directExe = path.join(localAppData, 'agy', 'bin', 'agy.exe');
-    if (!candidates.includes(directExe) && fs.existsSync(directExe)) {
-      candidates.push(directExe);
-    }
-  }
+  const candidates = resolveOfficialQuotaRuntimeCandidates({ platform: process.platform, env: baseEnv });
   const effectiveTimeout = normalizePositiveInt(rawTimeout, OFFICIAL_QUOTA_TIMEOUT_MS);
   return new Promise<string>((resolve, reject) => {
     const attempt = (index: number): void => {
@@ -699,12 +709,13 @@ export function execOfficialQuotaCli(
         );
         const child = execOpts.shell
           ? (() => {
-              const cmdSpec = buildWindowsCmdQuotaInvocation(bin, cliArgs, execOpts.env);
+              const cmdSpec = buildWindowsCmdInvocation(bin, cliArgs, execOpts.env);
               return spawn(cmdSpec.command, cmdSpec.args, {
                 cwd: os.tmpdir(),
                 stdio: ['ignore', 'pipe', 'pipe'],
                 timeout: effectiveTimeout,
                 windowsHide: execOpts.windowsHide,
+                shell: false,
                 windowsVerbatimArguments: true,
                 env: execOpts.env,
               });
@@ -786,7 +797,8 @@ export function execOfficialQuotaCli(
           finish(() => reject(err));
         });
       } catch (error) {
-        finish(() => reject(error));
+        const code = String((error as NodeJS.ErrnoException)?.code ?? '').trim();
+        finish(() => CANDIDATE_UNAVAILABLE_CODES.has(code) ? attempt(index + 1) : reject(error));
       }
     };
     attempt(0);
@@ -1759,6 +1771,35 @@ function convergeSafeTtlWithDropBound(
 }
 
 /**
+ * 按会话分组计算每条账本记录的会话内步序（从 1 开始递增，纯函数）。
+ *
+ * - 优先以 `shortSessionId` 分组：不同酒馆会话 / 新建会话各自从 `#1` 重新计数，
+ *   且与「提示词查看器」里的第 1 轮 / 第 2 轮天然对齐；
+ * - 极旧记录缺失 `shortSessionId` 时回落按 `chatLabel` 分组；
+ * - 始终基于完整账本按 `(ts, id)` 升序编号，因此切换到「今日」筛选时，
+ *   跨天续聊的长会话依然保持真实累计步序，不会错误归 1。
+ */
+export function computeSessionStepMap(
+  allRecords: readonly AcpUsageLedgerRecord[],
+): Map<number, number> {
+  const ordered = (Array.isArray(allRecords) ? allRecords : [])
+    .filter((rec): rec is AcpUsageLedgerRecord => Boolean(rec && typeof rec === 'object'))
+    .slice()
+    .sort((left, right) => Number(left.ts) - Number(right.ts) || Number(left.id) - Number(right.id));
+  const counters = new Map<string, number>();
+  const stepMap = new Map<number, number>();
+  for (const record of ordered) {
+    const sid = String(record.shortSessionId ?? '').trim();
+    const label = String(record.chatLabel ?? '').trim();
+    const groupKey = sid ? 's:' + sid : 'c:' + (label || UNNAMED_CHAT_LABEL);
+    const next = (counters.get(groupKey) ?? 0) + 1;
+    counters.set(groupKey, next);
+    stepMap.set(record.id, next);
+  }
+  return stepMap;
+}
+
+/**
  * 方案 C：基于本机脱敏账本，自适应估算某模型的缓存安全保鲜时长。
  *
  * 数据来源只读（`acp-usage-ledger.json` 已加载到内存的 `records`），整套算法
@@ -2011,6 +2052,11 @@ export interface AcpUsageLedger {
    */
   getSessionLastTurnAt(sessionId: string): number | null;
   clear(): void;
+  /**
+   * 清空当前账号的官方额度快照缓存与冷却（同时落盘去除 `quotaCache`），
+   * 并使在途旧刷新失效；**绝不**清空历史 Token 用量账本与每日归档。
+   */
+  clearQuotaSnapshot(): void;
   getRecords(): AcpUsageLedgerRecord[];
   getQuotaSnapshot(): OfficialQuotaSnapshot;
   /**
@@ -2410,6 +2456,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
   let quotaError: string | null = null;
   let lastAttemptAt: number | null = null;
   let inFlight: Promise<AcpQuotaRefreshResponse> | null = null;
+  let quotaGeneration = 0;
 
   /* ---------------- 持久化 ---------------- */
 
@@ -2592,6 +2639,16 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     persist();
   };
 
+  const clearQuotaSnapshot = (): void => {
+    quotaGeneration += 1;
+    quotaPools = [];
+    quotaFetchedAt = null;
+    quotaError = null;
+    lastAttemptAt = null;
+    inFlight = null;
+    persist();
+  };
+
   const getRecords = (): AcpUsageLedgerRecord[] =>
     records.map((record) => ({ ...record }));
 
@@ -2617,11 +2674,19 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     return snapshot;
   };
 
-  const runRefresh = async (): Promise<AcpQuotaRefreshResponse> => {
+  const runRefresh = async (generation: number): Promise<AcpQuotaRefreshResponse> => {
     // 冷却以「执行开始」为起点：无论成败都进入冷却，杜绝高频刷屏。
     lastAttemptAt = nowMs();
     try {
       const stdout = await execUsageCli();
+      if (generation !== quotaGeneration) {
+        return {
+          ok: false,
+          refreshed: false,
+          cooldown: false,
+          quota: getQuotaSnapshot(),
+        };
+      }
       const pools = parseAgyUsageTsv(typeof stdout === 'string' ? stdout : '');
       if (pools.length === 0) {
         quotaError = 'OFFICIAL_QUOTA_UNPARSEABLE';
@@ -2639,6 +2704,14 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       persist();
       return { ok: true, refreshed: true, cooldown: false, quota: getQuotaSnapshot() };
     } catch (error) {
+      if (generation !== quotaGeneration) {
+        return {
+          ok: false,
+          refreshed: false,
+          cooldown: false,
+          quota: getQuotaSnapshot(),
+        };
+      }
       // 失败**绝不覆盖**已有缓存，只更新脱敏错误码。
       quotaError = describeQuotaError(error);
       log('官方额度查询失败 code=' + quotaError);
@@ -2696,7 +2769,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
         });
       }
     }
-    const task = runRefresh();
+    const task = runRefresh(quotaGeneration);
     inFlight = task;
     const settle = (): void => {
       if (inFlight === task) inFlight = null;
@@ -2726,6 +2799,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     const scoped = filterRecords(nodeMatchedRecords, period, todayStart, current);
     const archivedList = Array.from(dailyArchive.values());
     const summary = aggregateLedger(records, period, current, archivedList, filterOptions);
+    const stepMap = computeSessionStepMap(records);
     return {
       ok: true,
       period,
@@ -2737,6 +2811,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
         .sort((left, right) => right.ts - left.ts || right.id - left.id)
         .map((record) => ({
           ...record,
+          stepNumber: stepMap.get(record.id) ?? 1,
           nodeId: resolveRecordNodeId(record),
         })),
       totalRecordCount: nodeMatchedRecords.length,
@@ -2822,6 +2897,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
   return {
     append,
     clear,
+    clearQuotaSnapshot,
     getRecords,
     getQuotaSnapshot,
     refreshOfficialQuota,
