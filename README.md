@@ -510,7 +510,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 ```bash
 npm run typecheck       # TypeScript 严格类型检查
-npm run build           # 类型检查 + 6 路 esbuild 打包 + node:* 依赖纯度校验
+npm run build           # 类型检查 + 多入口 esbuild 打包 + node:* 依赖纯度校验
 npm run package:st      # 基于 dist/ 生成免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.6.zip / .tar.gz + SHA256SUMS.txt）
 agy plugin validate .   # 官方插件清单与 hooks 校验
 ```

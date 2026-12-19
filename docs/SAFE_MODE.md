@@ -106,7 +106,7 @@
 | :--- | :--- | :--- |
 | **对话承载** | 官方未修改的 `agy acp --stdio` 子进程 | Antigravity 桌面端官方对话（Hooks 全量链路） |
 | **触发入口** | 酒馆输入框原生直接输入（三端一致） | Aux Pane 单页签解锁直发；外部浏览器 / 手机锁框，从 AGY 官方输入框发送 |
-| **思维链与打断** | 真流式思维链（`delta.reasoning_content`）+ 3ms 实时打断 | 跟随宿主原生输出与行为 |
+| **思维链与打断** | 真流式思维链（`delta.reasoning_content`）+ 一键实时打断 | 跟随宿主原生输出与行为 |
 | **超长输入** | 65KB+ 直发免落盘 | 46KB 溢出分片保护 |
 | **宿主 Hooks** | 子进程内静默旁路（`AGY_TAVERN_ACP_CHILD=1`） | 100% 生效（核心链路） |
 | **工具护栏** | `.agents/hooks.json` 物理硬拦截 + 客户端侧拒签 | `PreToolUse` Hook 白名单（`run_command` 一律拒绝） |
