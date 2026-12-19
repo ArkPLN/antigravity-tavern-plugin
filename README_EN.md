@@ -133,36 +133,81 @@ Updates preserve all character cards, chat history, port settings, and login ses
 
 ---
 
-## Best Practices (Caching, Reasoning Effort & Session Refresh)
+## Best Practices (Save Quota · Keep Cache · Stay Sharp)
 
-To maximize prompt-cache hit rates, keep first-token latency low, save quota, and keep long roleplay sessions sharp:
+> **How this differs from traditional API SillyTavern**: Traditional API setups re-send the entire chat history on every turn. This plugin uses **ACP stateful incremental sessions** (full sync on Turn 1, incremental diffs thereafter). Pairing the right model, reasoning effort, and session-rotation cadence keeps implicit prefix caching around **85%–95%**, saves significant quota, and prevents late-session attention drift or upstream compaction.
 
-### 1. Choosing Reasoning Effort (`low` / `medium` / `high`)
-- **`low` (Recommended daily driver)**: Fastest response, minimal thinking-token overhead, and natural pacing — ideal for everyday dialogue and steady story progression.
-- **`medium` (Complex lore / stricter formatting)**: Stronger character consistency, logic, and adherence to detailed rules or status-bar formats in longer multi-character scenes.
-- **`high` (On-demand only)**: Longest thinking chain, slower TTFT, and highest quota usage — best reserved for major plot turns or complex reasoning rather than left on continuously. Avoid switching tiers mid-session unless needed.
+### 1. Model Choice, Reasoning Effort & Quota Multipliers
 
-### 2. Keeping Prefix Cache Alive & What Breaks Cache
-ACP incremental mode relies on Google's implicit prefix cache (typically **80%–95%** hit rate when warm). Prefix cache will miss and recompute once when:
-- **Idle gaps are too long**: Implicit cache TTL is dynamic — shorter contexts or lighter models often expire after **~5 minutes**, while larger contexts on flagship models commonly stay warm for **15–20 minutes** (check the live hit rate and freshness hint in the status bar / Usage Dashboard).
-- **Switching models or reasoning tiers mid-chat**: Changing between `low` / `medium` / `high` or different models breaks the cached prefix.
-- **Editing older messages, character cards, or presets**: Rewriting earlier turns or major prefix blocks alters the prompt prefix and triggers a cache rebuild on resync/refresh.
-- **Starting a fresh session, switching nodes, or applying system-prompt edits**: Turn 1 of any new ACP session is always `0%` cached; high cache hits resume from Turn 2 onward.
-- **Toggling read-only tools (`read_file`)**: Keep tool prompts disabled when not needed to save ~2.2K tokens of built-in tool instructions and avoid prefix churn.
+- **Recommended models**:
+  - **`neon` (Primary daily driver)**: Well-balanced prose and long prefix-cache retention (observed staying warm for **30+ minutes**, even ~40 minutes idle) — best overall value and feel for long stories.
+  - **`carbon` (High-tier option)**: Higher capability ceiling for users with ample quota (cache retention is also expected to be long; not yet long-gap benchmarked).
+  - **`hydrogen` / `helium` (Lightweight option)**: Lowest quota burn per turn, but noticeably shorter prefix-cache TTL (observed expiring after **~7–8 minutes** idle) — better for rapid back-and-forth sessions.
+- **Reasoning effort**:
+  - **Recommended daily default: `medium`**: Holds up far better against large SillyTavern presets, lorebooks, and long contexts.
+  - **`low` is NOT recommended as a default**: When fed large SillyTavern presets, `low` often starts losing attention or dropping rules after **2–3 turns**. Only use `low` with very lightweight presets when maximum token speed is the priority.
+  - **`high` (On-demand)**: Reserve for complex reasoning or pivotal story turns; switching tiers mid-session breaks that turn's prefix cache.
+- **Subscription quota & relative multipliers (reference)**:
+  - Example **Pro** plan limits: ~**$120 / week**, ~**$30 / 5-hour window**.
+  - Approximate relative burn rate: **`hydrogen` / `helium` = 1x**, **`neon` = 2x**, **`carbon` = 8x**.
+
+### 2. Keeping Prefix Cache Alive (What Breaks Cache)
+
+High prefix-cache hit rates dramatically cut input quota burn and time-to-first-token (TTFT). Cache resets to `0%` for one turn (then rebounds automatically from the next turn, with zero story loss) when:
+
+1. **Idle gap exceeds model cache TTL**: `neon` typically stays warm **30+ minutes**, while `hydrogen` / `helium` can expire in **~7–8 minutes**.
+2. **Switching models or reasoning tiers mid-session**: Different models or thinking tiers do not share cached prefixes.
+3. **Mutating dynamic text near the top of the prompt**: Extensions or lorebook entries that rewrite timestamps, random seeds, or status blocks near the top of the system prompt invalidate everything after them — place frequently changing injections near the end (low depth).
+4. **Major edits to older turns, repeated swipes, or full preset swaps**: Rewriting earlier history invalidates the prefix (and triggers a fresh session when **Auto Clean on Major Edits** is enabled).
+5. **Manual/auto session refresh, node switch, read-only tool toggle, or backend restart**: Turn 1 of any new ACP session is always `0%` cached and warms back up from Turn 2 onward (keeping `read_file` disabled when unused also saves ~`2.2K` tokens of built-in tool instructions).
+6. **Enabling "Stateless per Turn (Experimental)"**: Recreates the session every turn (`0%` cache); leave off outside debugging.
 
 ### 3. When to Rotate Sessions (Enable "Periodic Auto Refresh")
-Very long stateful sessions gradually dilute attention and risk hitting upstream auto-compaction. **We strongly recommend opening Control Center → Session Freshness Policy (`会话保鲜策略`) and enabling Periodic Auto Refresh (`定期自动换新`)**:
-- **By turn count**: **20–35 turns** (default: **25 turns**) balances sustained cache savings with periodic context cleanup.
-- **By context size**: **150K–300K tokens** (~**200K** is a good sweet spot for long stories; avoid going past **350K–500K**, as crossing `512K` may trigger upstream compaction first).
-- **Zero data loss**: Refreshing only starts a clean underlying ACP session and resyncs your current SillyTavern chat — it **never deletes or edits SillyTavern chat history**.
-- If you frequently edit character cards, lorebooks, or earlier turns mid-chat, also enable **Auto Clean on Major Edits (`大改自动洗白`)**.
 
-### 4. When to Manually Click "Fresh Session" (`换新会话`)
-Click **Fresh Session** in the status bar proactively whenever:
-- You changed **Control Center system prompts, prompt layers, or read-only tool settings** and want them active immediately;
-- You **deleted/edited earlier messages, branched the story, or swapped presets/character cards** and want to clear stale session memory;
-- The story starts a **new chapter/arc**, or responses begin showing **repetition, persona drift, or ignored formatting rules**;
-- You return after a long idle break (cache has already expired) and context is already large — starting clean is practically free at that point.
+Over long stateful sessions, cumulative diff patches, dynamic lorebook churn, and old history noise gradually dilute attention. Even though Gemini advertises a **1M** context window, Antigravity performs **upstream auto-compaction** once context crosses roughly **512K** — which can unpredictably summarize away character details and wipe your prefix cache.
+
+Based on real-world long roleplay measurements (~4,000 Chinese chars / turn with standard presets, averaging **10K–20K tokens/turn**, mean ~**14.5K/turn**), **20–30 turns** brings context near 400K:
+
+- **300K**: Good point to start considering a refresh;
+- **400K (Sweet spot)**: Best time to rotate sessions for attention + cache efficiency;
+- **500K (Hard ceiling)**: **Must refresh** before risking upstream auto-compaction at ~512K.
+
+**Recommended setting** (**Control Center → Session Freshness Policy → Periodic Auto Refresh (`定期自动换新`)**):
+- **By turns**: **20–30 turns** (default: `25`);
+- **By context**: **300K–400K tokens** (default: `350K`; avoid setting above `450K`);
+- Also enable **Auto Clean on Major Edits (`大改自动洗白`)** so major rewrites/preset swaps reset cleanly without disturbing normal incremental turns.
+
+### 4. How Is Memory Handled After a Fresh Session?
+
+**Starting a fresh session never causes amnesia**: it closes the bloated underlying ACP session, and on your next message the plugin automatically performs a full lossless resync of whatever SillyTavern sends (presets, character card, active lorebooks, and chat history — auto-chunked safely if over 188 KB).
+
+However, a fresh session only clears *session-level accumulation noise* — it cannot shrink the raw chat history that SillyTavern itself sends on Turn 1. If raw history alone exceeds your threshold, the plugin pauses context-based auto-refresh (anti-loop guard) and prompts you to trim context. Recommended long-story memory strategy:
+
+1. **Top recommendation: Pair with a SillyTavern database / memory summary extension** (e.g., table memory, vector/external database plugins) so long-term lore lives in the database while the chat window only sends recent turns — keeping every refreshed session lean.
+2. **Alternatives without a database plugin**:
+   - Set a sensible **Max Context** limit in SillyTavern (e.g., 250K–300K) so older turns slide out automatically; or
+   - Periodically summarize completed arcs (built-in Summarize or manual notes into Author's Note / Lorebook), `/hide` the summarized older turns, and click **Fresh Session**.
+
+### 5. When to Manually Click "✨ Fresh Session"
+
+- After wrapping up a story arc, jumping to a new chapter/scene, or summarizing & hiding older turns;
+- When status-bar context approaches **400K**, or the model begins repeating itself, forgetting lore, or ignoring formatting rules;
+- Right after changing **Control Center system prompts, prompt layers, or read-only tool toggles** so changes take effect immediately;
+- After heavily editing/deleting older turns or swapping presets (when **Auto Clean on Major Edits** is off);
+- Whenever the status bar shows a freshness hint, or after a long idle break when cache has already expired and context is large.
+
+### 6. Accessing SillyTavern from a Phone or Another Device (Loopback-Only by Default)
+
+For security, standalone installs bind strictly to **localhost (`127.0.0.1`)** by default, so only the host machine can open SillyTavern initially:
+
+| Install Type | Default Access | How to Allow Phones / Other Devices |
+| :--- | :--- | :--- |
+| **Windows Standalone** (menu `1`) | Localhost `127.0.0.1` only | Open SillyTavern in your **host browser** → **Control Center → Advanced Settings → Engine & Service → Service Management → LAN Access**, set a password (recommended) via the wizard, and confirm restart. LAN URLs for phones are displayed automatically (`/v1` remains strictly loopback-only). |
+| **Linux / WSL2 / VPS Standalone** (menu `1`) | Localhost `127.0.0.1` only | **Local Desktop / WSL2**: Same WebUI toggle in the host browser;<br>**Headless Linux Server / VPS**: The WebUI toggle requires strict loopback access for safety — pass `--host 0.0.0.0` (with password/whitelist enabled) when configuring via CLI, or access over **SSH tunnel / Tailscale / reverse proxy**. |
+| **Docker / NAS** | Port published, but ST 1.19+ defaults to `whitelistMode: true` (may return `403`) | Not managed by the WebUI toggle; enable `basicAuthMode: true`, add trusted IPs to `whitelist` in `config/config.yaml`, or follow the installer prompt. |
+| **Existing SillyTavern / Manual Bundle** | **Preserves your existing network settings** | Keeps whatever remote/local access your SillyTavern already had; to expose a localhost-only instance, edit `listen: true` and `basicAuthMode` / `whitelist` in its own `config.yaml`. |
+
+> **Prefer not to configure it manually?** Just tell Antigravity: **"Enable phone / LAN access for my SillyTavern and set an access password"** — it can configure it for your install type automatically (on public servers, always keep password protection enabled or use Tailscale / an SSH tunnel; never expose SillyTavern unauthenticated to the public internet).
 
 ---
 
@@ -278,11 +323,14 @@ Because SillyTavern's built-in "Install Extension via Git URL" can only install 
 
 ## Deployment Modes
 
-| Mode | Best For | Notes |
+This plugin focuses on **Browser SillyTavern + ACP Mode** (no Antigravity Desktop required), organized into two primary architectures depending on whether `agy` and SillyTavern run on the same machine:
+
+| Architecture | Best For | How It Works |
 | :--- | :--- | :--- |
-| **Desktop + Standalone Browser** | Local full-screen SillyTavern experience | Direct chat in your browser with full UI |
-| **Desktop Aux Pane** | Embedding local or remote SillyTavern inside Antigravity | Supports `remoteStUrl` in `bridge-config.json` for zero-port-exposure proxying |
-| **Headless (`--headless-acp`)** | Linux servers, WSL2, Docker / NAS, pure CLI | Runs without Antigravity Desktop; graceful `SIGINT` / `SIGTERM` shutdown |
+| **Local All-in-One** (SillyTavern + `agy` together) | Windows / Linux / WSL2 desktop, NAS Docker | SillyTavern and `agy` CLI run on the same host or container; open SillyTavern directly in any browser with optional headless background service. Supports fresh standalone installs or attaching to an existing SillyTavern. |
+| **Split Remote-Node** (SillyTavern & `agy` separated) | SillyTavern on PC / NAS / Android Termux, `agy` on another host or VPS with stable network/proxy | SillyTavern installs **zero local `agy`** (only the <3 MB bridge & UI plugin) and pairs via a single `agy-node://v1/...` URI to an independent `agy-tavern-node` daemon. Login, quota refresh, chatting, and updates all happen inside the SillyTavern WebUI. |
+
+> **Note**: Antigravity Desktop Aux Pane embedding remains supported (Windows installer option `3`) for users who prefer a sidebar view; legacy Desktop Safe Mode (`safe`) is frozen/WIP — stay on the default ACP mode.
 
 ---
 
