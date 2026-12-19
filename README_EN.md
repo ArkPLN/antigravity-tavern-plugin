@@ -133,6 +133,39 @@ Updates preserve all character cards, chat history, port settings, and login ses
 
 ---
 
+## Best Practices (Caching, Reasoning Effort & Session Refresh)
+
+To maximize prompt-cache hit rates, keep first-token latency low, save quota, and keep long roleplay sessions sharp:
+
+### 1. Choosing Reasoning Effort (`low` / `medium` / `high`)
+- **`low` (Recommended daily driver)**: Fastest response, minimal thinking-token overhead, and natural pacing — ideal for everyday dialogue and steady story progression.
+- **`medium` (Complex lore / stricter formatting)**: Stronger character consistency, logic, and adherence to detailed rules or status-bar formats in longer multi-character scenes.
+- **`high` (On-demand only)**: Longest thinking chain, slower TTFT, and highest quota usage — best reserved for major plot turns or complex reasoning rather than left on continuously. Avoid switching tiers mid-session unless needed.
+
+### 2. Keeping Prefix Cache Alive & What Breaks Cache
+ACP incremental mode relies on Google's implicit prefix cache (typically **80%–95%** hit rate when warm). Prefix cache will miss and recompute once when:
+- **Idle gaps are too long**: Implicit cache TTL is dynamic — shorter contexts or lighter models often expire after **~5 minutes**, while larger contexts on flagship models commonly stay warm for **15–20 minutes** (check the live hit rate and freshness hint in the status bar / Usage Dashboard).
+- **Switching models or reasoning tiers mid-chat**: Changing between `low` / `medium` / `high` or different models breaks the cached prefix.
+- **Editing older messages, character cards, or presets**: Rewriting earlier turns or major prefix blocks alters the prompt prefix and triggers a cache rebuild on resync/refresh.
+- **Starting a fresh session, switching nodes, or applying system-prompt edits**: Turn 1 of any new ACP session is always `0%` cached; high cache hits resume from Turn 2 onward.
+- **Toggling read-only tools (`read_file`)**: Keep tool prompts disabled when not needed to save ~2.2K tokens of built-in tool instructions and avoid prefix churn.
+
+### 3. When to Rotate Sessions (Enable "Periodic Auto Refresh")
+Very long stateful sessions gradually dilute attention and risk hitting upstream auto-compaction. **We strongly recommend opening Control Center → Session Freshness Policy (`会话保鲜策略`) and enabling Periodic Auto Refresh (`定期自动换新`)**:
+- **By turn count**: **20–35 turns** (default: **25 turns**) balances sustained cache savings with periodic context cleanup.
+- **By context size**: **150K–300K tokens** (~**200K** is a good sweet spot for long stories; avoid going past **350K–500K**, as crossing `512K` may trigger upstream compaction first).
+- **Zero data loss**: Refreshing only starts a clean underlying ACP session and resyncs your current SillyTavern chat — it **never deletes or edits SillyTavern chat history**.
+- If you frequently edit character cards, lorebooks, or earlier turns mid-chat, also enable **Auto Clean on Major Edits (`大改自动洗白`)**.
+
+### 4. When to Manually Click "Fresh Session" (`换新会话`)
+Click **Fresh Session** in the status bar proactively whenever:
+- You changed **Control Center system prompts, prompt layers, or read-only tool settings** and want them active immediately;
+- You **deleted/edited earlier messages, branched the story, or swapped presets/character cards** and want to clear stale session memory;
+- The story starts a **new chapter/arc**, or responses begin showing **repetition, persona drift, or ignored formatting rules**;
+- You return after a long idle break (cache has already expired) and context is already large — starting clean is practically free at that point.
+
+---
+
 ## Feature Guide (Collapsed by Version)
 
 <details>
