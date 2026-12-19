@@ -36,7 +36,7 @@ A zero-dependency, compliant bridge plugin that connects **Google Antigravity** 
 - **Prompt Orchestration & Control Panel**: Includes 3-layer prompt orchestration (`AGENTS.md` / `systemPrompt` / Tail Reminder, global or per chat) and a read-only Tool Prompt library (`.md` / `SKILL.md` / Native Skill), plus Token Usage, Call Details, Quotas, and Diagnostic Logs.
 - **Remote Nodes & WebUI Updates**: Supports self-hosted Remote ACP Nodes (`agy-tavern-node`) with strictly manual switching, plugin-only installs without local `agy`, and manual one-click WebUI updates for plugins, remote nodes, and official `agy` CLI.
 - **Strict Security & Interaction Gate**: `/v1/*` is loopback-locked (`127.0.0.1` / `::1`) with a fail-closed `bridgeSecret`; write/edit/shell/external tools are physically disabled across two layers (only allowing workspace-scoped `read_file` when Tool Prompts are enabled); silent background extension API calls are automatically blocked (`HumanIntentGate`).
-- **Cross-Platform Deployment**: Supports one-command installers for Windows, Linux / WSL2, and Docker / NAS, plus prebuilt plugin bundles for clean SillyTavern installs (see [Feature Guide](#feature-guide-collapsed-by-version) below for per-version details).
+- **Cross-Platform Deployment**: Supports one-command installers for Windows, Linux / WSL2, and Docker / NAS, plus prebuilt plugin bundles for clean SillyTavern installs (see [Feature Reference](#feature-reference-collapsed-by-module) below and [Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases) for changelogs).
 
 ---
 
@@ -211,98 +211,21 @@ For security, standalone installs bind strictly to **localhost (`127.0.0.1`)** b
 
 ---
 
-## Feature Guide (Collapsed by Version)
+## Feature Reference (Collapsed by Module)
+
+> For version changelogs and prebuilt plugin bundles, see [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases).
 
 <details>
-<summary><strong>v0.0.6: Official Web Login & Logout, Remote Auth/Model Self-Heal, Windows Quota Fixes, Narrative Agent Isolation & Chunking Tuning</strong></summary>
+<summary><strong>Status Bar, Control Panel & 3-Layer Prompt Orchestration</strong></summary>
 
-### Official Web Login, Logout & Cross-Node Guards
-- **Official Login & Logout Flow**: Uses official `agy login --no-browser` (with automatic fallback for older CLIs) and adds an explicit **Logout** (`退出登录`) button in Control Center with 5-second in-place second-click confirmation, invoking `agy logout` on local or remote nodes and clearing model, quota, context, and in-memory prompt-trace caches on confirmation.
-- **Cross-Node & Active-Turn Safety**: `start`, `submit`, `cancel`, and `logout` all validate `expectedNodeId` so switching nodes in another tab can never misroute an authorization code; active local or remote turns (including gaps between multi-chunk sends) reject auth writes with HTTP 409, and transport teardown defers until the active turn finishes.
-- **Console & Status-Bar Concurrency Guards**: Auth actions, manual refreshes, and usage dashboard metadata sync share monotonic generation/token guards (preserving the login wizard on 409 `auth_busy`), and status-bar quota refreshes plus first-paint sync drop stale cross-node or post-logout responses.
-
-### Remote Auth Sync, Model Dropdown Self-Heal & Drawer Toggle
-- **Fixed Remote "Signed-Out Loop"**: Reconciles remote auth against `agy login --status` (30s cache, single-flight dedup, 30s post-login grace window), stops treating onboarding banners as signed out, and adds per-node `authEpoch` so late health or quota probes cannot resurrect a logged-out account.
-- **Fixed Greyed-Out Remote Model Picker & Quota Mismatch**: Stops caching empty remote model lists for 5 minutes, distinguishes unconfirmed (`unknown`) cold-start SSE states from authoritative sign-out so newly loaded models are not wiped, enables remote lazy probing with late SSE recovery and post-auth backfill, fixes remote `STATUS_UPDATE` overwriting remote quotas with local ledger data, and clears stale remote model/quota caches on reconnect while reporting real auth state.
-- **Extension Drawer Status-Bar Toggle**: Adds a bidirectional **Expand / Collapse Status Bar** button inside SillyTavern's `Antigravity Tavern Bridge` extension drawer so users can always restore the status bar even when third-party themes hide the collapsed capsule.
-
-### Windows CLI Resolution, Official Quota Protocol & Batch Hardening
-- **Fixed Windows Quota Failures**: Resolves native `agy.exe` and `%LOCALAPPDATA%\agy\bin\agy.exe` before `PATH`-verified `.cmd`/`.bat` shims so missing `PATH` entries no longer short-circuit on `agy.cmd`; shares a hardened `cmd.exe /d /v:off /s /c` wrapper that removes Node 24 `DEP0190` warnings and blocks delayed expansion, embedded quotes, and control characters (login paths remain strictly `shell: false` with zero `.cmd`/`.bat`).
-- **Quota Parsing & Diagnostics**: Hardens `/usage` TSV parsing (UTF-8 BOM, ANSI escapes, 3-column rows), preserves `--app-data-dir` isolation with dedicated unsupported-flag classification, aligns remote (35s) and frontend (45s) timeouts, keeps same-epoch cached quotas on refresh failure without reporting false success, and maps common internal error codes to clear messages.
-
-### Narrative Agent Isolation, Prompt Inspector & Chunk Limit Tuning
-- **Dedicated Narrative Agent & Session Concurrency**: Maintains `.agents/agents/agy-tavern-narrative.md` per workspace (toggling `read_file` vs `tools: []` dynamically, with automatic fallback when an older `agy` CLI rejects `--agent`), serializes concurrent first-time session creation per `chatKey`, enforces `expectedSessionId` on local multi-chunk sends, and displays a clear prompt-change notice with a one-click session refresh button in Control Center.
-- **Per-Node Prompt Inspector, Built-In Base Row & Usage Details Polish**: Isolates in-memory prompt traces strictly by `nodeId` so switching back to local never displays remote turn bodies, removes recency guessing on short-ID prefix collisions, introduces a Gemini-calibrated local token estimator, and adds a read-only "AGY Built-In" (`AGY 内置`) row at the top of first-turn full sends showing dynamically estimated underlying system-prompt overhead; Usage Details now numbers steps per session starting at `#1` and appends compact `MM-DD HH:MM` timestamps for standard SillyTavern multi-chat saves so same-character chats remain distinguishable.
-- **Chunk Limit & Consistent KiB Units**: Raises `ACP_USER_INPUT_SAFE_CHUNK_BYTES` from `180,000 B` to `188,000 B` (based on `agy 1.6.1` measurements: 192,000 B hard cap, ~416 B wrapper overhead, zero CRLF expansion), unifies chunk notice messages, SSE `totalKb`, and diagnostics on `1 KB = 1024 B` (reporting safe limit vs ~187 KB hard cap), eliminates spread-push stack overflow on dense inputs, and fails closed if chunk planning errors on oversized text.
+- **Status Bar Capsule**: Shows live ACP status, one-click model & reasoning-effort switcher, context % and implicit prefix cache hit rate %, official 5h/weekly quotas (`G5h` / `G周`), elapsed time since last turn, and one-click Fresh Session (plus a backup Expand/Collapse toggle inside SillyTavern's extension drawer).
+- **5-Tab Control Panel**: Token Usage (with per-node filtering), Call Details (per-session `#1` step numbering, multi-chat timestamps, and Prompt Inspector with first-turn "AGY Built-In" base estimate), Control Center (with official Web Login/Logout, Session Freshness Policy, and 2-group Advanced Settings), Prompt Orchestration, and Diagnostic Logs (zero prompt/chat content logged).
+- **3-Layer Prompt Orchestration**: Manage `AGENTS.md` (top priority, 24 KB cap), `systemPrompt` (session-level), and Tail Reminder (per-turn / every N turns / manual without breaking prefix cache) in both Visual and Raw modes, globally or per individual chat.
 
 </details>
 
 <details>
-<summary><strong>v0.0.5: Clean SillyTavern Remote-Only Setup, Release-Bundle WebUI Self-Update & Installer UX Polish</strong></summary>
-
-### Clean SillyTavern Client Setup (Zero Local `agy`)
-- **Sticky Remote-Only Mode Across Installers**: Windows (`-SkipAgy`), Linux (`--skip-agy`), and Docker (`enable --remote-only`) can install only the SillyTavern bridge & console without local `agy`. The preference is persisted across subsequent updates (restore local `agy` anytime with `-WithAgy` / `--with-agy` / `--full`).
-- **Prebuilt Release Bundles**: Extract `agy-tavern-st-plugin-bundle-v0.0.5.zip` (or `.tar.gz` + `SHA256SUMS.txt`) directly into your SillyTavern root directory. The Windows ZIP includes an interactive `enable-agy-plugin.bat` helper that enables `enableServerPlugins: true` and optionally restarts that SillyTavern instance.
-- **Non-Destructive Zero-Node Bootstrap**: Auto-generates and persists `bridgeSecret` on first boot without hijacking your existing SillyTavern Custom API until a remote node is explicitly activated, and shows a clear dismissible onboarding banner if the server plugin returns HTTP 404.
-
-### Bare-Metal Release-Bundle WebUI Self-Update & Console Polish
-- **Zero-Dependency WebUI Self-Update (`release-bundle`)**: Bare-metal installs from Release ZIPs or standard external copies can check and update directly from **Control Center → Advanced Settings → Running Nodes** without local `agy`, Git, npm, or `tar` — downloading the official GitHub Release `.tar.gz`, verifying `SHA256SUMS.txt`, and atomically replacing the 5 core plugin files before prompting a restart.
-- **Export Pairing URI in Edit Dialog**: Edit any existing remote node and use the compact **Export Pairing URI** button (5-second in-place two-click confirmation, zero flicker/dropped clicks, clipboard-first with zero plaintext persisted in DOM, plus a temporary readonly fallback with a Hide button when clipboard access is blocked).
-- **UI & Stability Fixes**: Compact "Local Not Installed" card when local `agy` is absent, fixed sticky zero-node banners after activating a remote node, and revision-guarded the Edit Node modal so background state refreshes never tear down dialog DOM or swallow clicks.
-
-### High-Recall Installer Discovery & UX Polish
-- **Multi-Signal SillyTavern Discovery**: Removes the rigid `silly|tavern` folder-name filter and validates structural fingerprints across the current & script directories (self, up to 4 ancestors, arbitrary-named 1st-level children), previously attached roots, all local fixed drives and common install containers, read-only Windows desktop `.lnk` shortcuts, and Linux `/proc/<pid>/cwd` running Node processes.
-- **Native Windows Folder Picker (`B`)**: Press `B` in the interactive Windows installer to open the native Folder Browser Dialog — no more manually copying paths in elevated terminals where drag-and-drop is blocked by UIPI.
-- **Streamlined Flows**: Upfront `enableServerPlugins: true` consent, `--quiet` export to avoid duplicate completion banners, targeted running-instance restart prompts with port-release polling, and clearer Docker `remote-only` uninstall & menu-3 wording.
-
-</details>
-
-<details>
-<summary><strong>v0.0.4: Remote ACP Nodes, Full-Platform WebUI One-Click Updates & 2-Group Advanced Settings</strong></summary>
-
-### Control Center & 2-Group Advanced Settings
-
-- **Slimmed Control Center**: The main view focuses on 4 high-frequency cards (Runtime & Session Status, Account Login, Session Freshness Policy, Usage Guide).
-- **Advanced Settings (2 Groups)**:
-  - **Running Nodes (`运行节点`, default)**: Unified hub to add, test, switch, check versions, update the local plugin or remote nodes, upgrade `agy` CLI, and restart the Tavern service (Launcher / NAS Docker / Linux `systemd`) or remote nodes.
-  - **Engine & Service (`引擎与服务`)**: Ordered top-to-bottom as **Service Management** (LAN access toggle for Launcher-managed installs) → **Incremental Engine Compatibility** (assistant prefill compatibility) → **Engine Mode**.
-
-### Full-Platform WebUI One-Click Updates
-
-- **Strictly Manual**: Zero background polling or silent auto-updates. Clicking **Update Plugin / Update Node** executes immediately (with same-commit short-circuiting); **Upgrade `agy`**, **Restart Node**, and **Restart Service** require a **5-second second-click confirmation** and block during active generation (HTTP 409).
-- **Local Plugin**: Linux / Windows Git installs build in an isolated worktree with lockfile-aware `npm ci` and automatic rollback on failure; **NAS Docker full mode (Plan B)** builds inside the container and atomically publishes to writable bind-mounted plugin volumes with **zero `/var/run/docker.sock`**. In `remote-only` mode, the plugin directories are read-only (`:ro`). Run `bash agy-bridge/docker-setup.sh update` on the host.
-- **Remote Nodes**: Linux `systemd`, silent windowless Windows `node.exe` respawn, and Docker `/data/runtime-dist/` Plan B hot updates.
-- **In-Place Safe `agy` CLI Upgrade**: Downloads from the fixed `antigravity.google` official installer, backs up the existing binary, verifies `--version`, auto-rolls back on any failure, and hot-reloads idle ACP child processes without restarting SillyTavern.
-- **Security Guards**: Public plaintext `http://` nodes are hard-blocked from remote updates, `agy` upgrades, restarts, and web login (HTTP 403). No custom repo URL, branch, script URL, or shell arguments are accepted from the WebUI.
-
-### Remote ACP Node (Multi-Node Deployment)
-
-Advanced users can decouple the SillyTavern host (frontend, chat saves, prompt orchestration) from one or more self-hosted remote `agy` runtimes (`agy-tavern-node`) on Linux, Windows, or Docker:
-
-- **Strictly Manual Switching**: Every node switch is explicitly triggered by the user — zero account pooling, zero 429 auto-failover, and zero load balancing.
-- **Private Internal Protocol Only**: `agy-tavern-node` exposes only `/node/v1/*` with constant-time 256-bit Bearer authentication and per-IP rate limiting — never `/v1/chat/completions` or any public OpenAI proxy.
-- **One-Click Deployment & Pairing**: Choose option `4` in any platform installer to deploy a remote node with adaptive networking (Mesh VPN / LAN / built-in ECDSA P-256 self-signed HTTPS / reverse proxy) and paste the generated `agy-node://v1/...` pairing URI in **Advanced Settings → Running Nodes → Add Remote Node**.
-- **Per-Node Usage Filtering**: Filter token usage statistics by active node, individual node, or all nodes combined.
-
-#### Connecting an Existing Clean SillyTavern (Zero Local `agy`)
-
-Because SillyTavern's built-in "Install Extension via Git URL" can only install frontend UI extensions and cannot install server plugins (`agy-tavern-bridge`), an existing clean SillyTavern instance needs both the server bridge plugin and UI console installed together (under 3 MB combined, zero third-party dependencies). Two fast paths are supported:
-
-1. **Option 1 (Recommended): One-Command Installers in Remote-Only Client Mode (Auto-Config, Zero Manual Edits & Sticky Updates)**
-   - **Windows**: Choose menu `2` (or `1`) and pick the plugin-only option (skip local `agy`), or pass `-SkipAgy` directly (remembered across `-Update`; pass `-WithAgy` to restore local `agy`).
-   - **Linux**: Choose menu `2` (or `1`) and skip local `agy`, or pass `--skip-agy` directly (remembered across `--update`; pass `--with-agy` to restore local `agy`).
-   - **Docker / NAS**: Choose menu `1` and pick Remote-Only Plugin Mode, or run `enable --remote-only` (alias `--skip-agy`). This preserves the official ST image and custom Compose overrides without rebuilding the image or installing `agy`. Use a local plugin bundle (`--bundle-file` or `--bundle-dir`) to install offline without a proxy. The default online installer requires host access to GitHub Releases, through a proxy if needed. Use `--bundle-sha256` to verify a bundle file and `--full` to switch back to full mode.
-2. **Option 2 (Offline / Manual / macOS / Termux): Prebuilt GitHub Release Plugin Bundle (Extract & Go)**
-   - Download `agy-tavern-st-plugin-bundle-v0.0.6.zip` (or `agy-tavern-st-plugin-bundle-v0.0.6.tar.gz` + `SHA256SUMS.txt`) from GitHub Releases.
-   - **Extract and merge into your SillyTavern root directory (no overwrite prompt on first install is normal; overwrite existing files when upgrading)** — `plugins/agy-tavern-bridge/` and `public/scripts/extensions/third-party/agy-tavern-bridge-ui/` are pre-arranged so both server and UI plugins land in place in a single extraction.
-   - Enable server plugins: on Windows, double-click `enable-agy-plugin.bat` in the SillyTavern root directory to enable `enableServerPlugins: true` and optionally auto-restart that SillyTavern instance; on other platforms, ensure `enableServerPlugins: true` in `config.yaml` (or set `SILLYTAVERN_ENABLESERVERPLUGINS=true` in Docker) and restart SillyTavern. No local `agy`, no Git/Node build, and no disabling CSRF required (`bridgeSecret` is auto-generated and persisted on first boot). On bare-metal installs, subsequent updates can be checked and installed with one click from **Control Center → Advanced Settings → Running Nodes**, then take effect after restarting SillyTavern.
-
-**Pairing**: Restart SillyTavern, open **Control Center → Advanced Settings → Running Nodes → Add Remote Node**, paste the `agy-node://v1/...` pairing URI, and save & enable to start chatting.
-
-</details>
-
-<details>
-<summary><strong>v0.0.3: Read-Only Tool Prompt Library (.md / SKILL.md / Native Skill) & Read Policy</strong></summary>
+<summary><strong>Read-Only Tool Prompt Library (.md / SKILL.md / Native Skill)</strong></summary>
 
 - **Three Progressive Modes**: Standard `.md` (lowest overhead, per-chat isolated), `SKILL.md` (YAML Frontmatter for stronger adherence), and Native Skill (`.agents/skills/` inside the isolated plugin workspace, preserving the `24,000 B` `AGENTS.md` budget).
 - **Read Policy Toggle**: Switch between **Mandatory Read** (default: read once per session, never re-read) and **On-Demand Read**.
@@ -311,11 +234,11 @@ Because SillyTavern's built-in "Install Extension via Git URL" can only install 
 </details>
 
 <details>
-<summary><strong>v0.0.2: Dark-Blue Control Panel, Status Bar Capsule & 3-Layer Prompt Orchestration</strong></summary>
+<summary><strong>Remote ACP Nodes & Full-Platform WebUI Updates</strong></summary>
 
-- **Status Bar Capsule**: Shows live ACP status, one-click model & reasoning-effort switcher, context % and implicit prefix cache hit rate %, official 5h/weekly quotas (`G5h` / `G周`), elapsed time since last turn, and one-click Fresh Session.
-- **5-Tab Control Panel**: Token Usage, Call Details (with prompt & diff inspector), Control Center, Prompt Orchestration, and Diagnostic Logs (zero prompt/chat content logged), with automatic last-tab memory.
-- **3-Layer Prompt Orchestration**: Manage `AGENTS.md` (top priority, 24 KB cap), `systemPrompt` (session-level), and Tail Reminder (per-turn / every N turns / manual without breaking prefix cache) in both Visual and Raw modes, globally or per individual chat.
+- **Remote ACP Node (Multi-Node Deployment)**: Decouple SillyTavern from one or more self-hosted remote `agy` runtimes (`agy-tavern-node`) on Linux, Windows, or Docker. Choose option `4` in any platform installer to deploy a remote node with adaptive networking (Mesh VPN / LAN / built-in ECDSA P-256 self-signed HTTPS / reverse proxy) and paste the `agy-node://v1/...` pairing URI in **Control Center → Account Login → Advanced Settings → Running Nodes → Add Remote Node**. Switching is strictly manual — zero account pooling, zero 429 auto-failover, and zero OpenAI proxy exposure.
+- **Zero-Local-`agy` Client Setup**: Use `-SkipAgy` (Windows), `--skip-agy` (Linux), `enable --remote-only` (Docker), or extract the prebuilt Release plugin bundle directly into your SillyTavern root directory.
+- **Manual WebUI One-Click Updates**: Open **Control Center → Advanced Settings → Running Nodes → Check Versions** to update local plugins (Git worktree, bare-metal Release bundle, or NAS Docker Plan B without `docker.sock`), remote nodes, or official `agy` CLI (atomic backup + `--version` verification + rollback), and restart managed services or nodes. Public plaintext `http://` nodes are blocked from remote login/updates (HTTP 403).
 
 </details>
 
