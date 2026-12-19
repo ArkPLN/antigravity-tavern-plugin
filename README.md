@@ -12,7 +12,7 @@
 
 通过官方标准 **ACP 协议**（`agy acp --stdio`），将 Google Antigravity 无缝接入**原版 SillyTavern** 的零依赖合规桥接插件。
 
-- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、3ms 实时打断、1M 超长上下文直发~~别这么做~~与 90%+ 隐式前缀缓存命中。
+- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、一键实时打断、超大上下文自动分片直发（支持 1M 窗口~~别这么做~~）；采用有状态增量会话与隐式前缀缓存，实测从第 2～3 轮起缓存命中率可达 90% 以上。
 - **原版 SillyTavern 零魔改**：纯官方服务端插件（`agy-tavern-bridge`）与前端扩展（`agy-tavern-bridge-ui`）实现，核心运行时零第三方依赖；原生兼容预设、角色卡、世界书与扩展插件（已通过 naiv1.3.10 数据库召回测试）。
 - **提示词编排与控制台**：支持三层提示词编排（`AGENTS.md` / `systemPrompt` / 尾部提醒，可按单对话定制）与只读工具提示词库（`.md` / `SKILL.md` / 原生 Skill），配套 Token 用量、调用明细、配额与诊断日志面板。
 - **远端节点与网页更新**：支持部署独立远端运行节点（`agy-tavern-node`）并纯手动切换，支持免本机 `agy` 只装酒馆前后端插件，并可在网页端手动一键更新插件、远端节点与官方 `agy` CLI。
@@ -274,7 +274,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 - **`overflowCacheDir`**：超长溢出本地缓存目录，缺省 `<os.tmpdir()>/ctx-cache`（可用 `AGY_TAVERN_OVERFLOW_CACHE_DIR` 覆盖）。
 - **`systemMessageTemplate`**：可选外层包装模板（需包含 `{{content}}` 占位符）。
 - **`remoteStUrl`**：桌面端纯代理开关（可用 `AGY_TAVERN_REMOTE_ST_URL` 覆盖），填写后跳过本地 ST 启动，直接在本机 `127.0.0.1` 反代远端酒馆。
-- **`acpAppDataDir` / `acpCommand` / `acpArgs`**：ACP 子进程隔离数据目录（缺省 `antigravity-tavern-acp`）、可执行文件与附加参数。
+- **`acpAppDataDir` / `acpCommand` / `acpArgs`**：ACP 子进程隔离数据目录（缺省 `antigravity-tavern-acp`）、可执行文件与自定义启动参数数组（**非空时会覆盖整组默认启动参数并跳过默认 `--agent`**，保留默认启动方式请留空）。
 
 </details>
 
@@ -328,7 +328,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 ### 4. 换新会话后，剧情记忆怎么控制？
 
-**换新会话不会让角色失忆**：它关闭的是累积了冗余噪声的旧 ACP 会话；下一轮发消息时，插件会自动把 SillyTavern 当前发出的完整预设、角色卡、世界书与聊天记录全量同步到新会话（单次超 188 KB 时自动无损分片注入）。
+**换新会话不会让角色失忆**：它关闭的是累积了冗余噪声的旧 ACP 会话；下一轮发消息时，插件会自动把 SillyTavern 当前发出的完整预设、角色卡、世界书与聊天记录全量同步到新会话（单次超 188 KB 时自动无损分片注入，单轮最多 6 片、约 1.1 MB）。
 
 需要注意的是，换新会话只能洗掉旧会话里的「过程冗余」，**洗不掉酒馆本轮自己发出的纯聊天体量**。如果聊到上百楼仍把全部楼层直接发给模型，单轮本身超过阈值后换新也压不下来（插件内置防死循环保护：新会话首轮已超阈值时会自动暂停按上下文换新并提示整理上下文）。因此长剧情建议按以下优先级控制记忆：
 
@@ -496,7 +496,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 
 ### 信息收集说明与第三方请求域名披露
 
-**信息收集说明**：本插件不进行任何形式的信息收集、遥测或数据上报，所有对话、配置与统计记录均仅存储于用户本地设备；若您主动配置并启用了自建远端运行节点（Remote ACP Node），仅当前活跃对话实际生效的 `AGENTS.md` 与已启用的工具读取提示词文件会按需同步到您自建远端节点的工作区目录（`<nodeDataDir>/clients/<clientInstanceId>/acp-workspace/`，切回其他对话或清空/卸载远端节点数据目录即可清理）。
+**信息收集说明**：本插件不进行任何形式的信息收集、遥测或数据上报，所有对话、配置与统计记录均仅存储于用户本地设备；若您主动配置并启用了自建远端运行节点（Remote ACP Node），落盘同步到远端工作区目录（`<nodeDataDir>/clients/<clientInstanceId>/acp-workspace/`）的文件仅限当前活跃对话实际生效的 `AGENTS.md` 与已启用的工具读取提示词文件（切回其他对话或清空/卸载远端节点数据目录即可清理），发起生成时本轮提示词正文（可能含角色卡、世界书与聊天记录）也会传输至该自建远端节点交由其 `agy` 转发模型，请仅连接您自己信任的节点。
 
 第三方请求域名披露：
 
@@ -512,7 +512,6 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 npm run typecheck       # TypeScript 严格类型检查
 npm run build           # 类型检查 + 6 路 esbuild 打包 + node:* 依赖纯度校验
 npm run package:st      # 基于 dist/ 生成免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.6.zip / .tar.gz + SHA256SUMS.txt）
-npm test                # 隔离单测（运行于 os.tmpdir()，不触碰真实运行目录）
 agy plugin validate .   # 官方插件清单与 hooks 校验
 ```
 
