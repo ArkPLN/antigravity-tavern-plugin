@@ -333,7 +333,14 @@ $script:AgyZhB64 = (
   'InN0X2Jyb3dzZV9lcnJvciI6IuaXoOazleaJk+W8gOmAieaLqeeql+WPo++8jOivt+aUueeUqOe8' +
   'luWPt+aIluaJi+WKqOi+k+WFpeOAgiIsInN0X21hbmFnZWQiOiLkuI3og73lsIbmiZjnrqHphZLp' +
   'pobkvZzkuLrlpJbpg6jphZLppobmjqXlhaXjgIIiLCJleHRfbGlua19lcnJvciI6IuaXoOazleeh' +
-  'ruiupOebruW9lemTvuaOpeeahOWunumZhei3r+W+hOOAgiJ9'
+  'ruiupOebruW9lemTvuaOpeeahOWunumZhei3r+W+hOOAgiIsImxvY2tfcmVwYWlyZWQiOiLlt7Lo' +
+  'v5jljp8gbnBtIOiHquWKqOihpeWFpeeahOagueWMhSBsaWNlbnNlIOWtl+aute+8iHBhY2thZ2Ut' +
+  'bG9jay5qc29u77yJ44CCIiwicHVsbF9mYWlsZWQiOiJnaXQgcHVsbCAtLWZmLW9ubHkg5aSx6LSl' +
+  '77yM5pu05paw5bey5Lit5q2i44CC6K+35qOA5p+l5pys5Zyw5L+u5pS544CB5YiG5pSv54q25oCB' +
+  '5oiW572R57uc6L+e5o6l44CCIiwiZGVwc19mYWlsZWQiOiJucG0g5L6d6LWW5a6J6KOF5aSx6LSl' +
+  '77yIZXhpdD17MH3vvInjgIIiLCJ1cGRhdGVfY2hlY2tfdW5rbm93biI6IuacquiDveiOt+WPlui/' +
+  'nOeoi+eJiOacrOOAgkdpdCDku5PlupPlv4Xpobvmi4nlj5bmiJDlip/lkI7miY3kvJrmnoTlu7rj' +
+  'gIIiLCJ1cGRhdGVfcmV0cnkiOiLmmK/lkKbnu6fnu63lsJ3or5Xmm7TmlrDvvJ9bWS9uXSJ9'
 )
 $script:M = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($script:AgyZhB64)) | ConvertFrom-Json
 
@@ -1652,6 +1659,47 @@ function Test-ExistingRemoteNode {
   return $false
 }
 
+function Repair-KnownLockfileDrift {
+  param([string]$RepoDir)
+  if (-not (Test-Path -LiteralPath (Join-Path $RepoDir 'package-lock.json') -PathType Leaf)) { return }
+  & git.exe -C $RepoDir diff --cached --quiet -- package-lock.json
+  if ($LASTEXITCODE -ne 0) { return }
+  & git.exe -C $RepoDir diff --quiet -- package-lock.json
+  if ($LASTEXITCODE -ne 1) { return }
+  $summary = & git.exe -C $RepoDir diff --summary -- package-lock.json
+  if ($LASTEXITCODE -ne 0 -or $summary) { return }
+  $headBlob = & git.exe -C $RepoDir rev-parse --verify HEAD:package-lock.json
+  if ($LASTEXITCODE -ne 0) { return }
+  $workBlob = & git.exe -C $RepoDir hash-object -- package-lock.json
+  if ($LASTEXITCODE -ne 0) { return }
+  # Only the root Apache-2.0 license line differs in these exact blob pairs.
+  $known = @(
+    '0ae69b68286e0d29ddc69c4b8dedeba505b7872a:c1c33e6973c183503c5a22231fae0b3c8ebb97b4'
+    '2f264e73fcdc56141a0caf1b40a16e462acb957e:26847309cda2a01b9cbac5999ee92fa353f009ab'
+    '199553045b65c4cd7cfb2a6bb7ebbe54e0199ab1:5802d088a2b7f0224ed5f5f2ef2d1e01ae43e266'
+  )
+  if ($known -notcontains "$($headBlob):$workBlob") { return }
+  & git.exe -C $RepoDir checkout -- package-lock.json
+  if ($LASTEXITCODE -ne 0) { throw 'Cannot restore package-lock.json.' }
+  Write-Ok $script:M.lock_repaired
+}
+
+function Install-RepoDependencies {
+  param([string]$RepoDir)
+  Write-Step $script:M.npm_installing
+  Push-Location -LiteralPath $RepoDir
+  try {
+    if (Test-Path -LiteralPath 'package-lock.json' -PathType Leaf) {
+      & npm.cmd ci --include=dev --no-audit --no-fund
+    } else {
+      & npm.cmd install --no-audit --no-fund
+    }
+    if ($LASTEXITCODE -ne 0) { throw (Format-Msg $script:M.deps_failed @($LASTEXITCODE)) }
+  } finally {
+    Pop-Location
+  }
+}
+
 function Invoke-AgyTavernUpdate {
   param(
     [string]$ExplicitInstallDir = '',
@@ -1700,7 +1748,7 @@ function Invoke-AgyTavernUpdate {
       Write-Host (Format-Msg $script:M.update_ver_remote @($snap.RemoteLabel))
     }
   } else {
-    Write-WarnLine $script:M.update_remote_unknown
+    Write-WarnLine $script:M.update_check_unknown
   }
 
   if (-not $NonInteractiveFlag -and -not [Console]::IsInputRedirected) {
@@ -1719,7 +1767,7 @@ function Invoke-AgyTavernUpdate {
         return
       }
     } else {
-      $ans = (Read-Host $script:M.update_confirm_offline).Trim()
+      $ans = (Read-Host $script:M.update_retry).Trim()
       if ($ans -match '^(?i)n(o)?$') {
         Write-Step $script:M.update_cancelled
         return
@@ -1730,27 +1778,17 @@ function Invoke-AgyTavernUpdate {
   $ClientMode = Ensure-ClientAgy $ClientMode (-not $NonInteractiveFlag -and -not [Console]::IsInputRedirected)
   if (Test-Path -LiteralPath (Join-Path $repoDir '.git')) {
     Write-Step (Format-Msg $script:M.repo_updating @($repoDir))
-    try {
-      & git.exe -C $repoDir pull --ff-only
-      if ($LASTEXITCODE -ne 0) {
-        Write-WarnLine $script:M.repo_pull_warn
-      }
-    } catch {
-      Write-WarnLine $script:M.repo_pull_warn
-    }
+    Repair-KnownLockfileDrift -RepoDir $repoDir
+    & git.exe -C $repoDir pull --ff-only
+    if ($LASTEXITCODE -ne 0) { throw $script:M.pull_failed }
   }
 
   $updatedAny = $false
   $updatedDesktop = $false
 
+  Install-RepoDependencies -RepoDir $repoDir
   Push-Location -LiteralPath $repoDir
   try {
-    Write-Step $script:M.npm_installing
-    & npm.cmd install
-    if ($LASTEXITCODE -ne 0) {
-      throw (Format-Msg $script:M.npm_install_err @($LASTEXITCODE))
-    }
-
     Write-Step $script:M.build_only_running
     & npm.cmd run build
     if ($LASTEXITCODE -ne 0) {
@@ -2467,6 +2505,7 @@ function Update-RemoteNode {
   $RepoDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RepoDir)
   $running = @(Get-RunningRemoteNode $RepoDir)
   if (-not (Test-Path -LiteralPath (Join-Path $RepoDir '.git'))) { throw 'Node update requires a Git checkout.' }
+  Repair-KnownLockfileDrift -RepoDir $RepoDir
   & git.exe -C $RepoDir pull --ff-only
   if ($LASTEXITCODE -ne 0) { throw 'Git pull failed. Node update cancelled.' }
   $expected = & git.exe -C $RepoDir rev-parse --short HEAD
@@ -2499,11 +2538,9 @@ function Update-RemoteNode {
 
 function Build-RemoteNode {
   param([string]$InstallDir)
+  Install-RepoDependencies -RepoDir $InstallDir
   Push-Location -LiteralPath $InstallDir
   try {
-    Write-Step $script:M.npm_installing
-    & npm.cmd install
-    if ($LASTEXITCODE -ne 0) { throw (Format-Msg $script:M.npm_install_err @($LASTEXITCODE)) }
     Write-Step $script:M.node_build
     & node.exe scripts/build.mjs --only-remote-node --skip-typecheck
     if ($LASTEXITCODE -ne 0) { throw (Format-Msg $script:M.build_err @($LASTEXITCODE)) }
@@ -2911,7 +2948,9 @@ function Invoke-AgyTavernSetup {
 
     if (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
       Write-Step (Format-Msg $script:M.repo_updating @($InstallDir))
-      try { & git.exe -C $InstallDir pull --ff-only } catch { Write-WarnLine $script:M.repo_pull_warn }
+      Repair-KnownLockfileDrift -RepoDir $InstallDir
+      & git.exe -C $InstallDir pull --ff-only
+      if ($LASTEXITCODE -ne 0) { Write-WarnLine $script:M.repo_pull_warn }
     } else {
       Write-Step (Format-Msg $script:M.repo_cloning @($RepoUrl))
       & git.exe clone $RepoUrl $InstallDir
@@ -2989,11 +3028,9 @@ function Invoke-AgyTavernSetup {
 
   if (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
     Write-Step (Format-Msg $script:M.repo_updating @($InstallDir))
-    try {
-      & git.exe -C $InstallDir pull --ff-only
-    } catch {
-      Write-WarnLine $script:M.repo_pull_warn
-    }
+    Repair-KnownLockfileDrift -RepoDir $InstallDir
+    & git.exe -C $InstallDir pull --ff-only
+    if ($LASTEXITCODE -ne 0) { Write-WarnLine $script:M.repo_pull_warn }
   } else {
     Write-Step (Format-Msg $script:M.repo_cloning @($RepoUrl))
     & git.exe clone $RepoUrl $InstallDir
@@ -3002,14 +3039,9 @@ function Invoke-AgyTavernSetup {
     }
   }
 
+  Install-RepoDependencies -RepoDir $InstallDir
   Push-Location -LiteralPath $InstallDir
   try {
-    Write-Step $script:M.npm_installing
-    & npm.cmd install
-    if ($LASTEXITCODE -ne 0) {
-      throw (Format-Msg $script:M.npm_install_err @($LASTEXITCODE))
-    }
-
     if ($selectedMode -eq 'desktop') {
       Write-Step $script:M.deploy_running
       & npm.cmd run deploy

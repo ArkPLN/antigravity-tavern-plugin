@@ -2678,6 +2678,15 @@ cmd_node_pair() {
   printf '\n%s\n\n' "$uri"
 }
 
+is_source_tree() {
+  local dir="$1"
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -e "$dir/.git" ] || [ -f "$dir/plugin.json" ]; then return 0; fi
+    dir="${dir%/*}"
+  done
+  return 1
+}
+
 resolve_node_data_dir() {
   # 未显式指定 --node-dir 时，若已有同名容器则优先沿用其原有宿主机数据目录
   if [ "$NODE_DATA_DIR_EXPLICIT" -eq 0 ] && command -v docker >/dev/null 2>&1; then
@@ -2703,7 +2712,7 @@ resolve_node_data_dir() {
   local suggested_dir=""
   if [ -n "$ST_DIR" ] && [ -d "$ST_DIR" ] && [ -w "$ST_DIR" ]; then
     suggested_dir="${ST_DIR}/agy-tavern-node-docker"
-  elif [ -n "${PWD:-}" ] && [ "$PWD" != "/" ] && [ "$PWD" != "/tmp" ] && [ -w "$PWD" ]; then
+  elif [ -n "${PWD:-}" ] && [ "$PWD" != "/" ] && [ "$PWD" != "/tmp" ] && [ -w "$PWD" ] && ! is_source_tree "$(pwd -P)"; then
     suggested_dir="${PWD}/agy-tavern-node-docker"
   else
     suggested_dir="/tmp/agy-tavern-node-docker"

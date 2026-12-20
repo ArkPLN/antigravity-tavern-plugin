@@ -111,6 +111,10 @@ export const UPDATE_CHECK_GIT_TIMEOUT_MS = 10_000;
 export const UPDATE_CHECK_HTTP_TIMEOUT_MS = 8_000;
 
 async function run(d: UpdateDeps, file: string, args: string[], cwd = d.cwd, timeout = 120_000) {
+  return (await runRaw(d, file, args, cwd, timeout)).trim();
+}
+
+async function runRaw(d: UpdateDeps, file: string, args: string[], cwd = d.cwd, timeout = 120_000) {
   const env = { ...(d.env ?? process.env) };
   delete env.AGY_PLUGIN_UPDATE_REPO_URL;
   env[AGY_DISABLE_AUTO_UPDATE_ENV_KEY] = AGY_DISABLE_AUTO_UPDATE_ENV_VALUE;
@@ -124,9 +128,9 @@ async function run(d: UpdateDeps, file: string, args: string[], cwd = d.cwd, tim
   const result = await (d.execFileFn ?? execute)(file, args, {
     cwd, env, timeout, windowsHide: true, encoding: 'utf8',
   });
-  if (typeof result === 'string') return result.trim();
+  if (typeof result === 'string') return result;
   if ('code' in result && result.code) throw new Error('命令执行失败');
-  return result.stdout.toString().trim();
+  return result.stdout.toString();
 }
 
 function version(value: unknown): string {
@@ -884,19 +888,55 @@ const rootLaunchers = new Set([
   '启动酒馆.bat', '启动酒馆-浏览器模式.bat', '启动远端节点.bat', '停止远端节点.bat', 'start-tavern.sh'
 ]);
 
+function dirtyEntries(status: string) {
+  const rows = status.split('\0');
+  const entries: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    if (!row || (row.startsWith('?? ') && rootLaunchers.has(row.slice(3)))) continue;
+    entries.push(row);
+    // Porcelain -z emits the original path separately for renames and copies.
+    if (/[RC]/.test(row.slice(0, 2))) i++;
+  }
+  return entries;
+}
+
+function onlyRootLicenseAdded(head: string, worktree: Buffer): boolean {
+  const root = JSON.parse(head).packages[''];
+  if ('license' in root || head.includes('\uFFFD')) return false;
+  const prefix = '  "packages": {\n    "": {\n      "name": ' + JSON.stringify(root.name) +
+    ',\n      "version": ' + JSON.stringify(root.version) + ',\n';
+  const start = head.indexOf(prefix);
+  if (start < 0) return false;
+  const offset = start + prefix.length;
+  const expected = head.slice(0, offset) + '      "license": "Apache-2.0",\n' + head.slice(offset);
+  return worktree.equals(Buffer.from(expected));
+}
+
 async function gitUpdate(o: UpdateOptions, target: Target) {
   const root = o.repoRoot;
   if (!root) throw new Error('缺少仓库目录');
   const io = o.fs ?? fs;
   const git = (...args: string[]) => run(o, 'git', args, root);
-  const checkClean = async () => {
-    // -z returns literal UTF-8 even under core.quotepath=true.
-    const status = await git('status', '--porcelain', '-z', '--untracked-files=all');
-    if (status.split('\0').some(row => row && !(row.startsWith('?? ') && rootLaunchers.has(row.slice(3))))) {
-      throw new UpdateError(409, 'UPDATE_DIRTY', '存在未提交的本地修改，为避免覆盖已取消自动更新。请先提交或保存修改。');
+  const checkClean = async (allowRepair = false): Promise<void> => {
+    const status = await runRaw(o, 'git', ['status', '--porcelain', '-z', '--untracked-files=all'], root);
+    const dirty = dirtyEntries(status);
+    if (!dirty.length) return;
+    if (allowRepair && dirty.length === 1 && dirty[0] === ' M package-lock.json') {
+      try {
+        const head = await runRaw(o, 'git', ['show', 'HEAD:package-lock.json'], root);
+        if (onlyRootLicenseAdded(head, io.readFileSync(path.join(root, 'package-lock.json')))) {
+          await git('checkout', '--', 'package-lock.json');
+          return checkClean();
+        }
+      } catch { /* If verification or checkout fails, report the dirty file. */ }
     }
+    const names = dirty.slice(0, 5).map(row => row.slice(3)).join(', ');
+    const count = dirty.length > 5 ? ' 等 ' + dirty.length + ' 项' : '';
+    throw new UpdateError(409, 'UPDATE_DIRTY',
+      '存在未提交的本地修改，为避免覆盖已取消自动更新。请先提交或保存修改。（涉及：' + names + count + '）');
   };
-  await checkClean();
+  await checkClean(true);
   const previous = commit(await git('rev-parse', 'HEAD'));
   const lock = commit(await git('rev-parse', 'HEAD:package-lock.json'));
   const pullError = () => new UpdateError(502, 'UPDATE_PULL_FAILED', '拉取失败，请检查网络和分支能否快进合并。服务未重启。');
@@ -924,10 +964,11 @@ async function gitUpdate(o: UpdateOptions, target: Target) {
 
   // Build the exact fetched revision before fast-forwarding. Never run a destructive
   // build against live dist (which may also contain user data).
-  const stage = path.join(root, '.tmp', 'update-' + randomUUID());
+  const tmp = path.join(root, '.tmp');
+  const stage = path.join(tmp, 'update-' + randomUUID());
   const modules = path.join(root, 'node_modules');
   const stagedModules = path.join(stage, 'node_modules');
-  const backup = temporary(modules);
+  const backup = temporary(path.join(tmp, 'node_modules-backup'));
   let linked = false;
   let saved = false;
   let installed = false;
@@ -959,6 +1000,7 @@ async function gitUpdate(o: UpdateOptions, target: Target) {
     }
     if (!linked) {
       if (io.existsSync(modules)) {
+        io.mkdirSync(tmp, { recursive: true });
         io.renameSync(modules, backup);
         saved = true;
       }
@@ -970,11 +1012,17 @@ async function gitUpdate(o: UpdateOptions, target: Target) {
     if (saved) cleanup(() => io.rmSync(backup, { recursive: true, force: true }));
     return result;
   } catch (error) {
+    let restoreFailed = false;
     try {
       if (installed) io.renameSync(modules, stagedModules);
+    } catch { restoreFailed = true; }
+    try {
       if (saved) io.renameSync(backup, modules);
+    } catch { restoreFailed = true; }
+    try {
       if (advanced) await git('reset', '--keep', previous);
-    } catch {
+    } catch { restoreFailed = true; }
+    if (restoreFailed) {
       throw new UpdateError(500, 'UPDATE_RESTORE_FAILED', '恢复失败，请检查仓库和依赖目录。');
     }
     if (error instanceof UpdateError) throw error;

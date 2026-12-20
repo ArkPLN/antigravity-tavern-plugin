@@ -1,5 +1,6 @@
 # 依赖与构建产物（严禁进版本库）
 node_modules/
+/node_modules.tmp.*/
 dist/
 
 # 日志与临时文件

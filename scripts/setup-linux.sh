@@ -918,9 +918,31 @@ ensure_external_enable_server_plugins() {
   ok "已备份原配置至 $bak，并开启 enableServerPlugins: true。"
 }
 
+# 仅接受已验证的 HEAD 与工作区 blob 对（根包仅新增 Apache-2.0 license）。
+repair_known_lockfile_drift() {
+  local dir="$1" head_blob work_blob summary
+  [ -f "$dir/package-lock.json" ] && [ ! -L "$dir/package-lock.json" ] || return 0
+  git -C "$dir" diff --cached --quiet -- package-lock.json || return 0
+  git -C "$dir" diff --quiet -- package-lock.json && return 0
+  [ "$?" -eq 1 ] || return 0
+  summary="$(git -C "$dir" diff --summary -- package-lock.json)" || return 0
+  [ -z "$summary" ] || return 0
+  head_blob="$(git -C "$dir" rev-parse --verify HEAD:package-lock.json)" || return 0
+  work_blob="$(git -C "$dir" hash-object -- package-lock.json)" || return 0
+  case "$head_blob:$work_blob" in
+    0ae69b68286e0d29ddc69c4b8dedeba505b7872a:c1c33e6973c183503c5a22231fae0b3c8ebb97b4|\
+    2f264e73fcdc56141a0caf1b40a16e462acb957e:26847309cda2a01b9cbac5999ee92fa353f009ab|\
+    199553045b65c4cd7cfb2a6bb7ebbe54e0199ab1:5802d088a2b7f0224ed5f5f2ef2d1e01ae43e266)
+      git -C "$dir" checkout -- package-lock.json || die "无法还原 package-lock.json，已中止。"
+      info "已还原 npm 自动补入的根包 license 字段（package-lock.json）。"
+      ;;
+  esac
+}
+
 ensure_repo() {
   if [ -d "$INSTALL_DIR/.git" ]; then
     step "更新已有仓库：$INSTALL_DIR"
+    repair_known_lockfile_drift "$INSTALL_DIR"
     if ! git -C "$INSTALL_DIR" pull --ff-only; then
       warn "git pull --ff-only 失败（本地修改或网络问题），继续使用当前代码；如需更新请先手动处理。"
     fi
@@ -935,9 +957,11 @@ ensure_repo() {
 }
 
 build_repo() {
-  step "安装 npm 依赖（npm install）"
-  if ! ( cd "$INSTALL_DIR" && npm install --no-audit --no-fund ); then
-    die "npm install 失败，请检查上方日志。"
+  step "安装 npm 依赖"
+  if [ -f "$INSTALL_DIR/package-lock.json" ]; then
+    ( cd "$INSTALL_DIR" && npm ci --include=dev --no-audit --no-fund ) || die "npm ci 失败，请检查上方日志。"
+  else
+    ( cd "$INSTALL_DIR" && npm install --no-audit --no-fund ) || die "npm install 失败，请检查上方日志。"
   fi
   if [ "$MODE" = "node" ]; then
     step "仅编译远端节点"
@@ -1626,7 +1650,7 @@ mode_update() {
       info "仓库最新版本：${remote_label}"
     fi
   else
-    warn "未能获取远程仓库最新提交信息（网络受限或未配置远端分支），可选择基于本地代码继续同步。"
+    warn "未能获取远程版本。Git 仓库必须拉取成功后才会构建。"
   fi
 
   local has_update=0
@@ -1664,7 +1688,7 @@ mode_update() {
           ;;
       esac
     else
-      printf '未能连接远程仓库检查更新，是否基于当前本地代码重新构建并同步？[Y/n]: '
+      printf '是否继续尝试更新？[Y/n]: '
       read -r confirm_ans || confirm_ans=""
       case "$confirm_ans" in
         n|N|no|NO)
@@ -1679,8 +1703,9 @@ mode_update() {
   ensure_client_agy
   if [ -d "$INSTALL_DIR/.git" ]; then
     step "拉取最新代码：$INSTALL_DIR"
+    repair_known_lockfile_drift "$INSTALL_DIR"
     if ! git -C "$INSTALL_DIR" pull --ff-only; then
-      warn "git pull --ff-only 失败（本地修改或网络问题），继续基于当前代码构建更新。"
+      die "git pull --ff-only 失败，更新已中止。请检查本地修改、分支状态或网络连接。"
     fi
   fi
 
@@ -2570,8 +2595,9 @@ mode_node_update() {
 
   if [ -d "$INSTALL_DIR/.git" ]; then
     step "拉取最新代码：$INSTALL_DIR"
+    repair_known_lockfile_drift "$INSTALL_DIR"
     if ! git -C "$INSTALL_DIR" pull --ff-only; then
-      warn "git pull --ff-only 失败（本地修改或网络问题），继续基于当前代码构建更新。"
+      die "git pull --ff-only 失败，更新已中止。请检查本地修改、分支状态或网络连接。"
     fi
   fi
 
@@ -2582,7 +2608,7 @@ mode_node_update() {
     if systemctl --user restart agy-tavern-node.service; then
       ok "已重启 agy-tavern-node.service"
     else
-      warn "重启 agy-tavern-node.service 失败，请手动检查：systemctl --user status agy-tavern-node.service"
+      die "重启 agy-tavern-node.service 失败，更新未完成，请手动检查：systemctl --user status agy-tavern-node.service"
     fi
   else
     info "未检测到已启用的 systemd 服务（agy-tavern-node.service）；如使用手动进程运行，请自行重启以加载新版本。"

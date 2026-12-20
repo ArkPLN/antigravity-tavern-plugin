@@ -121,11 +121,13 @@ Detects running SillyTavern containers and overlays the bridge cleanly under `<s
 Updates preserve all character cards, chat history, port settings, and login sessions:
 
 - **WebUI One-Click Update (v0.0.4+, Recommended)**: Open **Control Center → Advanced Settings → Running Nodes (`运行节点`) → Check Versions** to update the local plugin (including NAS Docker hot updates in full mode without `docker.sock`), remote nodes, or official `agy` CLI (atomic backup + `--version` self-check + automatic rollback), or trigger managed service/node restarts. All checks and updates are strictly manual — zero background polling or silent auto-updates.
-- **Windows (CLI / First-time upgrade from ≤ v0.0.3)**: Re-run the PowerShell installer and choose `5` (or run `powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1" -Update`).
+- **WebUI update blocked by uncommitted local changes (`UPDATE_DIRTY`)?** Earlier `v0.0.3–v0.0.6` one-click installers ran `npm install` and auto-modified `package-lock.json` (now permanently fixed). Re-run the matching one-click update command below once (Windows: `5` for plugin / `4 → 1` for remote node; Linux: `--update` / `--mode node --update`) to auto-repair and upgrade; WebUI one-click updates will work normally afterward.
+- **Windows (CLI / First-time upgrade from ≤ v0.0.3)**: Re-run the PowerShell installer and choose `5` (`4 → 1` for Remote ACP Node; or run `powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1" -Update`).
 - **Linux / WSL2 (CLI)**:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash -s -- --update
   ```
+  Remote ACP Node: `curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash -s -- --mode node --update`
 - **Docker / NAS (CLI / Base migration from ≤ v0.0.3)**:
   ```bash
   s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" update; rm -f "$s"

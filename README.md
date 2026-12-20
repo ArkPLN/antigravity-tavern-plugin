@@ -185,10 +185,12 @@ bash agy-bridge/docker-setup.sh status                                          
 <summary>展开查看：如何更新已部署版本（保留角色卡、聊天记录与登录态）</summary>
 
 > **`v0.0.4` 起推荐直接在酒馆网页一键更新**：打开「控制中心 → 高级设置 → 运行节点 → 检查版本」，即可直接更新本机插件（含 NAS Docker 完整模式热更）、远端节点与官方 `agy` CLI（详见[网页一键更新](#网页一键更新)）。以下命令行用于**从 `v0.0.3` 及更早版本首次升级**，以及 Docker 底座、`remote-only` 插件或外部已有酒馆的手动更新。
+>
+> **网页更新提示「存在未提交的本地修改」？** 这是早期 `v0.0.3～v0.0.6` 一键脚本执行 `npm install` 自动改写 `package-lock.json` 所致，现已彻底修复；遇到该报错只需重跑一次下方对应平台的一键更新命令（Windows 插件选 `5` / 远端节点选 `4 → 1`；Linux 插件 `--update` / 远端节点 `--mode node --update`）即可自动修复并升级，此后即可正常使用网页一键更新。
 
 无需卸载重装，不会影响角色卡、聊天记录、端口设置或 Google 登录态。**不用找安装目录，打开对应终端在任意目录直接复制执行即可**：
 
-- **Windows（PowerShell）**：粘贴执行一键命令，弹出菜单后输入 **`5`** 回车：
+- **Windows（PowerShell）**：粘贴执行一键命令，弹出菜单后输入 **`5`** 回车（远端节点输入 **`4`** 再输入 **`1`**）：
   ```powershell
   irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1 | iex
   ```
@@ -200,6 +202,7 @@ bash agy-bridge/docker-setup.sh status                                          
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash -s -- --update
   ```
+  远端节点直达更新：`curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash -s -- --mode node --update`
   （如果想先看版本对比并交互确认，执行 `s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o "$s" && bash "$s"; rm -f "$s"` 后输入 **`5`** 回车）
 - **Docker / NAS（SSH 终端）**：在宿主机运行更新脚本（完整模式拉取源码并重新编译，`remote-only` 默认下载预构建插件包）：
   ```bash
