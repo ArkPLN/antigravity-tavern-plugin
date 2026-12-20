@@ -139,23 +139,24 @@ Updates preserve all character cards, chat history, port settings, and login ses
 
 ### 1. Model Choice, Reasoning Effort & Quota Multipliers
 
-- **Recommended models**:
-  - **`neon` (Primary daily driver)**: Well-balanced prose and long prefix-cache retention (observed staying warm for **30+ minutes**, even ~40 minutes idle) — best overall value and feel for long stories.
+- **Recommended models** (Currently recommending **`neon`** and **`hydrogen`**; **`helium` is not recommended**):
+  - **`neon` (Primary daily driver · Recommended)**: Well-balanced prose and long prefix-cache retention (observed staying warm for **30+ minutes, up to 60 minutes** idle) — best overall value and feel for long stories.
+  - **`hydrogen` (Lightweight & budget-friendly · Recommended)**: Lowest quota burn per turn with solid prefix-cache retention (observed staying warm for **25–30 minutes** idle) — strong value for everyday long roleplay.
   - **`carbon` (High-tier option)**: Higher capability ceiling for users with ample quota (cache retention is also expected to be long; not yet long-gap benchmarked).
-  - **`hydrogen` / `helium` (Lightweight option)**: Lowest quota burn per turn, but noticeably shorter prefix-cache TTL (observed expiring after **~7–8 minutes** idle) — better for rapid back-and-forth sessions.
+  - **`helium` (Not recommended for now)**: Although fast, affordable on paper, and decent in prose, its prefix-cache TTL is far too short (observed at only **~2–5 minutes**, expiring in as little as **2 minutes**, making gaps past 2 minutes unsafe). At normal reading speeds it triggers frequent cold-start cache misses and burns far more quota in practice — **avoid using it in ACP SillyTavern unless you read and reply very rapidly**.
 - **Reasoning effort**:
   - **Recommended daily default: `medium`**: Holds up far better against large SillyTavern presets, lorebooks, and long contexts.
   - **`low` is NOT recommended as a default**: When fed large SillyTavern presets, `low` often starts losing attention or dropping rules after **2–3 turns**. Only use `low` with very lightweight presets when maximum token speed is the priority.
   - **`high` (On-demand)**: Reserve for complex reasoning or pivotal story turns; switching tiers mid-session breaks that turn's prefix cache.
 - **Subscription quota & relative multipliers (reference)**:
   - Example **Pro** plan limits: ~**$120 / week**, ~**$30 / 5-hour window**.
-  - Approximate relative burn rate: **`hydrogen` / `helium` = 1x**, **`neon` = 2x**, **`carbon` = 8x**.
+  - Approximate relative burn rate: **`hydrogen` / `helium` = 1x**, **`neon` = 2x**, **`carbon` = 8x** (note: `helium`'s very short cache TTL typically causes much higher real-world quota burn than its nominal multiplier).
 
 ### 2. Keeping Prefix Cache Alive (What Breaks Cache)
 
 High prefix-cache hit rates dramatically cut input quota burn and time-to-first-token (TTFT). Cache resets to `0%` for one turn (then rebounds automatically from the next turn, with zero story loss) when:
 
-1. **Idle gap exceeds model cache TTL**: `neon` typically stays warm **30+ minutes**, while `hydrogen` / `helium` can expire in **~7–8 minutes**.
+1. **Idle gap exceeds model cache TTL**: `neon` typically stays warm **30+ minutes (up to 60 minutes)** and `hydrogen` **~25–30 minutes**, whereas `helium` can expire in as little as **2–5 minutes** (unsafe past 2 minutes).
 2. **Switching models or reasoning tiers mid-session**: Different models or thinking tiers do not share cached prefixes.
 3. **Mutating dynamic text near the top of the prompt**: Extensions or lorebook entries that rewrite timestamps, random seeds, or status blocks near the top of the system prompt invalidate everything after them — place frequently changing injections near the end (low depth).
 4. **Major edits to older turns, repeated swipes, or full preset swaps**: Rewriting earlier history invalidates the prefix (and triggers a fresh session when **Auto Clean on Major Edits** is enabled).

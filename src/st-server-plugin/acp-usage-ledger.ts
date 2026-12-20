@@ -1645,24 +1645,30 @@ const FRESHNESS_PROVEN_BAND_LOWER_RATIO = 0.25;
 /** 相邻样本间隔超过 24 小时的异常样本直接忽略。 */
 const FRESHNESS_MAX_OBSERVED_GAP_SEC = 86_400;
 
-/** `hydrogen` / `claude` 模型族的保守参考保鲜时长（秒）。 */
-const REFERENCE_TTL_HYDROGEN_CLAUDE_SEC = 300;
+/** `helium` 模型族的保守参考保鲜时长（秒）：实测最短约 2 分钟即可能失缓。 */
+const REFERENCE_TTL_HELIUM_SEC = 120;
+/** `claude` 模型族的保守参考保鲜时长（秒）。 */
+const REFERENCE_TTL_CLAUDE_SEC = 300;
+/** `hydrogen` 模型族的保守参考保鲜时长（秒）：实测可达 25–30 分钟，保守取 20 分钟。 */
+const REFERENCE_TTL_HYDROGEN_SEC = 1200;
 /** `neon` 模型族的保守参考保鲜时长（秒）。 */
 const REFERENCE_TTL_NEON_SEC = 1800;
 
 /**
  * 模型族保守参考缓存保鲜时长（秒）。
  *
- * - 归一化小写后含 `hydrogen` 或 `claude` → 300（5 分钟）；
+ * - 归一化小写后含 `helium` → 120（2 分钟）；
+ * - 含 `claude` → 300（5 分钟）；
+ * - 含 `hydrogen` → 1200（20 分钟）；
  * - 含 `neon` → 1800（30 分钟）；
  * - 其余未知模型 → `null`（绝不臆造 TTL）。
  */
 export function resolveReferenceCacheTtlSec(modelId: string): number | null {
   const value = String(modelId ?? '').trim().toLowerCase();
   if (!value) return null;
-  if (value.includes('hydrogen') || value.includes('claude')) {
-    return REFERENCE_TTL_HYDROGEN_CLAUDE_SEC;
-  }
+  if (value.includes('helium')) return REFERENCE_TTL_HELIUM_SEC;
+  if (value.includes('claude')) return REFERENCE_TTL_CLAUDE_SEC;
+  if (value.includes('hydrogen')) return REFERENCE_TTL_HYDROGEN_SEC;
   if (value.includes('neon')) return REFERENCE_TTL_NEON_SEC;
   return null;
 }
