@@ -1,4 +1,4 @@
-# Antigravity Tavern Plugin
+# Antigravity Tavern Plugin — Antigravity × SillyTavern ACP 桥接插件
 
 [English](./README_EN.md) · [AI 自动安装剧本](./AGENT_INSTALL.md) · [合规与安全声明](#合规与安全声明)
 
@@ -10,7 +10,7 @@
 [![Mentioned in Awesome Antigravity Plugins](https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?logo=google&logoColor=white)](https://github.com/biTQ-m/awesome-antigravity-plugins)
 [![B站功能介绍](https://img.shields.io/badge/Bilibili-%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D%E8%A7%86%E9%A2%91-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
 
-通过官方标准 **ACP 协议**（`agy acp --stdio`），将 Google Antigravity 无缝接入**原版 SillyTavern** 的零依赖合规桥接插件。
+通过官方标准 **ACP 协议**（`agy acp --stdio`），将 **Google Antigravity（反重力）** 无缝接入**原版 SillyTavern（酒馆）** 的零依赖合规桥接插件（支持 Windows / Linux / WSL2 / Docker / NAS 与远端分离部署）。
 
 - **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、一键实时打断、超大上下文自动分片直发（支持 1M 窗口~~别这么做~~）；采用有状态增量会话与隐式前缀缓存，实测从第 2～3 轮起缓存命中率可达 90% 以上。
 - **原版 SillyTavern 零魔改**：纯官方服务端插件（`agy-tavern-bridge`）与前端扩展（`agy-tavern-bridge-ui`）实现，核心运行时零第三方依赖；原生兼容预设、角色卡、世界书与扩展插件（已通过 naiv1.3.10 数据库召回测试）。

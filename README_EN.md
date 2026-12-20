@@ -1,4 +1,4 @@
-# Antigravity Tavern Plugin
+# Antigravity Tavern Plugin — Google Antigravity × SillyTavern ACP Bridge
 
 [简体中文](./README.md) | **English** · [AI Install SOP](./AGENT_INSTALL.md)
 
@@ -10,7 +10,7 @@
 [![Mentioned in Awesome Antigravity Plugins](https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?logo=google&logoColor=white)](https://github.com/biTQ-m/awesome-antigravity-plugins)
 [![Bilibili Overview](https://img.shields.io/badge/Bilibili-Overview%20Video-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
 
-A zero-dependency, compliant bridge plugin that connects **Google Antigravity** to **unmodified official SillyTavern** via the official **ACP protocol** (`agy acp --stdio`).
+A zero-dependency, compliant **SillyTavern server plugin & UI extension** that connects **Google Antigravity** (`agy`) to **unmodified official SillyTavern** via the official **ACP protocol** (`agy acp --stdio`) — no reverse proxy, no binary patching.
 
 > [!NOTE]
 > - **UI Language**: The plugin control panel and UI extension are currently in Chinese (`UI currently in Chinese`). All core bridge features and cross-platform installers work normally regardless of your locale.
