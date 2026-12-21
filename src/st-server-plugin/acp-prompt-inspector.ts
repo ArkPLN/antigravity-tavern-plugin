@@ -22,6 +22,7 @@
  *
  * 依赖纯度：仅 node:* 内置模块，零第三方依赖。
  */
+import type { OutboundSegment } from './acp-handler.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,6 +45,7 @@ export type AcpPromptSegmentRole =
   | 'preset_delta'
   | 'incremental'
   | 'sync'
+  | 'preset_tail'
   | 'prefill_hint'
   | 'notice';
 
@@ -51,6 +53,7 @@ export type AcpPromptSegmentRole =
 export interface AcpPromptSegment {
   id: string;
   role: AcpPromptSegmentRole;
+  purpose?: OutboundSegment['purpose'];
   label: string;
   tokens: number;
   content: string;
@@ -63,8 +66,43 @@ export interface AcpPromptThoughtOrReply {
   content: string;
 }
 
-/** 单个回合的完整检视数据。 */
-export interface AcpPromptTurn {
+/** 内存轨迹沿用发送计划，仅补齐编号与本地估算。 */
+export function createSentSegments(plan: readonly OutboundSegment[], turn: number,
+  estimate: (text: string) => number): AcpPromptSegment[] {
+  return plan.map((segment, i) => ({
+    ...segment, id: 'seg-' + turn + '-' + i, tokens: safeEstimate(estimate, segment.content),
+  }));
+}
+
+interface PromptMetadata {
+  hasImpersonatePrompt?: boolean;
+  impersonateSource?: 'native_system' | 'native_user' | 'fallback';
+  presetTailCount?: number;
+}
+
+function promptMetadata(source: PromptMetadata): PromptMetadata {
+  const { hasImpersonatePrompt, impersonateSource, presetTailCount } = source;
+  return {
+    ...(hasImpersonatePrompt !== undefined ? { hasImpersonatePrompt } : {}),
+    ...(impersonateSource ? { impersonateSource } : {}),
+    ...(presetTailCount !== undefined ? { presetTailCount } : {}),
+  };
+}
+
+interface ChunkMetadata {
+  chunkCount?: number;
+  /** 同一逻辑回合内已发送的物理分片序号，从 1 开始。 */
+  chunkIndices?: number[];
+}
+
+function chunkMetadata(source: ChunkMetadata): ChunkMetadata {
+  return source.chunkCount ? {
+    chunkCount: source.chunkCount,
+    chunkIndices: source.chunkIndices?.slice(),
+  } : {};
+}
+
+export interface AcpPromptTurn extends ChunkMetadata, PromptMetadata {
   turnNumber: number;
   mode: 'full' | 'incremental';
   timestamp: string;
@@ -587,6 +625,38 @@ export function parseAcpUserInputToSegments(
     return { mode: turn === 1 ? 'full' : 'incremental', segments: [] };
   }
 
+  // 历史 transcript 无来源摘要，只识别有明确格式的段。原生指令来源保持未知。
+  const fallback = 'Write only the next message from the human player’s perspective. Do not reply as the assistant or continue the assistant’s narration.';
+  const blocks = text.split('\n\n');
+  const isFallback = blocks.at(-1)?.trimEnd() === fallback;
+  if (isFallback || blocks.some(block => block.startsWith('[User]\n'))) {
+    const segments: AcpPromptSegment[] = [];
+    let mode: AcpParsedPromptInput['mode'] = turn === 1 ? 'full' : 'incremental';
+    let start = 0;
+    for (let i = 0; i <= blocks.length; i++) {
+      const tail = blocks[i]?.startsWith('[User]\n');
+      const instruction = isFallback && i === blocks.length - 1;
+      if (!tail && !instruction && i < blocks.length) continue;
+      if (i > start) {
+        const part = parseLegacySections(blocks.slice(start, i).join('\n\n'), turn, estimate);
+        if (!start) mode = part.mode;
+        for (const segment of part.segments) segments.push(segment);
+      }
+      if (tail || instruction) {
+        const extra = createSentSegments([tail
+          ? { role: 'preset_tail', label: '预设收底', purpose: 'preset_tail', content: blocks[i]! }
+          : { role: 'notice', label: '帮答指令', purpose: 'impersonate', content: fallback }], turn, estimate);
+        for (const segment of extra) segments.push(segment);
+      }
+      start = i + 1;
+    }
+    segments.forEach((segment, i) => { segment.id = 'seg-' + turn + '-' + i; });
+    return { mode, segments };
+  }
+  return parseLegacySections(text, turn, estimate);
+}
+
+function parseLegacySections(text: string, turn: number, estimate: (text: string) => number): AcpParsedPromptInput {
   const rawSections = splitKnownSections(text);
   const headings = rawSections
     .map((section) => section.heading)
@@ -798,7 +868,7 @@ const TRANSCRIPT_SYSTEM_MESSAGE = 'SYSTEM_MESSAGE';
 const TRANSCRIPT_PLANNER_RESPONSE = 'PLANNER_RESPONSE';
 
 /** transcript 解析过程中的可变回合。 */
-interface MutableTranscriptTurn {
+interface MutableTranscriptTurn extends ChunkMetadata, PromptMetadata {
   turnNumber: number;
   timestamp: string;
   model: string;
@@ -1005,6 +1075,7 @@ function mergeRetryStepRecords(
     turn: {
       // 最终统一重编号；这里先保留首次尝试的轮号，保持数组顺序稳定。
       turnNumber: first.turn.turnNumber,
+      ...promptMetadata(sentSource.turn), ...chunkMetadata(sentSource.turn),
       mode: success.turn.mode,
       // 最终成功的时间戳（若成功侧缺失则回落到另一侧）。
       timestamp: success.turn.timestamp || alternate.turn.timestamp,
@@ -1060,6 +1131,30 @@ function safeEstimate(tokenEstimator: (text: string) => number, text: string): n
   }
 }
 
+/** 只接受连续、总数一致的分片。计数器与完整解析共用同一判定。 */
+function chunkReader() {
+  let expected = 1;
+  let total = 0;
+  return (text: string) => {
+    const match = /^\[上下文分片 (\d+)\/(\d+)(?: · 最后部分)?\][^\n]*\n\n/.exec(text);
+    const index = Number(match?.[1]);
+    const count = Number(match?.[2]);
+    if (!match || count < 2 || index < 1 || index > count ||
+        (index !== 1 && (count !== total || expected !== index))) {
+      expected = 1;
+      total = 0;
+      return null;
+    }
+    expected = index + 1;
+    total = count;
+    return { index, count, body: text.slice(match[0].length) };
+  };
+}
+
+function addTokens(a: number | null, b: number | null): number | null {
+  return a === null && b === null ? null : (a ?? 0) + (b ?? 0);
+}
+
 /**
  * 只读解析 agy acp 自己的 transcript_full.jsonl，按回合重组。
  *
@@ -1087,6 +1182,10 @@ function readAcpTranscriptRecords(
   const estimate = typeof tokenEstimator === 'function' ? tokenEstimator : () => 0;
 
   const turns: MutableTranscriptTurn[] = [];
+  const readChunk = chunkReader();
+  let logicalText = '';
+  let inputs: number | null = null;
+  let reads: number | null = null;
   /** 尚未开启回合时收到的 AGY 系统消息：挂到紧随其后的第一个回合。 */
   let pendingSystem: string[] = [];
   let current: MutableTranscriptTurn | null = null;
@@ -1094,17 +1193,19 @@ function readAcpTranscriptRecords(
   const flushCurrent = (): void => {
     if (!current) return;
     const segments = [...current.systemSegments, ...current.sentSegments];
+    const partial = current.chunkCount && current.chunkIndices?.length !== current.chunkCount;
     turns.push({
+      ...chunkMetadata(current),
       turnNumber: current.turnNumber,
       timestamp: current.timestamp,
       model: current.model,
       mode: current.mode,
       systemSegments: [],
       sentSegments: segments,
-      thought: trimStructuralNewlines(current.thought),
-      reply: trimStructuralNewlines(current.reply),
-      actualInputTokens: current.actualInputTokens,
-      cacheReadTokens: current.cacheReadTokens,
+      thought: partial ? '' : trimStructuralNewlines(current.thought),
+      reply: partial ? '' : trimStructuralNewlines(current.reply),
+      actualInputTokens: addTokens(inputs, current.actualInputTokens),
+      cacheReadTokens: addTokens(reads, current.cacheReadTokens),
       outputTokens: current.outputTokens,
       sendText: current.sendText,
       inputTimestampMs: current.inputTimestampMs,
@@ -1127,10 +1228,27 @@ function readAcpTranscriptRecords(
     const type = String(record.type ?? '').trim().toUpperCase();
 
     if (type === TRANSCRIPT_USER_INPUT) {
-      flushCurrent();
-      const inputText = normalizeNewlines(
+      const rawInput = normalizeNewlines(
         readStringField(record, ['content', 'text', 'message', 'user_input']),
       );
+      const chunk = readChunk(rawInput);
+      if (chunk && chunk.index > 1 && current) {
+        logicalText += chunk.body;
+        current.chunkIndices?.push(chunk.index);
+        inputs = addTokens(inputs, current.actualInputTokens);
+        reads = addTokens(reads, current.cacheReadTokens);
+        current.actualInputTokens = current.cacheReadTokens = null;
+        current.thought = current.reply = '';
+        current.sendText = normalizeDedupeSendText(logicalText);
+        const parsed = parseAcpUserInputToSegments(logicalText, current.turnNumber, estimate);
+        current.mode = parsed.mode;
+        current.sentSegments = parsed.segments;
+        return;
+      }
+      flushCurrent();
+      inputs = reads = null;
+      const inputText = chunk?.body ?? rawInput;
+      logicalText = inputText;
       const inputTimestamp = normalizeTimestamp(record, [
         'created_at',
         'createdAt',
@@ -1143,6 +1261,7 @@ function readAcpTranscriptRecords(
         estimate,
       );
       const turn: MutableTranscriptTurn = {
+        ...(chunk ? { chunkCount: chunk.count, chunkIndices: [chunk.index] } : {}),
         turnNumber: turns.length + 1,
         timestamp: inputTimestamp,
         model: readStringField(record, ['model', 'modelId', 'model_id']),
@@ -1241,6 +1360,10 @@ function readAcpTranscriptRecords(
     const replyText = String(turn.reply ?? '');
     records.push({
       turn: {
+        ...chunkMetadata(turn),
+        ...(turn.sentSegments.some(s => s.purpose === 'impersonate')
+          ? { hasImpersonatePrompt: true, impersonateSource: 'fallback' as const } : {}),
+        presetTailCount: turn.sentSegments.filter(s => s.role === 'preset_tail').length,
         turnNumber: turn.turnNumber,
         mode: turn.mode === 'full' ? 'full' : 'incremental',
         timestamp: turn.timestamp,
@@ -1310,6 +1433,7 @@ export function countAcpTranscriptTurns(transcriptPath: string): number {
   let count = 0;
   let hasLast = false;
   let lastText = '';
+  const readChunk = chunkReader();
   let lastInputMs: number | null = null;
   /** 上一轮最终可用时间（USER_INPUT 缺失时间戳时回退到 PLANNER_RESPONSE 时间）。 */
   let lastTurnTimestampMs: number | null = null;
@@ -1337,6 +1461,12 @@ export function countAcpTranscriptTurns(transcriptPath: string): number {
       const inputText = normalizeDedupeSendText(
         readStringField(record, ['content', 'text', 'message', 'user_input']),
       );
+      const chunk = readChunk(inputText);
+      if (chunk && chunk.index > 1) {
+        lastHadReply = false;
+        lastText = inputText;
+        return;
+      }
       const inputMs = parseTimestampMs(
         normalizeTimestamp(record, ['created_at', 'createdAt', 'timestamp', 'ts']),
       );
@@ -1391,7 +1521,7 @@ export function countAcpTranscriptTurns(transcriptPath: string): number {
  * ------------------------------------------------------------------ */
 
 /** 运行期单回合轨迹（仅内存，进程退出即消失）。 */
-export interface AcpPromptTurnTrace {
+export interface AcpPromptTurnTrace extends ChunkMetadata, PromptMetadata {
   sessionId: string;
   chatKey: string;
   turnNumber: number;
@@ -1430,6 +1560,7 @@ export class AcpPromptTraceStore {
         ? Math.trunc(Number(trace.turnNumber))
         : 1;
     const entry: AcpPromptTurnTrace = {
+      ...chunkMetadata(trace), ...promptMetadata(trace),
       sessionId,
       chatKey: String(trace.chatKey ?? ''),
       turnNumber,
@@ -1483,6 +1614,7 @@ export class AcpPromptTraceStore {
     this.sessions.set(key, list);
     return list.map((trace) => ({
       ...trace,
+      ...chunkMetadata(trace), ...promptMetadata(trace),
       sentSegments: trace.sentSegments.map((segment) => ({ ...segment })),
       thought: trace.thought ? { ...trace.thought } : null,
       reply: trace.reply ? { ...trace.reply } : null,
@@ -1586,6 +1718,7 @@ export interface AcpPromptsBuildOptions {
 /** 把 RAM 轨迹投影为线协议回合。 */
 function turnFromTrace(trace: AcpPromptTurnTrace): AcpPromptTurn {
   return {
+    ...chunkMetadata(trace), ...promptMetadata(trace),
     turnNumber: trace.turnNumber,
     mode: trace.mode,
     timestamp: trace.timestamp,
@@ -1619,6 +1752,8 @@ function pickLaterTimestamp(first: string, second: string): string {
  */
 function mergeTurn(disk: AcpPromptTurn, memory: AcpPromptTurn): AcpPromptTurn {
   return {
+    ...chunkMetadata(memory.chunkCount ? memory : disk),
+    ...promptMetadata(memory.hasImpersonatePrompt === undefined ? disk : memory),
     turnNumber: memory.turnNumber,
     mode: memory.mode,
     // 发送时间（RAM）与最终回复时间（磁盘）取较晚者，保留最终成功时间。

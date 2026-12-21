@@ -15,6 +15,8 @@ import {
   type RemoteNodeRestartResponse,
   type SystemUpdateStatusResponse,
 } from '../shared/remote-node-protocol.js';
+import { utf8ByteLength } from './preset-snapshot.js';
+import { sanitizePromptSourceHints, type PromptSourceHints } from '../shared/protocol.js';
 import type { AcpVersionStatus, PresetSnapshot, StaleBindingNotice } from '../shared/protocol.js';
 import {
   getCompiledStats,
@@ -2900,6 +2902,7 @@ export interface HumanIntentRequest {
   quiet?: boolean;
   /** 本轮只读采集的活跃 OpenAI 预设摘要（仅 id / name / contentHash，不含正文）。 */
   presetSnapshot?: PresetSnapshot;
+  promptSourceHints?: PromptSourceHints;
 }
 
 /** `POST /ui/fresh-session` 请求体（ACP 模式一键换新会话）。 */
@@ -3372,6 +3375,8 @@ export interface UiSyncResponse {
 }
 
 export interface PrepareTurnPayload {
+  promptSourceHints?: PromptSourceHints;
+  expectedChatKey?: string;
   conversationId: string;
   userInput: string;
   turnToken: string;
@@ -3572,7 +3577,23 @@ export interface TracePayload {
   stage: string;
   clientId?: string;
   turnToken?: string;
-  detail?: Record<string, unknown>;
+  detail?: Record<string, unknown> & { promptSourceHints?: PromptSourceHints };
+}
+
+/** 按完整 UTF-8 JSON 字节数裁剪最早的楼层，保留本轮与预设证据。 */
+export function serializeTracePayload(payload: TracePayload): string {
+  if (!payload.detail || !Object.hasOwn(payload.detail, 'promptSourceHints')) return JSON.stringify(payload);
+  const detail = { ...payload.detail };
+  const hints = payload.stage === 'chat_completion_settings_ready'
+    ? sanitizePromptSourceHints(detail.promptSourceHints) : undefined;
+  detail.promptSourceHints = hints;
+  const trace = { ...payload, detail };
+  const recent = hints?.rawChatWindowHint?.recentDigests;
+  let excess = utf8ByteLength(JSON.stringify(trace)) - 32 * 1024;
+  // 清洗后的楼层只含 ASCII。忽略分隔逗号，预算略偏保守。
+  while (excess > 0 && recent?.length) excess -= JSON.stringify(recent.shift()).length;
+  if (excess > 0) delete detail.promptSourceHints;
+  return JSON.stringify(trace);
 }
 
 export interface HeartbeatPayload {
@@ -5834,6 +5855,8 @@ export class BridgeClient {
       return { ok: false, error: 'invalid_type' };
     }
     const body: HumanIntentRequest = { chatKey, type };
+    const hints = sanitizePromptSourceHints(payload.promptSourceHints);
+    if (hints && !payload.quiet && type !== 'quiet') body.promptSourceHints = hints;
     if (payload.swiped === true) body.swiped = true;
     if (payload.isContinue === true) body.isContinue = true;
     if (payload.quiet === true) body.quiet = true;
@@ -6805,7 +6828,7 @@ export class BridgeClient {
     try {
       await requestJson('/ui/trace', {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: serializeTracePayload(payload),
       });
     } catch {
       // 追踪失败绝不影响主流程。

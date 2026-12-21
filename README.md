@@ -12,7 +12,7 @@
 
 通过官方标准 **ACP 协议**（`agy acp --stdio`），将 **Google Antigravity（反重力）** 无缝接入**原版 SillyTavern（酒馆）** 的零依赖合规桥接插件（支持 Windows / Linux / WSL2 / Docker / NAS 与远端分离部署）。
 
-- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、一键实时打断、超大上下文自动分片直发（支持 1M 窗口~~别这么做~~）；采用有状态增量会话与隐式前缀缓存，实测从第 2～3 轮起缓存命中率可达 90% 以上。
+- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、一键实时打断、超大上下文自动分片直发（支持 1M 窗口~~别这么做~~）；采用有状态增量会话与隐式前缀缓存（含原楼指纹对齐与邻楼节选收敛，适配滑窗与正则改写大卡），实测从第 2～3 轮起缓存命中率可达 90% 以上。
 - **原版 SillyTavern 零魔改**：纯官方服务端插件（`agy-tavern-bridge`）与前端扩展（`agy-tavern-bridge-ui`）实现，核心运行时零第三方依赖；原生兼容预设、角色卡、世界书与扩展插件（已通过 naiv1.3.10 数据库召回测试）。
 - **提示词编排与控制台**：支持三层提示词编排（`AGENTS.md` / `systemPrompt` / 尾部提醒，可按单对话定制）与只读工具提示词库（`.md` / `SKILL.md` / 原生 Skill），配套 Token 用量、调用明细、配额与诊断日志面板。
 - **远端节点与网页更新**：支持部署独立远端运行节点（`agy-tavern-node`）并纯手动切换，支持免本机 `agy` 只装酒馆前后端插件，并可在网页端手动一键更新插件、远端节点与官方 `agy` CLI。
@@ -126,7 +126,7 @@ s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubuserconten
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --init-st --st-port 8000; rm -f "$s"     # 指定酒馆端口
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --proxy http://<host>:<port>; rm -f "$s" # 配置访问代理
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --remote-only; rm -f "$s"                 # 纯远端插件模式（免 agy、不重建镜像）
-bash agy-bridge/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-st-plugin-bundle-v0.0.6.tar.gz                                                                                                                # 离线纯插件包部署（支持 --bundle-dir / --bundle-sha256）
+bash agy-bridge/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-st-plugin-bundle-v0.0.7.tar.gz                                                                                                                # 离线纯插件包部署（支持 --bundle-dir / --bundle-sha256）
 bash agy-bridge/docker-setup.sh status                                                                                                                                                                                       # 查看运行状态与访问地址
 ```
 
@@ -140,8 +140,8 @@ bash agy-bridge/docker-setup.sh status                                          
 > 本插件包含 **酒馆服务端插件**（`plugins/agy-tavern-bridge/`）和 **酒馆前端扩展**（`public/scripts/extensions/third-party/agy-tavern-bridge-ui/`）两部分（合计不到 3 MB，零第三方依赖）。SillyTavern 网页端「通过 Git URL 安装扩展」只能装前端，无法装服务端插件，因此请按下面步骤一次安装前后端：
 
 1. **下载免编译纯插件包**：前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载：
-   - Windows：`agy-tavern-st-plugin-bundle-v0.0.6.zip`
-   - Linux / macOS / Termux：`agy-tavern-st-plugin-bundle-v0.0.6.tar.gz`（附带 `SHA256SUMS.txt` 可校验完整性）
+   - Windows：`agy-tavern-st-plugin-bundle-v0.0.7.zip`
+   - Linux / macOS / Termux：`agy-tavern-st-plugin-bundle-v0.0.7.tar.gz`（附带 `SHA256SUMS.txt` 可校验完整性）
 2. **解压合并到 SillyTavern 根目录**：压缩包内已排好目录结构，直接解压合并到你的 SillyTavern 根目录即可（首次安装无覆盖提示属正常；覆盖升级时选覆盖同名文件）：
    - 服务端插件自动落位到 `<酒馆根目录>/plugins/agy-tavern-bridge/`
    - 前端扩展自动落位到 `<酒馆根目录>/public/scripts/extensions/third-party/agy-tavern-bridge-ui/`
@@ -294,7 +294,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
   - **`hydrogen`（轻量省额 · 推荐）**：单次耗额最低，且前缀缓存保活表现稳定（实测可达 **25～30 分钟**），在 ACP 酒馆中兼顾省额与缓存收益，适合日常长对话。
   - **`carbon`（高配进阶）**：能力与文风上限更高，适合额度充裕的场景（预计缓存保活时间同样偏长，暂未做长间隔专项实测）。
   - **`helium`（现阶段不推荐）**：虽然吐字速度快、文风尚可、账面单次价格便宜，但前缀缓存保活时间过短（实测仅约 **2～5 分钟**，最短 **2 分钟**即可能失效，超过 2 分钟便不再安全）；正常阅读节奏下极易频繁冷启动重算，反而对额度消耗很大。**除非阅读与回复非常快，否则不建议在 ACP 酒馆中使用。**
-- **推理强度建议**：
+- **推理强度（Effort）建议**：
   - **日常主力推荐 `medium`**：面对酒馆的大预设、多条世界书与长上下文时，设定遵循度和文风稳定性最稳。
   - **不推荐默认使用 `low`**：酒馆通常一次性输入较长预设，`low` 档位跑 **2～3 轮**后就容易开始失去注意力、漏设定或格式跑偏；仅在预设本身非常精简、且追求极限吐字速度时再考虑 `low`。
   - **`high` 按需切换**：仅在复杂推演或关键剧情节点临时使用；注意中途切档会打断当轮缓存。
@@ -307,7 +307,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 在 ACP 增量模式下，高缓存命中意味着首字延迟更低、输入额度消耗更少。以下情况会导致前缀缓存失效（当轮缓存显示 `0%`，从下一轮起恢复正常命中，不会丢剧情）：
 
 1. **交互间隔超过模型缓存保活时间**：`neon` 通常可保活 **30 分钟以上（最长可达 60 分钟）**，`hydrogen` 实测约 **25～30 分钟**，而 `helium` 仅约 **2～5 分钟**（最短 2 分钟就可能过期）；隔太久再发只会重新冷启动一轮。
-2. **中途切换模型或推理强度**：不同模型/档位的前缀无法互相复用，切换后当轮会重新计入未缓存输入。
+2. **中途切换模型或推理强度（Effort）**：不同模型/档位的前缀无法互相复用，切换后当轮会重新计入未缓存输入。
 3. **动态内容插在提示词最靠前位置**：如果有插件或世界书每轮都在系统提示词顶部改写时间、随机数或状态栏，会连带破坏后面所有内容的缓存；尽量把每轮变动的内容放在提示词靠后（低深度/末尾）位置。
 4. **大改早期楼层、频繁连续划卡（Swipe）或整套换预设**：会破坏已有对话前缀，尤其是触发「大改自动洗白」重建会话后，新会话第 1 轮需要重新预热缓存。
 5. **手动/自动换新会话、切换节点、开关只读工具或重启后端**：新会话第 1 轮会全量同步（0% 缓存），第 2 轮起重新回到高命中（未启用工具提示词时保持只读 `read_file` 关闭，还可省下约 `2.2K` 底层工具提示词开销）。
@@ -378,7 +378,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
     <td width="66%" valign="top">
       <b>酒馆底部状态栏胶囊一览：</b>
       <ul>
-        <li><b>ACP 模式</b>：实时显示当前桥接引擎与在线状态（绿灯即就绪）。</li>
+        <li><b>ACP 模式 / 外部 API 共存</b>：实时显示当前桥接引擎与在线状态（绿灯即就绪）；切往外部 API 时自动收起为提示胶囊且不抢占请求，展开后支持一键<b>「切回 ACP」</b>（兼容自定义改名连接配置），且不影响外部后台扩展正常发请求。</li>
         <li><b>模型与思考强度下拉框</b>：直切当前账号可用的全系模型与思考档位（Gemini 4 系列、Orchestrator、Claude 5.5 等）。</li>
         <li><b>上下文 % / 缓存 %</b>：实时监控有状态会话的上下文占用与隐式前缀缓存命中率。</li>
         <li><b>G5h / G周</b>：实时显示官方 5 小时与每周剩余配额，免切窗口。</li>
@@ -399,7 +399,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 | :--- | :--- |
 | **用量统计** | 按今日 / 7 天 / 30 天 / 全部（及按运行节点）统计 Token 消耗与隐式前缀缓存命中率，查看当前账号额度 |
 | **调用明细** | 按对话与时间范围筛选逐轮记录（每会话从 `#1` 独立计数，多存档自动附日期时间），一键打开提示词查看器核对底座开销与 Diff 省流明细 |
-| **控制中心** | 4 张高频主卡（运行状态与会话、网页登录/退出账号、**会话保鲜策略**、使用说明）+ 2 分组「高级设置」（`运行节点` 统一管理节点、在线更新、`agy` 升级与重启；`引擎与服务` 管理局域网访问、增量兼容与引擎模式） |
+| **控制中心** | 4 张高频主卡（运行状态与会话、网页登录/退出账号与零重启「重载 ACP」、**会话保鲜策略**、使用说明）+ 2 分组「高级设置」（`运行节点` 统一管理节点、在线更新、`agy` 升级与重启；`引擎与服务` 管理局域网访问、增量兼容与引擎模式） |
 | **提示词编排** | 仅 ACP 模式生效：三层提示词可视化编辑 + Raw 原文双模式、单对话独立定制，以及工具读取提示词库 |
 | **诊断日志** | 查看并一键复制桥接与 ACP 运行诊断日志（绝不记录任何提示词或对话正文） |
 
@@ -515,7 +515,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 ```bash
 npm run typecheck       # TypeScript 严格类型检查
 npm run build           # 类型检查 + 多入口 esbuild 打包 + node:* 依赖纯度校验
-npm run package:st      # 基于 dist/ 生成免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.6.zip / .tar.gz + SHA256SUMS.txt）
+npm run package:st      # 基于 dist/ 生成免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.7.zip / .tar.gz + SHA256SUMS.txt）
 agy plugin validate .   # 官方插件清单与 hooks 校验
 ```
 

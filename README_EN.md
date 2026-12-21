@@ -32,7 +32,7 @@ A zero-dependency, compliant **SillyTavern server plugin & UI extension** that c
 ## Key Highlights
 
 - **Official ACP Protocol (`agy acp --stdio`)**: Spawns the unmodified official `agy` harness directly — zero binary patching, zero reverse-proxy server, zero long-lived OAuth token extraction.
-- **Unmodified Official SillyTavern**: Implemented purely as a SillyTavern Server Plugin (`agy-tavern-bridge`) and UI Extension (`agy-tavern-bridge-ui`) with zero third-party runtime dependencies; natively compatible with presets, character cards, World Info, and extensions, with streaming thinking, one-click real-time interrupt, auto-chunked large-context delivery (up to 1M window ~~don't do this~~), and stateful incremental sessions with implicit prefix caching (observed 90%+ cache hit rates from turns 2–3 onward).
+- **Unmodified Official SillyTavern**: Implemented purely as a SillyTavern Server Plugin (`agy-tavern-bridge`) and UI Extension (`agy-tavern-bridge-ui`) with zero third-party runtime dependencies; natively compatible with presets, character cards, World Info, and extensions, with streaming thinking, one-click real-time interrupt, auto-chunked large-context delivery (up to 1M window ~~don't do this~~), and stateful incremental sessions with implicit prefix caching (including raw-source identity tracking and compact neighbor anchors for sliding-window/regex-heavy cards; observed 90%+ cache hit rates from turns 2–3 onward).
 - **Prompt Orchestration & Control Panel**: Includes 3-layer prompt orchestration (`AGENTS.md` / `systemPrompt` / Tail Reminder, global or per chat) and a read-only Tool Prompt library (`.md` / `SKILL.md` / Native Skill), plus Token Usage, Call Details, Quotas, and Diagnostic Logs.
 - **Remote Nodes & WebUI Updates**: Supports self-hosted Remote ACP Nodes (`agy-tavern-node`) with strictly manual switching, plugin-only installs without local `agy`, and manual one-click WebUI updates for plugins, remote nodes, and official `agy` CLI.
 - **Strict Security & Interaction Gate**: `/v1/*` is loopback-locked (`127.0.0.1` / `::1`) with a fail-closed `bridgeSecret`; write/edit/shell/external tools are physically disabled across two layers (only allowing workspace-scoped `read_file` when Tool Prompts are enabled); silent background extension API calls are automatically blocked (`HumanIntentGate`).
@@ -96,8 +96,8 @@ Detects running SillyTavern containers and overlays the bridge cleanly under `<s
 > This plugin consists of both a **Server Plugin** (`plugins/agy-tavern-bridge/`) and a **UI Extension** (`public/scripts/extensions/third-party/agy-tavern-bridge-ui/`, under 3 MB combined, zero third-party dependencies). SillyTavern's built-in "Install Extension via Git URL" only installs frontend UI files and cannot install the server plugin.
 
 1. Download the prebuilt bundle from [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest):
-   - Windows: `agy-tavern-st-plugin-bundle-v0.0.6.zip`
-   - Linux / macOS / Termux: `agy-tavern-st-plugin-bundle-v0.0.6.tar.gz` (with `SHA256SUMS.txt`)
+   - Windows: `agy-tavern-st-plugin-bundle-v0.0.7.zip`
+   - Linux / macOS / Termux: `agy-tavern-st-plugin-bundle-v0.0.7.tar.gz` (with `SHA256SUMS.txt`)
 2. **Extract and merge into your SillyTavern root directory** (no overwrite prompt on first install is normal; overwrite existing files when upgrading) so both `plugins/agy-tavern-bridge/` and `public/scripts/extensions/third-party/agy-tavern-bridge-ui/` land in place.
 3. **Enable server plugins & restart SillyTavern**:
    - **Windows**: Double-click `enable-agy-plugin.bat` in the SillyTavern root directory to enable `enableServerPlugins: true` and optionally restart that instance.
@@ -221,8 +221,8 @@ For security, standalone installs bind strictly to **localhost (`127.0.0.1`)** b
 <details>
 <summary><strong>Status Bar, Control Panel & 3-Layer Prompt Orchestration</strong></summary>
 
-- **Status Bar Capsule**: Shows live ACP status, one-click model & reasoning-effort switcher, context % and implicit prefix cache hit rate %, official 5h/weekly quotas (`G5h` / `G周`), elapsed time since last turn, and one-click Fresh Session (plus a backup Expand/Collapse toggle inside SillyTavern's extension drawer).
-- **5-Tab Control Panel**: Token Usage (with per-node filtering), Call Details (per-session `#1` step numbering, multi-chat timestamps, and Prompt Inspector with first-turn "AGY Built-In" base estimate), Control Center (with official Web Login/Logout, Session Freshness Policy, and 2-group Advanced Settings), Prompt Orchestration, and Diagnostic Logs (zero prompt/chat content logged).
+- **Status Bar Capsule**: Shows live ACP status (auto-collapses into a non-intrusive pill when using an external API with one-click switch back to ACP), one-click model & reasoning-effort switcher, context % and implicit prefix cache hit rate %, official 5h/weekly quotas (`G5h` / `G周`), elapsed time since last turn, and one-click Fresh Session (plus a backup Expand/Collapse toggle inside SillyTavern's extension drawer).
+- **5-Tab Control Panel**: Token Usage (with per-node filtering), Call Details (per-session `#1` step numbering, multi-chat timestamps, and Prompt Inspector with first-turn "AGY Built-In" base estimate), Control Center (with official Web Login/Logout, zero-restart Reload ACP, Session Freshness Policy, and 2-group Advanced Settings), Prompt Orchestration, and Diagnostic Logs (zero prompt/chat content logged).
 - **3-Layer Prompt Orchestration**: Manage `AGENTS.md` (top priority, 24 KB cap), `systemPrompt` (session-level), and Tail Reminder (per-turn / every N turns / manual without breaking prefix cache) in both Visual and Raw modes, globally or per individual chat.
 
 </details>
@@ -280,7 +280,7 @@ For detailed configuration (`bridge-config.json`), prompt orchestration docs, an
 npm ci
 npm run typecheck       # Strict TypeScript check
 npm run build           # Typecheck + multi-entry esbuild bundle + node:* purity check
-npm run package:st      # Package prebuilt ST plugin bundles (agy-tavern-st-plugin-bundle-v0.0.6.zip / .tar.gz + SHA256SUMS.txt) from dist/
+npm run package:st      # Package prebuilt ST plugin bundles (agy-tavern-st-plugin-bundle-v0.0.7.zip / .tar.gz + SHA256SUMS.txt) from dist/
 agy plugin validate .   # Official Antigravity plugin manifest & hooks validation
 ```
 

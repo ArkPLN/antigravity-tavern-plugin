@@ -1124,10 +1124,10 @@ export const CONSOLE_ACCOUNT_QUOTA_BUSY_TOOLTIP = CONSOLE_QUOTA_BUSY_TEXT;
 export const CONSOLE_QUOTA_AUTH_SHORTCUT_TEXT = '网页登录 / 换号';
 /** 控制中心主操作「网页登录 / 切换账号」按钮文案。 */
 export const CONSOLE_AUTH_START_TEXT = '网页登录 / 切换账号';
-/** 「重连 ACP」按钮文案（桌面端在客户端切号后零重启重载）。 */
-export const CONSOLE_AUTH_RECONNECT_TEXT = '重连 ACP';
-/** 正在重连 ACP 的提示文案。 */
-export const CONSOLE_AUTH_RECONNECT_BUSY_TEXT = '正在重连 ACP…';
+/** 「重载 ACP」按钮文案（桌面端在客户端切号后零重启重载）。 */
+export const CONSOLE_AUTH_RECONNECT_TEXT = '重载 ACP';
+/** 正在重载 ACP 的提示文案。 */
+export const CONSOLE_AUTH_RECONNECT_BUSY_TEXT = '正在重载 ACP…';
 /** 「退出登录」按钮默认文案。 */
 export const CONSOLE_AUTH_LOGOUT_TEXT = '退出登录';
 /** 「退出登录」原地二次确认态文案（5 秒自动复位）。 */
@@ -1158,11 +1158,11 @@ export const CONSOLE_AUTH_SUBMIT_BUSY_TEXT = '正在验证授权…';
 /** 登录进行中的提示文案。 */
 export const CONSOLE_AUTH_STARTING_TEXT = '正在发起网页登录…';
 /** 登录成功的状态提示。 */
-export const CONSOLE_AUTH_SUCCESS_TEXT = '登录成功，已自动重连 ACP 并刷新额度';
+export const CONSOLE_AUTH_SUCCESS_TEXT = '登录成功，已自动重载 ACP 并刷新额度';
 /** 登录取消成功的提示。 */
 export const CONSOLE_AUTH_CANCELLED_TEXT = '已取消网页登录';
 /** 重连成功的状态提示。 */
-export const CONSOLE_AUTH_RECONNECT_OK_TEXT = '已重连 ACP 并刷新额度';
+export const CONSOLE_AUTH_RECONNECT_OK_TEXT = '已重载 ACP 并刷新额度';
 /** 登录链接已失效时的提示。 */
 export const CONSOLE_AUTH_EXPIRED_TEXT = '登录链接已失效，请重新发起网页登录';
 /** 授权码为空时的本地拦截提示。 */
@@ -2296,7 +2296,7 @@ export interface ConsoleModalOptions extends ConsoleModalStatePatch {
    */
   onInspectPrompts?: (opts: { sessionId?: string; chatKey?: string; nodeId?: string }) => void;
   /**
-   * 账号 / 额度变化回调（网页登录、账号刷新、重连 ACP 成功之后触发）。
+   * 账号 / 额度变化回调（网页登录、账号刷新、重载 ACP 成功之后触发）。
    *
    * acp-bootstrap.ts 借此同步状态栏额度胶囊 tooltip 里的账号名；
    * 回调自身抛错绝不影响弹窗渲染与后续交互。
@@ -2783,7 +2783,7 @@ export function createConsoleModal(
   let authStarting = false;
   /** 授权码提交进行中（按钮显示「正在验证授权…」）。 */
   let authSubmitting = false;
-  /** 重连 ACP 进行中。 */
+  /** 重载 ACP 进行中。 */
   let authReconnecting = false;
   /** 显式退出登录进行中。 */
   let authLoggingOut = false;
@@ -4242,7 +4242,7 @@ export function createConsoleModal(
     render();
   };
 
-  /** 重连 ACP（桌面端在 Antigravity 客户端切号后零重启重载并刷新额度）。 */
+  /** 重载 ACP（桌面端在 Antigravity 客户端切号后零重启重载并刷新额度）。 */
   const reconnectAcp = async (): Promise<void> => {
     if (disposed || isAuthActionPending()) return;
     if (!client) {
@@ -4263,10 +4263,10 @@ export function createConsoleModal(
       if (result.ok === true) {
         applyAuthStatus(result);
       } else {
-        failure = readableAuthMessage(result.message) || '重连 ACP 失败，请稍后重试';
+        failure = readableAuthMessage(result.message) || '重载 ACP 失败，请稍后重试';
       }
     } catch {
-      failure = '重连 ACP 失败，请稍后重试';
+      failure = '重载 ACP 失败，请稍后重试';
     } finally {
       if (token === authReconnectToken) {
         authReconnecting = false;

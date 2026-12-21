@@ -2233,6 +2233,43 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   animation: agy-quota-pulse 1s ease-in-out infinite;
 }
 
+#agy-tavern-status-bar .agy-acp-live {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+#agy-acp-collapse-trigger[data-status='external'] {
+  border: 1px solid rgba(245, 158, 11, 0.56);
+  background: rgba(245, 158, 11, 0.1);
+}
+#agy-acp-collapse-trigger[data-status='external'] .agy-acp-trigger-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.4);
+}
+#agy-tavern-status-bar:is([data-route='external'], [data-route='switching']) {
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.44);
+}
+#agy-tavern-status-bar:is([data-route='external'], [data-route='switching']) [data-acp-exclusive] {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+#agy-tavern-status-bar #agy-acp-badge:is([data-acp-status='external'], [data-acp-status='switching']) {
+  background: linear-gradient(155deg, #fbbf24, #f97316);
+  border-color: #fcd34d;
+  box-shadow: 0 1px 7px rgba(245, 158, 11, 0.28);
+  color: #321900;
+  cursor: pointer;
+}
+#agy-tavern-status-bar #agy-acp-badge[data-acp-status='unknown'],
+#agy-acp-collapse-trigger[data-status='unknown'] .agy-acp-trigger-dot {
+  background: #52525b;
+  border-color: #71717a;
+  box-shadow: none;
+}
+
 /* 「控制台」开关按钮：与整条状态栏统一黑曜石胶囊风格。 */
 #agy-tavern-status-bar .agy-acp-console-toggle {
   color: #f3f4f6;
@@ -2909,7 +2946,7 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
   color: #bfdbfe;
 }
 
-/* #5：控制中心账号区的「刷新额度」：与「重连 ACP」同排但保持紧凑不换行。 */
+/* #5：控制中心账号区的「刷新额度」：与「重载 ACP」同排但保持紧凑不换行。 */
 #agy-console-modal .agy-console-account-quota-refresh {
   flex: 0 1 auto;
   height: 32px;
@@ -3968,7 +4005,7 @@ body.agy-tavern-bridge.agy-aux-unlocked #agy-locked-input-placeholder {
     padding: 0 12px;
   }
 
-  /* #5：账号区「刷新额度」与「重连 ACP」在窄屏并排等分，绝不撑爆卡片。 */
+  /* #5：账号区「刷新额度」与「重载 ACP」在窄屏并排等分，绝不撑爆卡片。 */
   #agy-console-modal .agy-console-account-quota-refresh {
     flex: 1 1 auto;
     height: 32px;

@@ -108,6 +108,7 @@ export interface BridgeProfileStatus {
 }
 
 interface PluginUiState {
+  everBound?: boolean;
   bridgeProfileId?: string;
   previousProfileId?: string | null;
   backupProfileId?: string | null;
@@ -146,7 +147,7 @@ interface CurrentConnection {
 
 function getContextSafe(): LoadedContext | null {
   try {
-    const st = (window as any).SillyTavern;
+    const st = (globalThis as any).SillyTavern ?? (globalThis as any).window?.SillyTavern;
     if (st && typeof st.getContext === 'function') {
       return st.getContext() as LoadedContext;
     }
@@ -157,11 +158,11 @@ function getContextSafe(): LoadedContext | null {
 }
 
 function getSelect(id: string): HTMLSelectElement | null {
-  return document.querySelector<HTMLSelectElement>(`#${id}`);
+  return typeof document === 'undefined' ? null : document.querySelector<HTMLSelectElement>(`#${id}`);
 }
 
 function getInput(id: string): HTMLInputElement | null {
-  return document.querySelector<HTMLInputElement>(`#${id}`);
+  return typeof document === 'undefined' ? null : document.querySelector<HTMLInputElement>(`#${id}`);
 }
 
 function saveSettings(): void {
@@ -176,11 +177,84 @@ function normalizeId(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
-/** 判断 URL 是否本 Bridge v1 端点（允许端口变化）。 */
-export function isBridgeUrl(url: string): boolean {
-  return /^http:\/\/127\.0\.0\.1:\d+\/api\/plugins\/agy-tavern-bridge\/v1\/?$/i.test(
-    String(url ?? '').trim(),
-  );
+export interface BridgeEndpointIdentity {
+  activeUrl: string;
+  verifiedAliases?: readonly string[];
+  verifiedLegacyUrls?: readonly string[];
+}
+
+export interface ApiRouteSnapshot extends CurrentConnection {
+  route: 'unknown' | 'bridge' | 'external';
+  selectedId: string | null;
+  emptyCustom: boolean;
+}
+
+const bridgePath = '/api/plugins/agy-tavern-bridge/v1';
+const loopbackIdentity = { activeUrl: 'http://127.0.0.1' + bridgePath };
+
+function parseEndpoint(value: unknown): URL | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!/^https?:\/\/[^/]+\//i.test(raw) || /[\\?#@\s]/.test(raw)) return null;
+  try {
+    const url = new URL(raw);
+    const authority = raw.slice(raw.indexOf('://') + 3).split('/')[0]!.toLowerCase();
+    // URL 会接受十六进制、缩写 IPv4 以及空端口，拒绝这些歧义拼写。
+    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    if (port === '0' || (authority !== url.hostname && authority !== url.hostname + ':' + port)) return null;
+    if (url.username || url.password || raw.slice(raw.indexOf('/', raw.indexOf('://') + 3)) !== url.pathname) return null;
+    url.pathname = url.pathname.replace(/\/+$/, '');
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyBridgeEndpoint(value: unknown, identity: BridgeEndpointIdentity):
+  'active' | 'verified-alias' | 'verified-legacy' | 'foreign' | 'unknown' {
+  if (!value) return 'unknown';
+  const url = parseEndpoint(value);
+  if (!url) return 'foreign';
+  const active = parseEndpoint(identity.activeUrl);
+  if (!active) return url.hostname === '127.0.0.1' && url.pathname === bridgePath ? 'unknown' : 'foreign';
+  if (url.href === active.href) return 'active';
+  const matches = (candidate: string) => parseEndpoint(candidate)?.href === url.href;
+  if (identity.verifiedAliases?.some(matches)) return 'verified-alias';
+  if (identity.verifiedLegacyUrls?.some(matches) ||
+      (['127.0.0.1', 'localhost', '[::1]'].includes(active.hostname) &&
+       active.hostname === url.hostname && active.protocol === url.protocol &&
+       active.pathname === url.pathname && active.port !== url.port)) return 'verified-legacy';
+  return 'foreign';
+}
+
+export function isBridgeUrl(url: string, identity: BridgeEndpointIdentity = loopbackIdentity): boolean {
+  const kind = classifyBridgeEndpoint(url, identity);
+  return kind !== 'foreign' && kind !== 'unknown';
+}
+
+export function preserveBridgeMessageRoles(payload: unknown, identity: BridgeEndpointIdentity): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const data = payload as Record<string, unknown>;
+  if (data.chat_completion_source !== 'custom' || typeof data.custom_url !== 'string' ||
+      !isBridgeUrl(data.custom_url, identity)) return false;
+  data.custom_prompt_post_processing = '';
+  return true;
+}
+
+export function readApiRouteSnapshot(identity: BridgeEndpointIdentity): ApiRouteSnapshot {
+  const current = readCurrentConnection();
+  const { mainApi, chatCompletionSource, customUrl } = current;
+  const kind = classifyBridgeEndpoint(customUrl, identity);
+  let route: ApiRouteSnapshot['route'] = 'unknown';
+  if (mainApi && (mainApi !== 'openai' || chatCompletionSource)) {
+    if (mainApi !== 'openai' || chatCompletionSource !== 'custom' || kind === 'foreign') route = 'external';
+    else if (kind !== 'unknown') route = 'bridge';
+  }
+  const selectedId = normalizeId(getConnectionManager()?.selectedProfile);
+  const emptyCustom = mainApi === 'openai' && chatCompletionSource === 'custom' &&
+    getOaiSettings()?.custom_url === '' && !customUrl && !current.customModel &&
+    !current.reverseProxy && !selectedId;
+  return { ...current, route, selectedId, emptyCustom };
 }
 
 /** 读取当前桥接相关设置（只读）。 */
@@ -219,38 +293,40 @@ function dispatch(target: HTMLElement, type: string): void {
  * 不接触任何密钥。
  * ------------------------------------------------------------------ */
 
-const CONNECT_POLL_INTERVAL_MS = 80;
-
 /** ST 是否已成功连接到当前 Chat Completion API。 */
 export function isApiConnected(): boolean {
   return document.querySelector('.online_status_indicator.success') !== null;
 }
 
-/**
- * 确保 ST 已连接 Bridge API。
- *
- * 若尚未连接则点击官方 `#api_button_openai` 触发探测，并以 80ms 间隔轮询，
- * 直到出现 `.online_status_indicator.success` 或超时。
- */
-export async function ensureApiConnected(timeoutMs = 5_000): Promise<boolean> {
-  if (isApiConnected()) return true;
-
+// 探测期间仅观察在线指示器的 class，结束时释放观察器与超时计时器。
+export async function ensureApiConnected(timeoutMs = 5_000, fresh = false, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
+  if (!fresh && isApiConnected()) return true;
   const button = document.querySelector<HTMLElement>('#api_button_openai');
   if (!button) return false;
-
-  try {
-    button.click();
-  } catch {
-    return false;
-  }
-
-  const deadline = Date.now() + Math.max(0, timeoutMs);
-  while (Date.now() < deadline) {
-    if (isApiConnected()) return true;
-    await new Promise<void>((resolve) => setTimeout(resolve, CONNECT_POLL_INTERVAL_MS));
-  }
-
-  return isApiConnected();
+  const indicators = Array.from(document.querySelectorAll('.online_status_indicator'));
+  if (fresh) for (const node of indicators) node.classList.remove('success');
+  return new Promise<boolean>((resolve) => {
+    const finish = (ok: boolean) => {
+      clearTimeout(timer);
+      observer?.disconnect();
+      signal?.removeEventListener('abort', cancel);
+      resolve(ok);
+    };
+    const observer = typeof MutationObserver === 'function'
+      ? new MutationObserver(() => { if (isApiConnected()) finish(true); })
+      : null;
+    const cancel = () => finish(false);
+    const timer = setTimeout(() => finish(isApiConnected()), timeoutMs);
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      for (const node of indicators) observer?.observe(node, { attributeFilter: ['class'] });
+      button.click();
+      if (isApiConnected()) finish(true);
+    } catch {
+      finish(false);
+    }
+  });
 }
 
 /**
@@ -406,7 +482,7 @@ function readCurrentConnection(): CurrentConnection {
   };
 
   return {
-    mainApi: pickString(context?.mainApi, mainApiElement?.value, 'openai'),
+    mainApi: pickString(context?.mainApi, mainApiElement?.value),
     chatCompletionSource: pickString(
       oai.chat_completion_source,
       sourceElement?.value,
@@ -421,20 +497,28 @@ function readCurrentConnection(): CurrentConnection {
   };
 }
 
-/** 只读查找插件专属 Profile：先按持久化 id，再按固定名称。 */
-function locateBridgeProfile(
-  cm: ConnectionManagerLike,
-  state: PluginUiState,
-): Record<string, any> | null {
-  const storedId = normalizeId(state.bridgeProfileId);
-  if (storedId) {
-    const byId = cm.profiles.find((profile) => profile && profile.id === storedId);
-    if (byId) return byId;
-  }
-  const byName = cm.profiles.find(
-    (profile) => profile && profile.name === BRIDGE_PROFILE_NAME,
-  );
-  return byName ?? null;
+export function isBridgeCompatibleProfile(profile: Record<string, any>, identity: BridgeEndpointIdentity): boolean {
+  return profile?.mode === 'cc' && profile.api === 'custom' && isBridgeUrl(profile['api-url'], identity);
+}
+
+export function isOwnedBridgeProfile(profile: Record<string, any>, state: PluginUiState, identity: BridgeEndpointIdentity): boolean {
+  return isBridgeCompatibleProfile(profile, identity) &&
+    ((!!state.bridgeProfileId && profile.id === state.bridgeProfileId) || profile.name === BRIDGE_PROFILE_NAME);
+}
+
+function locateBridgeProfile(cm: ConnectionManagerLike, state: PluginUiState,
+  identity: BridgeEndpointIdentity = loopbackIdentity): Record<string, any> | null {
+  const valid = cm.profiles.filter(p => isBridgeCompatibleProfile(p, identity) && normalizeId(p.id));
+  return valid.find(p => p.id === state.bridgeProfileId) ??
+    valid.find(p => p.name === BRIDGE_PROFILE_NAME) ??
+    valid.find(p => p.id === cm.selectedProfile) ?? valid[0] ?? null;
+}
+
+export function hasBridgeHistory(identity: BridgeEndpointIdentity): boolean {
+  const state = readPluginState();
+  const cm = getConnectionManager();
+  return !!(state.everBound || state.bridgeProfileId || state.previousLooseConnection ||
+    state.previousProfileId || state.backupProfileId || (cm && locateBridgeProfile(cm, state, identity)));
 }
 
 function createProfileId(): string {
@@ -517,13 +601,13 @@ function syncProfileOption(id: string, name: string): void {
   }
 }
 
-function removeProfileOption(id: string, name?: string): void {
+function removeProfileOption(id: string): void {
   const select = getSelect('connection_profiles');
   if (!select) return;
   try {
     const options = Array.from(select.options ?? []);
     for (const option of options) {
-      if ((!!id && option.value === id) || (!!name && option.textContent === name)) {
+      if (id && option.value === id) {
         select.removeChild(option);
       }
     }
@@ -552,77 +636,44 @@ function emitProfileEvent(key: string, ...args: unknown[]): void {
 }
 
 /** 等待 Connection Profile 应用完成；1500ms 超时兜底，绝不卡死界面。 */
-async function waitForProfileLoaded(timeoutMs = PROFILE_LOAD_TIMEOUT_MS): Promise<void> {
+async function waitForProfileLoaded(timeoutMs = PROFILE_LOAD_TIMEOUT_MS): Promise<boolean> {
   const context = getContextSafe();
   const source = context?.eventSource;
-  if (!source || typeof source.once !== 'function') {
-    await Promise.resolve();
-    return;
-  }
-  const eventName =
-    context?.eventTypes?.CONNECTION_PROFILE_LOADED || EVENT_NAMES.CONNECTION_PROFILE_LOADED;
-  if (!eventName) return;
-
-  await new Promise<void>((resolve) => {
-    let done = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
+  if (!source?.once) return true;
+  const eventName = context?.eventTypes?.CONNECTION_PROFILE_LOADED || EVENT_NAMES.CONNECTION_PROFILE_LOADED;
+  if (!eventName) return false;
+  return new Promise<boolean>((resolve) => {
     const finish = (): void => {
-      if (done) return;
-      done = true;
-      if (timer !== undefined) clearTimeout(timer);
-      resolve();
+      clearTimeout(timer);
+      resolve(true);
     };
-
-    timer = setTimeout(finish, Math.max(0, timeoutMs));
-    try {
-      const pending = source.once!(eventName, finish);
-      if (pending && typeof pending.then === 'function') {
-        pending.then(() => {}, () => {});
-      }
-    } catch {
-      finish();
-    }
+    const timer = setTimeout(() => {
+      source.removeListener?.(eventName, finish);
+      resolve(false);
+    }, timeoutMs);
+    const pending = source.once!(eventName, finish);
+    if (pending?.catch) pending.catch(() => {
+      clearTimeout(timer);
+      resolve(false);
+    });
   });
 }
 
-interface DetachedProfilePreset {
-  profile: Record<string, any>;
-  hadOwn: boolean;
-  value: unknown;
-}
-
-/**
- * 是否需要在该 Profile 被 ST 应用前临时摘掉 `preset`。
- *
- * SillyTavern 的 `applyConnectionProfile()` 不检查 `exclude`：只要
- * `profile.preset` 为真值就执行 `/preset`，进而触发 PRESET_CHANGED 与
- * regex 扩展的「Preset contains enabled regex scripts」弹窗。桥接 Profile
- * 自身永远不应改写用户预设；排除了 `preset` 的 Profile 同样不应执行。
- */
-function shouldDetachProfilePreset(profile: Record<string, any> | null): boolean {
-  if (!profile || !Object.prototype.hasOwnProperty.call(profile, 'preset')) {
-    return false;
+// ST 执行命令时可能忽略 exclude。仅在加载期间隐藏这些字段。
+function detachProfilePreset(profile: Record<string, any> | null, bridge: boolean) {
+  const fields = new Map<string, unknown>();
+  if (profile) {
+    for (const key of Object.keys(profile)) {
+      if (['id', 'name', 'mode', 'exclude'].includes(key)) continue;
+      if (profileExcludes(profile, key) || (bridge && ['preset', 'regex-preset'].includes(key))) {
+        fields.set(key, profile[key]);
+        delete profile[key];
+      }
+    }
   }
-  if (profile.name === BRIDGE_PROFILE_NAME) return true;
-  return profileExcludes(profile, 'preset');
-}
-
-/** 派发 change 前临时移除 `profile.preset`，返回可恢复快照。 */
-function detachProfilePreset(
-  profile: Record<string, any> | null,
-): DetachedProfilePreset | null {
-  if (!shouldDetachProfilePreset(profile) || !profile) return null;
-  const hadOwn = Object.prototype.hasOwnProperty.call(profile, 'preset');
-  const value = profile.preset;
-  delete profile.preset;
-  return { profile, hadOwn, value };
-}
-
-/** 在 finally 中恢复原始 `preset`，绝不永久改写用户 Profile。 */
-function restoreProfilePreset(detached: DetachedProfilePreset | null): void {
-  if (!detached) return;
-  if (detached.hadOwn) detached.profile.preset = detached.value;
+  return () => {
+    if (profile) for (const [key, value] of fields) profile[key] = value;
+  };
 }
 
 function findConnectionProfile(
@@ -642,6 +693,7 @@ function findConnectionProfile(
 async function selectConnectionProfile(
   profileId: string,
   force = false,
+  bridge = false,
 ): Promise<boolean> {
   const select = getSelect('connection_profiles');
   const cm = getConnectionManager();
@@ -666,25 +718,19 @@ async function selectConnectionProfile(
       const hasOption = Array.from(select.options ?? []).some(
         (option) => option.value === profileId,
       );
-      if (hasOption) {
-        // Step 14-Fix9：临时摘掉 `profile.preset`，确保 ST 的
-        // `applyConnectionProfile()` 不会重放 `/preset`。必须在
-        // `await loaded` 之后才恢复：ST 的 Profile 应用是异步的，过早恢复
-        // 仍可能被它读到 preset 并触发 PRESET_CHANGED / regex 弹窗。
-        const detached = detachProfilePreset(findConnectionProfile(cm, profileId));
-        try {
-          // 先注册监听，避免同步触发的 change 处理器错过 LOADED 事件。
-          const loaded = waitForProfileLoaded();
-          select.value = profileId;
-          dispatch(select, 'change');
-          await loaded;
-          return true;
-        } finally {
-          restoreProfilePreset(detached);
-        }
+      if (!hasOption) return false;
+      const restoreCommands = detachProfilePreset(findConnectionProfile(cm, profileId), bridge);
+      try {
+        // 先注册监听，避免同步触发的 change 处理器错过 LOADED 事件。
+        const loaded = waitForProfileLoaded();
+        select.value = profileId;
+        dispatch(select, 'change');
+        return (await loaded) && select.value === profileId && cm?.selectedProfile === profileId;
+      } finally {
+        restoreCommands();
       }
     } catch {
-      // 继续走直接写 selectedProfile 的兜底路径。
+      return false;
     }
   }
 
@@ -914,7 +960,7 @@ function resolveRestoreTarget(
   const previousId = normalizeId(state.previousProfileId);
   if (previousId && previousId !== bridgeProfileId) {
     const profile = cm.profiles.find((item) => item && item.id === previousId);
-    if (profile) {
+    if (profile && !isBridgeCompatibleProfile(profile, loopbackIdentity)) {
       return {
         id: previousId,
         name: typeof profile.name === 'string' ? profile.name : '',
@@ -927,7 +973,7 @@ function resolveRestoreTarget(
   const backupId = normalizeId(state.backupProfileId);
   if (backupId && backupId !== bridgeProfileId) {
     const profile = cm.profiles.find((item) => item && item.id === backupId);
-    if (profile) {
+    if (profile && !isBridgeCompatibleProfile(profile, loopbackIdentity)) {
       return {
         id: backupId,
         name: typeof profile.name === 'string' ? profile.name : '',
@@ -945,18 +991,7 @@ function captureLooseConnection(
   current: CurrentConnection,
   previousActiveSecretId?: string | null,
 ): boolean {
-  if (isBridgeUrl(current.customUrl)) {
-    // 已经是桥接 URL，绝不能把它误存成用户原配置。
-    if (
-      previousActiveSecretId &&
-      state.previousLooseConnection &&
-      state.previousLooseConnection.activeSecretId !== previousActiveSecretId
-    ) {
-      state.previousLooseConnection.activeSecretId = previousActiveSecretId;
-      return true;
-    }
-    return false;
-  }
+  if (current.mainApi === 'openai' && current.chatCompletionSource === 'custom' && isBridgeUrl(current.customUrl)) return false;
 
   const previous = state.previousLooseConnection;
   const previousSecret =
@@ -1029,45 +1064,21 @@ function removeBridgeProfile(
   state: PluginUiState,
   bridgeProfileId: string | null,
 ): boolean {
-  const ids = new Set<string>();
-  if (bridgeProfileId) ids.add(bridgeProfileId);
-  if (normalizeId(state.bridgeProfileId)) {
-    ids.add(normalizeId(state.bridgeProfileId) as string);
-  }
-  for (const profile of cm.profiles) {
-    if (profile && profile.name === BRIDGE_PROFILE_NAME && normalizeId(profile.id)) {
-      ids.add(normalizeId(profile.id) as string);
-    }
-  }
-
-  let removed = false;
-  for (let index = cm.profiles.length - 1; index >= 0; index -= 1) {
-    const profile = cm.profiles[index];
-    if (!profile) continue;
-    const id = normalizeId(profile.id);
-    if ((id && ids.has(id)) || profile.name === BRIDGE_PROFILE_NAME) {
-      cm.profiles.splice(index, 1);
-      removed = true;
-    }
-  }
-
-  for (const id of ids) removeProfileOption(id, BRIDGE_PROFILE_NAME);
-  if (ids.size === 0) {
-    // Profile 数组里已无桥接对象时，仍清理可能残留在下拉框里的同名 option。
-    removeProfileOption('', BRIDGE_PROFILE_NAME);
-  }
-  if (normalizeId(cm.selectedProfile) && ids.has(normalizeId(cm.selectedProfile) as string)) {
-    cm.selectedProfile = null;
-  }
+  if (!bridgeProfileId) return false;
+  const profile = findConnectionProfile(cm, bridgeProfileId);
+  if (!profile || !isOwnedBridgeProfile(profile, state, loopbackIdentity)) return false;
+  cm.profiles.splice(cm.profiles.indexOf(profile), 1);
+  removeProfileOption(bridgeProfileId);
+  if (cm.selectedProfile === bridgeProfileId) cm.selectedProfile = null;
   delete state.bridgeProfileId;
-  return removed;
+  return true;
 }
 
 /**
  * 确保插件专属 Connection Profile 存在且字段正确。
  *
  * 红线：绝不修改 `cm.selectedProfile`、`oai_settings` 或 DOM 连接字段；
- * 也绝不改写用户已有 Profile 对象，只新增/原地更新插件自己的对象。
+ * 复用用户的兼容配置时保留名称、无关排除项及所有权。
  */
 export function ensureBridgeConnectionProfile(
   binding: BridgeBinding,
@@ -1079,16 +1090,14 @@ export function ensureBridgeConnectionProfile(
   let capturedPrevious = false;
   let stateChanged = false;
 
-  const existingBridge = cm ? locateBridgeProfile(cm, state) : null;
+  const identity = { activeUrl: binding.bridgeV1Url };
+  const existingBridge = cm ? locateBridgeProfile(cm, state, identity) : null;
   const selectedId = normalizeId(cm?.selectedProfile);
-  const selectedIsBridge =
-    !!selectedId &&
-    (selectedId === normalizeId(state.bridgeProfileId) ||
-      (!!existingBridge && selectedId === normalizeId(existingBridge.id)) ||
-      !!cm?.profiles.some(
-        (profile) =>
-          profile && profile.id === selectedId && profile.name === BRIDGE_PROFILE_NAME,
-      ));
+  const selectedIsBridge = !!cm?.profiles.some(p => p?.id === selectedId && isBridgeCompatibleProfile(p, identity));
+  if (!state.everBound) {
+    state.everBound = true;
+    stateChanged = true;
+  }
 
   // 1) 记录用户原 Profile（绝不把桥接自身记成 previousProfileId）。
   if (selectedId && !selectedIsBridge) {
@@ -1115,7 +1124,7 @@ export function ensureBridgeConnectionProfile(
     };
   }
 
-  if (existingBridge && normalizeId(existingBridge.id)) {
+  if (existingBridge && isOwnedBridgeProfile(existingBridge, state, identity)) {
     const existingId = normalizeId(existingBridge.id) as string;
     if (state.bridgeProfileId !== existingId) {
       state.bridgeProfileId = existingId;
@@ -1124,7 +1133,7 @@ export function ensureBridgeConnectionProfile(
   }
 
   // 3) 没有任何选中 Profile 时，为用户散落配置创建一次性备份 Profile。
-  if (!selectedId && !isBridgeUrl(current.customUrl)) {
+  if (!selectedId && current.mainApi === 'openai' && !isBridgeUrl(current.customUrl, identity)) {
     const backupId = normalizeId(state.backupProfileId);
     let backup = backupId
       ? cm.profiles.find((profile) => profile && profile.id === backupId)
@@ -1154,23 +1163,26 @@ export function ensureBridgeConnectionProfile(
   let structuralUpdated = false;
 
   if (!profile) {
+    let name = BRIDGE_PROFILE_NAME;
+    for (let n = 2; cm.profiles.some(p => p?.name === name); n++) name = BRIDGE_PROFILE_NAME + ' (' + n + ')';
     profile = {
       id: createProfileId(),
-      name: BRIDGE_PROFILE_NAME,
+      name,
       ...patch,
     };
     cm.profiles.push(profile);
     state.bridgeProfileId = String(profile.id);
-    syncProfileOption(String(profile.id), BRIDGE_PROFILE_NAME);
+    syncProfileOption(String(profile.id), name);
     emitProfileEvent('CONNECTION_PROFILE_CREATED', profile);
     created = true;
   } else {
-    if (!normalizeId(profile.id)) {
-      profile.id = createProfileId();
-    }
     const oldProfile = cloneProfile(profile);
+    if (Array.isArray(profile.exclude)) {
+      const extra = profile.exclude.filter((key: string) => !['api', 'api-url', 'model', 'secret-id', 'proxy'].includes(key));
+      patch.exclude = [...new Set([...extra, ...PROFILE_EXCLUDE_FIELDS])];
+    }
 
-    if (typeof profile.name !== 'string' || profile.name.length === 0) {
+    if (isOwnedBridgeProfile(profile, state, identity) && !profile.name) {
       profile.name = BRIDGE_PROFILE_NAME;
     }
 
@@ -1185,10 +1197,6 @@ export function ensureBridgeConnectionProfile(
       }
     }
 
-    if (state.bridgeProfileId !== String(profile.id)) {
-      state.bridgeProfileId = String(profile.id);
-      stateChanged = true;
-    }
     syncProfileOption(String(profile.id), String(profile.name));
 
     if (changed) {
@@ -1220,7 +1228,7 @@ export async function activateBridgeConnectionProfile(
   // 直接返回，绝不触发 DOM change / saveSettings，更不会重放 PRESET_CHANGED。
   const cmBefore = getConnectionManager();
   const stateBefore = readPluginState();
-  const existingBefore = cmBefore ? locateBridgeProfile(cmBefore, stateBefore) : null;
+  const existingBefore = cmBefore ? locateBridgeProfile(cmBefore, stateBefore, { activeUrl: binding.bridgeV1Url }) : null;
   const targetBefore = existingBefore ? normalizeId(existingBefore.id) : null;
   if (
     cmBefore &&
@@ -1265,12 +1273,23 @@ export async function activateBridgeConnectionProfile(
     readCurrentConnection(),
     bridgeConnectionTarget(binding),
   );
-  await selectConnectionProfile(
+  const selected = await selectConnectionProfile(
     ensured.profileId,
     ensured.created || ensured.structuralUpdated === true || !runtimeReady,
+    true,
   );
+  const current = readCurrentConnection();
+  const applied = findConnectionProfile(cm, ensured.profileId);
+  if (!selected || !applied || !bridgeProfileMatches(applied, binding) ||
+      cm.selectedProfile !== ensured.profileId ||
+      (getSelect('connection_profiles') && (current.mainApi !== 'openai' ||
+        current.chatCompletionSource !== 'custom' || current.customModel !== binding.bridgeModel ||
+        normalizeBridgeUrl(current.customUrl) !== normalizeBridgeUrl(binding.bridgeV1Url)))) {
+    return { ok: false, mode: 'connection_manager', activeProfileId: normalizeId(cm.selectedProfile),
+      restoredProfileId: null, restoredSecretId: null, reason: 'profile_selection_changed' };
+  }
 
-  // 无论 ST 的 Profile 是否完整应用，都做一次幂等校正（含清空旧反代）。
+  // UUID 和运行时目标都已确认，最后校正流式与反代字段。
   applyBridgeSettings(binding);
   saveSettings();
 
@@ -1419,8 +1438,7 @@ export async function restoreUserConnectionProfile(options?: {
   const cm = getConnectionManager();
   const locatedBridge = cm ? locateBridgeProfile(cm, state) : null;
   const bridgeProfileId =
-    (locatedBridge && normalizeId(locatedBridge.id)) ||
-    normalizeId(state.bridgeProfileId);
+    normalizeId(locatedBridge?.id);
 
   const target = resolveRestoreTarget(cm, state, bridgeProfileId);
   const snapshot = state.previousLooseConnection ?? null;
@@ -1483,7 +1501,10 @@ export async function restoreUserConnectionProfile(options?: {
 
     // 非 None proxy 的目标字段无法从连接字段反推，必须让 ST 真正应用一次
     // profile 的 `/proxy` 命令；其余情况保持已选目标时零 change。
-    await selectConnectionProfile(target.id, expected === null);
+    if (!await selectConnectionProfile(target.id, expected === null)) {
+      return { ok: false, mode: 'connection_manager', activeProfileId: normalizeId(cm.selectedProfile),
+        restoredProfileId: null, restoredSecretId: null, reason: 'profile_selection_changed' };
+    }
     restoredLoose = applyLooseFallbackForTarget(target.profile, snapshot);
     mode = 'connection_manager';
   } else if (snapshot) {
@@ -1529,11 +1550,7 @@ export function getBridgeProfileStatus(): BridgeProfileStatus {
   const state = readPluginState();
   const cm = getConnectionManager();
   const located = cm ? locateBridgeProfile(cm, state) : null;
-  const bridgeProfileId = located
-    ? normalizeId(located.id)
-    : cm
-      ? null
-      : normalizeId(state.bridgeProfileId);
+  const bridgeProfileId = normalizeId(located?.id);
 
   const target = resolveRestoreTarget(cm, state, bridgeProfileId);
 

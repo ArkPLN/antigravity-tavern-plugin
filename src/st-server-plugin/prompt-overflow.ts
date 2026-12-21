@@ -325,6 +325,12 @@ export interface PromptOverflowResult {
    * 其余场景省略该字段，保证与旧结果对象结构 100% 兼容。
    */
   overflowChunks?: OverflowChunkFile[];
+  /**
+   * P2-7：溢出投递状态。
+   * - `delivered`：未溢出或分片已完整落盘/延迟交回 Hook；
+   * - `degraded`：切分或落盘失败，退化为截断内联（调用方不得提交未送达哈希）。
+   */
+  deliveryStatus?: 'delivered' | 'degraded';
 }
 
 /** 单轮分片输出计划（尚未落盘）。 */
@@ -1079,6 +1085,7 @@ export function applyPromptOverflowIfNeeded(
       headText: degraded.headText,
       tailText: '',
       chunkDir,
+      deliveryStatus: 'degraded',
     };
   }
 
@@ -1121,6 +1128,7 @@ export function applyPromptOverflowIfNeeded(
       headText: degraded.headText,
       tailText: '',
       chunkDir,
+      deliveryStatus: 'degraded',
     };
   }
 
@@ -1138,6 +1146,7 @@ export function applyPromptOverflowIfNeeded(
       tailText: '',
       chunkDir,
       ...(overflowChunks ? { overflowChunks } : {}),
+      deliveryStatus: 'delivered',
     };
   }
 
@@ -1152,5 +1161,6 @@ export function applyPromptOverflowIfNeeded(
     tailText: '',
     chunkDir,
     ...(overflowChunks ? { overflowChunks } : {}),
+    deliveryStatus: 'delivered',
   };
 }

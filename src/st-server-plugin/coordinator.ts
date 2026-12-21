@@ -11,6 +11,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sanitizePromptSourceHints } from '../shared/exact-digest.js';
 import type {
   BackgroundLlmRejectedPayload,
   BridgeDebugEvent,
@@ -31,6 +32,7 @@ import type {
   PrepareTurnPayload,
   PresetEntrySummary,
   PresetSnapshot,
+  PromptSourceHints,
   StaleBindingNotice,
   StatusUpdatePayload,
   TurnCompletedPayload,
@@ -63,6 +65,7 @@ import {
   resolveBoundChatKey,
   resolveRetryTarget,
   syncBridgeStateEnabled,
+  unionLayerHashes,
   type ConversationPromptState,
   type DiffPromptOptions,
   type RetryTargetSuccess,
@@ -204,6 +207,10 @@ export function normalizePresetSnapshot(
 
 /** SillyTavern 的默认回环端口（无法从请求 / runtime.json 获取端口时的兜底）。 */
 export const DEFAULT_ST_PORT = 8000;
+
+function tokensMatch(a: string, b: string): boolean {
+  return a === b || ((a.length <= 8 || b.length <= 8) && shortId(a) === shortId(b));
+}
 
 function normalizePort(value: unknown): number {
   const numeric = Number(value);
@@ -753,7 +760,18 @@ interface ActiveTurn {
    * Step 11.6：这是本轮层快照 `stChatLengthBefore` 的唯一权威来源，
    * 包含数据库插件等 1-to-N 额外楼层。
    */
+  /** 浏览器 `calling_generate` 上报的原始 `context.chat.length`。 */
   stChatLengthBefore?: number;
+  /** P0-4：本轮 `stChatLengthBefore` 的权威来源（决定后续是否允许物理删楼）。 */
+  stChatLengthSource?: 'observed' | 'rollback_derived' | 'heartbeat' | 'estimated' | 'unknown';
+  /** P1-12：`/prepare` 阶段算定的不可变回退步数（装配阶段不得被栈顶旧层覆盖）。 */
+  resolvedRollbackSteps?: number;
+  /** P1-12：`/prepare` 阶段回退计划实际弹出的层数。 */
+  rollbackPlanPoppedCount?: number;
+  /** P2-7：本轮溢出投递状态（`degraded` 时严禁提交未送达哈希）。 */
+  overflowDeliveryStatus?: 'delivered' | 'degraded';
+  /** P2-7：本轮已按唯一路径去重统计的已读溢出分片集合。 */
+  overflowReadChunkPaths?: Set<string>;
   /**
    * 浏览器 `calling_generate` 追踪上报的活跃 OpenAI 预设摘要快照。
    *
@@ -762,6 +780,7 @@ interface ActiveTurn {
    * 无感感知用户停用 / 修改 / 切换预设。
    */
   presetSnapshot?: PresetSnapshot;
+  promptSourceHints?: PromptSourceHints;
   /** 由 `/v1/chat/completions` 暂存，仅在正常完成时原子落盘。 */
   pendingConversationState: ConversationBridgeState | null;
   /** 本轮实际使用的 Diff 模式（日志/状态观测用）。 */
@@ -1619,6 +1638,8 @@ export class BridgeCoordinator {
   private pendingBind: PendingBindSlot | null = null;
   /** Step 2.3：已结算 turnToken 幂等去重表（token -> settledAtMs）。 */
   private readonly completedTurnTokens = new Map<string, number>();
+  /** P0-3：各会话最近一次成功提交栈顶层的 turnToken，拦截迟到旧 trace 覆写新栈顶。 */
+  private readonly lastCompletedTurnTokenByConversation = new Map<string, string>();
   /** Step 3 护栏 3：最近已同步的标题记录（conversationId -> title），防止双向改名死循环。 */
   private readonly lastSyncedTitles = new Map<string, string>();
   /** Step 3：酒馆 → AGY 改名防抖计时器表。 */
@@ -6973,6 +6994,14 @@ export class BridgeCoordinator {
     const turnToken = String(body.turnToken ?? '').trim();
     const client = this.findClientById(clientId);
 
+    if (stage === 'chat_completion_settings_ready') {
+      const turn = this.activeTurn;
+      if (!turn || !turnToken || (turnToken !== turn.turnToken && turnToken !== shortId(turn.turnToken)) ||
+          (clientId && turn.leaderClientId && clientId !== turn.leaderClientId)) return;
+      turn.promptSourceHints = sanitizePromptSourceHints(detail.promptSourceHints);
+      return;
+    }
+
     if (stage === 'calling_generate') {
       const raw = Number(detail.chatLengthBefore);
       if (!Number.isFinite(raw) || raw < 0) return;
@@ -6981,10 +7010,7 @@ export class BridgeCoordinator {
 
       const turn = this.activeTurn;
       if (!turn) return;
-      const tokenMatches =
-        !turnToken ||
-        turnToken === turn.turnToken ||
-        shortId(turnToken) === shortId(turn.turnToken);
+      const tokenMatches = !turnToken || tokensMatch(turnToken, turn.turnToken);
       const clientMatches =
         !client ||
         !turn.leaderClientId ||
@@ -7016,10 +7042,52 @@ export class BridgeCoordinator {
         '';
       if (!conversationId) return;
 
+      const traceTurnToken = String(detail.turnToken ?? '').trim();
+      const pendingEntry = this.state.pendingWritebacks?.[conversationId];
+      if (
+        traceTurnToken &&
+        pendingEntry?.turnToken &&
+        !tokensMatch(traceTurnToken, pendingEntry.turnToken)
+      ) {
+        bridgeLog(
+          `trace turn_completed_chat_length ignored reason=turn_token_mismatch conversationId=${shortId(conversationId)}`,
+        );
+        return;
+      }
       const conversation = this.conversationStateFor(conversationId);
       const layers = conversation?.turnLayers;
       const topLayer = layers && layers.length > 0 ? layers[layers.length - 1] : null;
       if (!conversation || !topLayer) return;
+
+      // 若携带了非空 turnToken 且与当前活跃回合 / 待回写记录 / 最近提交层不一致，拒绝覆盖栈顶层。
+      const activeToken =
+        this.activeTurn && this.activeTurn.conversationId === conversationId
+          ? this.activeTurn.turnToken
+          : '';
+      if (
+        traceTurnToken &&
+        activeToken &&
+        !tokensMatch(traceTurnToken, activeToken)
+      ) {
+        bridgeLog(
+          `trace turn_completed_chat_length ignored reason=active_turn_token_mismatch conversationId=${shortId(conversationId)}`,
+        );
+        return;
+      }
+      const lastCompletedToken =
+        this.lastCompletedTurnTokenByConversation.get(conversationId) ?? '';
+      if (
+        traceTurnToken &&
+        !activeToken &&
+        !pendingEntry?.turnToken &&
+        lastCompletedToken &&
+        !tokensMatch(traceTurnToken, lastCompletedToken)
+      ) {
+        bridgeLog(
+          `trace turn_completed_chat_length ignored reason=stale_completed_turn_token conversationId=${shortId(conversationId)}`,
+        );
+        return;
+      }
 
       // 实际完成长度必须不小于本层开始游标；同时绝不把已记录的真实游标
       // 反向缩小（可能已有更新层的追踪或更完整的实际长度）。
@@ -7035,7 +7103,7 @@ export class BridgeCoordinator {
       );
       // 阶段 ②：旧客户端仍只上报 `turn_completed_chat_length`，这是「正文已
       // 落库」的等效确认，必须同样清除回复暂存（双保险，幂等）。
-      if (this.recoveryEnabled && this.state.pendingWritebacks?.[conversationId]) {
+      if (this.recoveryEnabled && pendingEntry) {
         this.clearPendingWriteback(conversationId, 'trace_ack');
         this.notifyWritebackAckWaiters(conversationId);
       }
@@ -10010,8 +10078,11 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
       // a) 酒馆侧点 `>` / 「重新生成」：显式 `retryMode: 'swipe'`，且末尾不是
       //    明确的用户消息（缺省视为助手楼层，兼容尚未上报新字段的旧客户端）；
       // b) AGY 侧手动撤回正好 1 层后再发 `!retry`，且酒馆末尾确为助手楼层。
+      const singleTopLayerTarget = retryTarget.poppedLayersCount <= 1;
       const swipeRequested =
-        body.retryMode === 'swipe' && this.uiPresence.tailIsAssistant !== false;
+        body.retryMode === 'swipe' &&
+        singleTopLayerTarget &&
+        this.uiPresence.tailIsAssistant !== false;
       const manualWithdrawRetry =
         retryTarget.poppedLayersCount === 1 &&
         this.uiPresence.tailIsAssistant === true;
@@ -10305,6 +10376,15 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
      */
     let preserveSwipedTopLayer = false;
 
+    // P1-12：若 IDE 实际深撤回了多层（如 L4 → L2），强制退出 parallelSwipe，
+    // 绝不把中间层（如 L3）残留进基线。
+    if (isParallelSwipe && rollbackPlan.poppedLayers.length > 1) {
+      isParallelSwipe = false;
+      bridgeLog(
+        `prepare parallel swipe downgraded reason=deep_rollback conversationId=${shortId(conversationId)} popped=${rollbackPlan.poppedLayers.length}`,
+      );
+    }
+
     if (retryTarget && isParallelSwipe) {
       // 并行 Swipe：酒馆楼层总数根本没增加（原楼层保留为 `1/N`，新回复写到
       // `N/N`），因此**绝不下发**任何截断目标；层栈侧仍按栈顶旧层步数弹出，
@@ -10531,6 +10611,22 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
 
     const turnStartedAt = Date.now();
     const turnTriggerSource = this.consumeTriggerSourceHint(conversationId);
+    // P0-4：仅当最早被弹出层的游标来源为 observed / rollback_derived / heartbeat
+    // （或历史未标记旧层）时才允许下发物理删楼；estimated / unknown 严禁删楼。
+    if (rollbackToChatLength !== null && rollbackPlan.poppedLayers.length > 0) {
+      const earliestPoppedSource = rollbackPlan.poppedLayers[0]?.stChatLengthSource;
+      if (
+        earliestPoppedSource === 'estimated' ||
+        earliestPoppedSource === 'unknown'
+      ) {
+        bridgeLog(
+          `prepare rollback suppressed reason=unreliable_cursor_source source=${earliestPoppedSource} conversationId=${shortId(conversationId)} target=${rollbackToChatLength}`,
+        );
+        rollbackToChatLength = null;
+      }
+    }
+
+    const expectedChatKey = buildChatKey(identity.characterName, identity.chatId);
     const turn: ActiveTurn = {
       turnToken: crypto.randomBytes(16).toString('hex'),
       conversationId,
@@ -10543,6 +10639,9 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
       initialNumSteps,
       poppedLayers: poppedLayerCount,
       rollbackToChatLength,
+      resolvedRollbackSteps: rollbackSteps,
+      rollbackPlanPoppedCount: rollbackPlan.poppedLayers.length,
+      overflowReadChunkPaths: new Set<string>(),
       ...(retryTarget
         ? {
             isRetry: true,
@@ -10606,6 +10705,7 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
       userInput: effectiveUserInput,
       turnToken: turn.turnToken,
       mode: expectedMode,
+      ...(expectedChatKey ? { expectedChatKey } : {}),
       ...(isTriggerOnly ? { triggerOnly: true } : {}),
       ...(isParallelSwipe ? { generateMode: 'swipe' as const } : {}),
       ...(rollbackToChatLength !== null
@@ -10929,6 +11029,7 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
         headText: systemMessage,
         tailText: '',
         chunkDir: '',
+        deliveryStatus: 'degraded',
       };
     }
   }
@@ -10950,6 +11051,11 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
     const turn = this.activeTurn;
     const messages = Array.isArray(body.messages) ? (body.messages as ChatMessage[]) : [];
     const isStream = body.stream !== false;
+    const drafting = [body.type, body.intent, body.generationType, body.generation_type, body.turnIntent]
+      .some(value => typeof value === 'string' && value.trim().toLowerCase() === 'impersonate') ||
+      body.impersonate === true || body.isImpersonate === true || body.is_impersonate === true ||
+      !!body.promptSourceHints?.impersonateHint || !!turn?.promptSourceHints?.impersonateHint;
+    if (drafting) return false;
     const accepted = !!turn && turn.state === 'awaiting_prompt';
     bridgeLog(
       `chat-completions received messagesCount=${messages.length} stream=${isStream} turnState=${this.getActiveTurnState()} accepted=${accepted}`,
@@ -10976,26 +11082,34 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
     // 1) 浏览器 `calling_generate` 追踪（含 1-to-N 插件楼层，最准确）；
     // 2) 本轮 `/prepare` 下发的回退目标；
     // 3) 主客户端心跳上报的 chatLength（不得小于上一层完成游标）；
-    // 4) 交给 diff 引擎按存活层 / priorDialogue 兜底。
+    // 4) 沿用上一层物理游标；完全未知时保留 0 占位。
     let stChatLengthBefore: number | undefined;
+    let stChatLengthSource: ActiveTurn['stChatLengthSource'] = 'estimated';
     const tracedBefore = Number(turn.stChatLengthBefore);
     const rollbackTarget = Number(turn.rollbackToChatLength);
     const heartbeatBefore = Number(leaderClient?.chatLength);
     if (Number.isFinite(tracedBefore) && tracedBefore >= 0) {
       stChatLengthBefore = Math.trunc(tracedBefore);
+      stChatLengthSource = 'observed';
     } else if (
       turn.rollbackToChatLength !== null &&
       Number.isFinite(rollbackTarget) &&
       rollbackTarget >= 0
     ) {
       stChatLengthBefore = Math.trunc(rollbackTarget);
+      stChatLengthSource = 'rollback_derived';
     } else if (
       Number.isFinite(heartbeatBefore) &&
       heartbeatBefore > 0 &&
       (!previousLayer || heartbeatBefore >= previousLayer.stChatLengthAfter)
     ) {
       stChatLengthBefore = Math.trunc(heartbeatBefore);
+      stChatLengthSource = 'heartbeat';
+    } else {
+      stChatLengthBefore = previousLayer?.stChatLengthAfter ?? 0;
+      stChatLengthSource = previousLayer ? 'estimated' : 'unknown';
     }
+    turn.stChatLengthSource = stChatLengthSource;
 
     const isRetry = turn.isRetry === true;
     const isCardAction = turn.isCardAction === true;
@@ -11007,7 +11121,10 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
         : turn.userInput;
     const isParallelSwipe = turn.isParallelSwipe === true;
     const preserveSwipedTopLayer = turn.preserveSwipedTopLayer === true;
-    const diffOptions: DiffPromptOptions = {};
+    const diffOptions: DiffPromptOptions = {
+      promptSourceHints: turn.promptSourceHints,
+      turnIntent: isParallelSwipe ? 'swipe' : isRetry ? 'regenerate' : 'normal',
+    };
     if (stChatLengthBefore !== undefined) {
       diffOptions.stChatLengthBefore = stChatLengthBefore;
     }
@@ -11026,10 +11143,15 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
         Math.trunc(Number(turn.previousSwipeCount) || 0),
       );
       const topSteps = Number(previousLayer?.initialNumSteps);
-      diffOptions.rollbackSteps =
-        Number.isFinite(topSteps) && topSteps > 0
-          ? Math.trunc(topSteps)
-          : Math.trunc(Number(turn.initialNumSteps) || 0);
+      const plannedSteps = Number(turn.resolvedRollbackSteps);
+      if (Number.isFinite(plannedSteps) && plannedSteps >= 0) {
+        diffOptions.rollbackSteps = Math.trunc(plannedSteps);
+      } else {
+        diffOptions.rollbackSteps =
+          Number.isFinite(topSteps) && topSteps > 0
+            ? Math.trunc(topSteps)
+            : Math.trunc(Number(turn.initialNumSteps) || 0);
+      }
     }
     // 情况 C：AGY 撤回了栈顶层，但玩家在酒馆选中了历史 swipe 继续发下一句。
     if (preserveSwipedTopLayer) {
@@ -11057,6 +11179,10 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
       turn.initialNumSteps,
       diffOptions,
     );
+    if (diff.nextState.turnLayers && diff.nextState.turnLayers.length > 0 && turn.stChatLengthSource) {
+      const assembledTop = diff.nextState.turnLayers[diff.nextState.turnLayers.length - 1];
+      if (assembledTop) assembledTop.stChatLengthSource = turn.stChatLengthSource;
+    }
     turn.pendingConversationState = diff.nextState;
     turn.diffMode = diff.mode;
     turn.debugRawMessageCount = messages.length;
@@ -11157,7 +11283,10 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
             isCardActionTrigger ? '【人物卡接力触发的补充指令】' : undefined,
           )
       : '';
-    const systemMessage = [diff.systemMessage, retryPrompt, cardActionPrompt]
+    const systemMessage = [diff.systemMessage,
+      ...(diff.presetTailBeforeInput ?? []).map(text => '[User]\n' + text),
+      retryPrompt, cardActionPrompt,
+      ...(diff.presetTailAfterInput ?? []).map(text => '[User]\n' + text)]
       .filter((section) => section.length > 0)
       .join('\n\n');
     const model = String(body.model ?? BRIDGE_MODEL);
@@ -11254,6 +11383,11 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
     );
     const injectedSystemMessage = overflow.systemMessage;
     turn.debugInjectedPromptBytes = Buffer.byteLength(injectedSystemMessage, 'utf8');
+    turn.overflowDeliveryStatus =
+      overflow.deliveryStatus === 'degraded' ||
+      (overflow.overflowed && overflow.chunkPaths.length === 0)
+        ? 'degraded'
+        : 'delivered';
     if (overflow.overflowed) {
       bridgeLog(
         `prompt overflow applied conversationId=${shortId(turn.conversationId)} totalBytes=${overflow.totalBytes} inlineBytes=${overflow.inlineBytes} overflowBytes=${overflow.overflowBytes} chunks=${overflow.chunkPaths.length}`,
@@ -11433,6 +11567,15 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
       return { ok: false, matched: false, error: 'conversation_mismatch' };
     }
 
+    // P1-12：收到非空 turnToken 但与当前活跃回合 token 不一致（且非幂等重放）时，
+    // 明确拒绝结算，绝不用延迟到达的旧完成包结算新回合（保留无 token 旧客户端兼容分支）。
+    if (reqTurnToken && turn.turnToken && reqTurnToken !== turn.turnToken) {
+      bridgeLog(
+        `complete rejected reason=turn_token_mismatch payload=${shortId(reqTurnToken)} active=${shortId(turn.turnToken)} conversationId=${shortId(turn.conversationId)}`,
+      );
+      return { ok: false, matched: false, error: 'turn_token_mismatch' };
+    }
+
     const conversationId = turn.conversationId;
     const isAbort =
       terminationReason === 'USER_CANCELED' ||
@@ -11517,10 +11660,17 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
         // 校准手动撤回后的真实层锚点：`/prepare` 读到的磁盘步数可能滞后，
         // 而 Stop Hook 上报的 `turnStartStepIndex` 是本轮真实落盘起点。
         const reportedStart = Number(body.turnStartStepIndex);
+        const prevLayer =
+          layers && layers.length >= 2 ? layers[layers.length - 2] : null;
+        const minAllowedSteps =
+          prevLayer && Number.isFinite(Number(prevLayer.initialNumSteps))
+            ? Math.max(0, Math.trunc(Number(prevLayer.initialNumSteps)))
+            : 0;
         if (
           Number.isFinite(reportedStart) &&
           reportedStart >= 0 &&
-          Math.trunc(reportedStart) < topLayer.initialNumSteps
+          Math.trunc(reportedStart) < topLayer.initialNumSteps &&
+          Math.trunc(reportedStart) >= minAllowedSteps
         ) {
           const calibrated = Math.trunc(reportedStart);
           bridgeLog(
@@ -11529,6 +11679,25 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
           topLayer.initialNumSteps = calibrated;
           pendingState.lastInitialNumSteps = calibrated;
         }
+        // P2-7：本轮溢出落盘降级（未完整送达）时，绝不把未送达的新增系统哈希与动态生效增量提交进基线。
+        if (turn.overflowDeliveryStatus === 'degraded') {
+          topLayer.addedSystemHashes = [];
+          delete topLayer.activeSystemDelta;
+        }
+      }
+      if (turn.overflowDeliveryStatus === 'degraded') {
+        pendingState.injectedSystemHashes =
+          Array.isArray(pendingState.turnLayers) && pendingState.turnLayers.length > 0
+            ? unionLayerHashes(pendingState.turnLayers)
+            : previous?.injectedSystemHashes
+              ? [...previous.injectedSystemHashes]
+              : [];
+        bridgeLog(
+          `overflow degraded hashes skipped conversationId=${shortId(turn.conversationId)} restoredHashes=${pendingState.injectedSystemHashes.length}`,
+        );
+      }
+      if (turn.turnToken) {
+        this.lastCompletedTurnTokenByConversation.set(conversationId, turn.turnToken);
       }
       const previousBoundKey = boundChatKeyOf(previous);
       // 落盘后的绑定键：上一轮已绑定则沿用旧身份，否则采用本轮 Diff 快照。
@@ -11689,8 +11858,7 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
     if (
       turnToken &&
       entry.turnToken &&
-      turnToken !== entry.turnToken &&
-      shortId(turnToken) !== shortId(entry.turnToken)
+      !tokensMatch(turnToken, entry.turnToken)
     ) {
       bridgeLog(
         `pending writeback ack ignored reason=turn_token_mismatch conversationId=${shortId(conversationId)}`,
@@ -12014,16 +12182,24 @@ async handleFreshSession(body: Record<string, unknown> = {}): Promise<{
 
       if (decision === 'allow') {
         if (sameTurn && this.matchesCurrentTurnOverflowChunk(turn, input?.targetPath)) {
-          // 未去重命中数：同一分片被重复读取时会重复累加，
-          // `/complete` 时用 `stop.ts` 的去重统计取大自愈。
+          // 未去重命中数保留作诊断；实际消费计数按唯一规范化分片路径去重。
           turn.overflowChunksReadHits += 1;
+          const normalizedChunkPath = path.resolve(String(input?.targetPath ?? '').trim());
+          const dedupKey =
+            process.platform === 'win32'
+              ? normalizedChunkPath.toLowerCase()
+              : normalizedChunkPath;
+          if (!turn.overflowReadChunkPaths) {
+            turn.overflowReadChunkPaths = new Set<string>();
+          }
+          turn.overflowReadChunkPaths.add(dedupKey);
           const chunkCount = Math.max(
             0,
             Math.trunc(Number(turn.debugOverflowChunkCount) || 0),
           );
           turn.overflowChunksRead = Math.min(
-            turn.overflowChunksRead + 1,
-            chunkCount > 0 ? chunkCount : turn.overflowChunksRead + 1,
+            turn.overflowReadChunkPaths.size,
+            chunkCount > 0 ? chunkCount : turn.overflowReadChunkPaths.size,
           );
           if (turn.debugRecordId !== null) {
             this.debugTelemetry.updateTurn(turn.debugRecordId, {

@@ -92,10 +92,14 @@ import {
 } from './console-modal.js';
 import {
   activateBridgeConnectionProfile,
-  applyBridgeSettings,
+  classifyBridgeEndpoint,
+  hasBridgeHistory,
+  isBridgeUrl,
+  preserveBridgeMessageRoles,
+  readApiRouteSnapshot,
+  type ApiRouteSnapshot,
+  type BridgeEndpointIdentity,
   ensureApiConnected,
-  ensureBridgeConnectionProfile,
-  getBridgeProfileStatus,
   isApiConnected,
   restoreUserConnectionProfile,
   type BridgeBinding,
@@ -106,6 +110,7 @@ import {
 } from './extension-menu.js';
 import {
   collectActivePresetSnapshot,
+  collectPromptSourceHints,
   trimPresetSnapshotForTrace,
 } from './preset-snapshot.js';
 
@@ -425,8 +430,7 @@ const ALLOWED_MAIN_TURN_TYPES = new Set([
  * 贴签；任何第三方端点 / 子路径 / 脏字符一律 false。
  */
 export function isAcpBridgeCustomUrl(rawUrl: unknown): boolean {
-  if (typeof rawUrl !== 'string') return false;
-  return /\/api\/plugins\/agy-tavern-bridge\/v1\/?$/i.test(rawUrl.trim());
+  return typeof rawUrl === 'string' && isBridgeUrl(rawUrl);
 }
 
 /** 归一化 Bridge `/v1` URL：去首尾空白与尾随斜杠（纯函数）。 */
@@ -450,13 +454,8 @@ export function shouldRewriteAcpBridgeCustomUrl(
   activeBridgeV1Url: unknown,
 ): boolean {
   const target = normalizeBridgeV1Url(activeBridgeV1Url);
-  if (!target) return false;
-  // 目标地址本身也必须指向本插件：绝不把任何第三方端点写进 ST 的 custom_url。
-  if (!isAcpBridgeCustomUrl(target)) return false;
-  if (!isAcpBridgeCustomUrl(rawUrl)) return false;
-  const current = normalizeBridgeV1Url(rawUrl);
-  if (!current) return false;
-  return current !== target;
+  return isAcpBridgeCustomUrl(target) &&
+    classifyBridgeEndpoint(rawUrl, { activeUrl: target }) === 'verified-legacy';
 }
 
 /**
@@ -471,13 +470,13 @@ export function shouldRewriteAcpBridgeCustomUrl(
  *    `quiet` / `dry_run` / 其余任何值一律 false；
  * 5. 带 `tools[]` / `functions[]` 的请求一律 false（ACP 不代跑工具调用）。
  */
-export function isAllowedMainChatSettingsPayload(generateData: unknown): boolean {
+export function isAllowedMainChatSettingsPayload(generateData: unknown, identity?: BridgeEndpointIdentity): boolean {
   if (!generateData || typeof generateData !== 'object' || Array.isArray(generateData)) {
     return false;
   }
   const data = generateData as Record<string, unknown>;
   if (data.chat_completion_source !== 'custom') return false;
-  if (!isAcpBridgeCustomUrl(data.custom_url)) return false;
+  if (!isBridgeUrl(data.custom_url as string, identity)) return false;
   const rawType = data.type === undefined || data.type === null ? '' : data.type;
   const type = typeof rawType === 'string' ? rawType.trim().toLowerCase() : '\u0000';
   if (!ALLOWED_MAIN_TURN_TYPES.has(type)) return false;
@@ -1192,7 +1191,7 @@ export interface AcpStatusBarHandle {
   collapseTrigger: HTMLButtonElement;
   /** 悬浮详情卡片门户节点（悬停上下文 / 缓存胶囊时弹出）。 */
   popoverPortal: HTMLElement;
-  setStatusText: (text: string) => void;
+  setStatusText: (text: string, route?: ApiRouteSnapshot['route'] | 'switching' | 'paused') => void;
   /** 刷新上下文百分比胶囊与上下文窗口悬浮卡片数据。 */
   setContextUsage: (
     usage?: AcpContextUsage | null,
@@ -1327,6 +1326,7 @@ export function mountAcpStatusBar(
     onInspectPrompts?: (opts: { sessionId?: string; chatKey?: string; nodeId?: string }) => void;
     /** 人类手动点击状态栏额度胶囊时触发一次按需获取（绝不自动轮询）。 */
     onRefreshQuota?: () => void;
+    onBlocked?: () => void;
     onToggleCollapsed?: (collapsed: boolean) => void;
   } = {},
 ): AcpStatusBarHandle {
@@ -1343,13 +1343,15 @@ export function mountAcpStatusBar(
   const row = createNode(doc, 'div', 'agy-acp-row agy-acp-status-row');
 
   // 1. ACP 模式胶囊（状态文案已移入控制台，本节点仅保留 data-acp-status 驱动生成脉动）
-  const badge = createNode(doc, 'span', 'agy-acp-badge', ACP_MODE_BADGE_TEXT);
+  const badge = createNode(doc, 'button', 'agy-acp-badge', ACP_MODE_BADGE_TEXT);
   badge.id = ACP_MODE_BADGE_ID;
   badge.dataset.acpMode = 'true';
   badge.dataset.acpStatus = 'ready';
   badge.title = ACP_MODE_BADGE_TOOLTIP;
-  badge.setAttribute('role', 'status');
-  badge.setAttribute('aria-live', 'polite');
+  badge.type = 'button';
+  const live = createNode(doc, 'span', 'agy-acp-live');
+  live.setAttribute('role', 'status');
+  live.setAttribute('aria-live', 'polite');
 
   // 2. 模型选择下拉菜单（紧贴 ACP 模式胶囊）
   const modelSelect = createNode(doc, 'select', 'agy-model-select');
@@ -1510,7 +1512,21 @@ export function mountAcpStatusBar(
     consoleToggleButton,
     collapseButton,
   );
-  root.append(row);
+  root.append(row, live);
+  const exclusive = [modelSelect, contextBadge, cacheBadge, freshSessionButton, statelessBadge, freshnessPill];
+  for (const control of exclusive) {
+    control.dataset.acpExclusive = 'true';
+    const block = (event: Event) => {
+      if (root.dataset.route !== 'external' && root.dataset.route !== 'switching') return;
+      if (event.type === 'keydown' && (event as KeyboardEvent).key === 'Tab') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.type === 'click' || event.type === 'keydown') hooks.onBlocked?.();
+    };
+    for (const type of ['pointerdown', 'mousedown', 'click', 'keydown', 'change', 'pointerenter', 'focus']) {
+      control.addEventListener(type, block, true);
+    }
+  }
 
   /* ---------------- 本地渲染状态 ---------------- */
   let collapsed = false;
@@ -2047,8 +2063,12 @@ export function mountAcpStatusBar(
   doc.addEventListener('keydown', onPopoverDocKeyDown);
 
   const syncTriggerSummary = (): void => {
-    triggerLabel.textContent = lastContextText ? 'ACP · ' + lastContextText : 'ACP';
-    collapseTrigger.dataset.status = currentStatusCode;
+    const route = root.dataset.route;
+    const external = route === 'external' || route === 'switching';
+    collapseTrigger.title = external ? '当前正在使用外部 API，ACP 未接管；点击展开可一键切回 ACP' : ACP_EXPAND_TOOLTIP;
+    collapseTrigger.setAttribute('aria-label', collapseTrigger.title);
+    triggerLabel.textContent = !external && route !== 'unknown' && lastContextText ? 'ACP · ' + lastContextText : 'ACP';
+    collapseTrigger.dataset.status = external ? 'external' : route === 'unknown' ? 'unknown' : currentStatusCode;
   };
 
   const stopQrObserver = (): void => {
@@ -2672,15 +2692,27 @@ export function mountAcpStatusBar(
     collapseButton,
     collapseTrigger,
     popoverPortal,
-    setStatusText: (text: string) => {
+    setStatusText: (text: string, route = 'bridge') => {
+      root.dataset.route = route;
+      const external = route === 'external';
+      const busy = route === 'switching';
+      const label = external ? '切回 ACP' : busy ? '切回中…' :
+        route === 'unknown' ? '检测中' : route === 'paused' ? '已暂停' : ACP_MODE_BADGE_TEXT;
+      if (badge.textContent !== label) badge.textContent = label;
+      badge.disabled = !external;
+      badge.setAttribute('aria-busy', String(busy));
+      const announcement = route === 'bridge' ? text : label;
+      if (live.textContent !== announcement) live.textContent = announcement;
+      if (external || busy) hidePopover();
+      for (const control of exclusive) control.setAttribute('aria-disabled', String(external || busy));
       currentStatusCode =
         text === ACP_STATUS_TEXT.generating
           ? 'generating'
           : text === ACP_STATUS_TEXT.connected
             ? 'connected'
             : 'ready';
-      badge.dataset.acpStatus = currentStatusCode;
-      badge.title = text + ' · ' + ACP_MODE_BADGE_TOOLTIP;
+      badge.dataset.acpStatus = route === 'bridge' ? currentStatusCode : route;
+      badge.title = route === 'bridge' ? text + ' · ' + ACP_MODE_BADGE_TOOLTIP : label;
       if (collapsed) syncTriggerSummary();
     },
     setContextUsage,
@@ -3300,7 +3332,6 @@ export function readStEventSource(): StEventSourceLike | null {
     if (!source || typeof source.on !== 'function' || !types) return null;
     const generationStarted = String(types.GENERATION_STARTED ?? '');
     const chatChanged = String(types.CHAT_CHANGED ?? '');
-    if (!generationStarted && !chatChanged) return null;
     const off =
       typeof source.off === 'function'
         ? source.off.bind(source)
@@ -3570,112 +3601,32 @@ export async function bootAcpMode(
     reload();
   };
 
-  /* ---------------- 1) 自动绑定 ST Custom OpenAI 端点 ---------------- */
-  /**
-   * 读取 ST 当前内存态的 `custom_url`（只读；缺失 / 非字符串一律空串）。
-   *
-   * 绝不写盘、绝不改 ST 配置对象：本函数只用于判定是否需要同步一次。
-   */
-  const readStCustomUrl = (): string => {
+  /* ---------------- 1) 只读发现与主动绑定 ---------------- */
+  const identity: BridgeEndpointIdentity = { activeUrl: '' };
+  const snapshot = () => readApiRouteSnapshot(identity);
+  let connectionRevision = 0;
+  let switching = false;
+  let switchFailed = false;
+  let generating = false;
+  let hostGenerating = false;
+  let sawExternal = false;
+  let settingsLoaded = false;
+  const probeLifetime = new AbortController();
+  disposers.push(() => probeLifetime.abort());
+  const ensureBridgeApiConnected = async (fresh: boolean): Promise<boolean> => {
     try {
-      const ctx = (globalThis as unknown as { SillyTavern?: { getContext?: () => any } })
-        ?.SillyTavern?.getContext?.();
-      const settings = ctx?.chatCompletionSettings ?? ctx?.oai_settings;
-      return typeof settings?.custom_url === 'string' ? settings.custom_url : '';
-    } catch {
-      return '';
-    }
-  };
-
-  /**
-   * 本插件 Bridge `/v1` 端点存在时，静默补一次 ST 官方 API 连接（#1）。
-   *
-   * 背景：Windows 裸机实测发现，全新酒馆冷启动时 `ensureBound()` 已经把
-   * `custom_url` / Key / 模型全部填好，却没有像安全模式那样点一次官方
-   * `Connect`，于是界面长期停在 `🔴 No connection...`，人类被迫手点红插头。
-   *
-   * 红线（防误触）：
-   * 1. 只有当前 `custom_url` **确实指向本插件**（{@link isAcpBridgeCustomUrl}）
-   *    时才允许代点 Connect；任何第三方端点一律原样保留，绝不替用户连接别人的服务；
-   * 2. 已绿灯（`isApiConnected()`）时只做一次零成本判定，绝不重复点击；
-   * 3. 任何异常（DOM 未就绪 / 宿主拒绝点击）一律吞掉，绝不阻断主启动链路；
-   * 4. 纯按需单次调用，绝不引入任何定时轮询。
-   *
-   * @param viaProfile 本轮是否刚经 Connection Profile 激活（存在重放 `/preset` 风险）。
-   */
-  const ensureBridgeApiConnected = async (
-    viaProfile: boolean,
-  ): Promise<boolean> => {
-    try {
-      if (!isAcpBridgeCustomUrl(readStCustomUrl())) return false;
-      if (isApiConnected()) return true;
-      // Profile 激活刚重放过 `applyConnectionProfile()` 时先让出一拍：
-      // 等 ST 把新的 custom_url 真正写进 DOM 之后再点，避免探测到旧端点。
-      if (viaProfile) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-        if (disposed) return false;
-        if (!isAcpBridgeCustomUrl(readStCustomUrl())) return false;
-      }
-      return (await ensureApiConnected(5_000)) === true;
-    } catch {
-      // 自动连接是纯体验增强：任何失败都静默收口，绝不影响聊天主链路。
-      return false;
-    }
-  };
-
-  /**
-   * 把**本插件**的旧端口 `custom_url` 对齐到最新地址（#10 无缝迁移）。
-   *
-   * 红线：`shouldRewriteAcpBridgeCustomUrl` 已保证只改写指向本插件的 URL；
-   * 任何第三方端点一律原样保留。失败静默忽略，绝不阻断聊天主链路。
-   *
-   * #1：改写成功后立即补一次静默自动连接 —— 端口迁移会把酒馆重置成
-   * `No connection`，不补这一下人类同样会被迫手点 Connect。
-   */
-  const applyActiveBridgeCustomUrl = async (nextUrl: string): Promise<boolean> => {
-    const target = normalizeBridgeV1Url(nextUrl);
-    if (!target) return false;
-    if (!shouldRewriteAcpBridgeCustomUrl(readStCustomUrl(), target)) return false;
-    try {
-      await applyBridgeSettings({
-        bridgeV1Url: target,
-        bridgeModel: readStBridgeModel(),
-      });
+      if (disposed || isPaused || snapshot().route !== 'bridge') return false;
+      if (!fresh && isApiConnected()) return true;
+      return await ensureApiConnected(5_000, fresh, probeLifetime.signal);
     } catch {
       return false;
     }
-    // 先完成改写再自动连接：`readStCustomUrl()` 此时已指向最新端口，
-    // 红线校验天然只对本插件端点生效。
-    await ensureBridgeApiConnected(false);
-    return true;
   };
 
-  /** 读取 ST 内存态的 `custom_model`（只读；缺失回空串，由调用方决定写入策略）。 */
-  const readStBridgeModel = (): string => {
-    try {
-      const ctx = (globalThis as unknown as { SillyTavern?: { getContext?: () => any } })
-        ?.SillyTavern?.getContext?.();
-      const settings = ctx?.chatCompletionSettings ?? ctx?.oai_settings;
-      return typeof settings?.custom_model === 'string' ? settings.custom_model : '';
-    } catch {
-      return '';
-    }
-  };
-
-  /**
-   * 当前真实生效的 Bridge `/v1` 地址（#10）。
-   *
-   * 来源优先级：`GET /ui/acp/status` 的 `bridgeV1Url` → `POST /ui/auto-bind` 的
-   * `bridgeV1Url`。拿到后：`CHAT_COMPLETION_SETTINGS_READY` 只改写**本插件**的
-   * 旧端口 URL，第三方 `custom_url` 一律原样保留。
-   */
-  let activeBridgeV1Url = '';
-
-  /** 记住最新地址（只接受非空字符串，空值绝不覆盖已知地址）。 */
+  // 只接受服务端下发的插件环回地址，手机浏览器的 origin 不是 ST 出站地址。
   const rememberActiveBridgeV1Url = (rawUrl: unknown): void => {
     const next = normalizeBridgeV1Url(rawUrl);
-    if (!next) return;
-    activeBridgeV1Url = next;
+    if (isAcpBridgeCustomUrl(next)) identity.activeUrl = next;
   };
 
   /**
@@ -3701,16 +3652,7 @@ export async function bootAcpMode(
   let noAvailableNodes =
     initialReadiness?.status === 'needs-node' || initialReadiness?.requiresNodeSetup === true;
 
-  const hasExistingBridgeBinding = (): boolean => {
-    try {
-      if (isAcpBridgeCustomUrl(readStCustomUrl())) return true;
-      return getBridgeProfileStatus().isBridgeProfileActive;
-    } catch {
-      return false;
-    }
-  };
-  let deferredBindForNodeSetup =
-    (noAvailableNodes || initialReadiness?.activeNodeAvailable === false) && !hasExistingBridgeBinding();
+  let deferredBindForNodeSetup = noAvailableNodes || initialReadiness?.activeNodeAvailable === false;
 
   /**
    * 自动绑定 ST Custom OpenAI 端点（幂等，显式区分 5 态绑定状态机）。
@@ -3731,89 +3673,125 @@ export async function bootAcpMode(
   let quotaRefreshing = false;
   let quotaCooldownUntil = 0;
   let lastKnownAuthenticated = false;
-  const ensureBound = async (opts: { force?: boolean } = {}): Promise<boolean> => {
-    if (!opts.force && bindingState === 'connected') return true;
-    if (bindInFlight) return bindInFlight;
+  const discoverEndpoint = async (): Promise<void> => {
+    try {
+      const generation = accountContextGeneration;
+      const status = await client.getAcpPluginStatus();
+      if (generation === accountContextGeneration && !currentActiveNodeId && status?.ok) {
+        currentActiveNodeId = status.activeNodeId?.trim() ?? '';
+      }
+      if (status?.ok) {
+        rememberActiveBridgeV1Url(status.bridgeV1Url);
+        if (status.paused === true) isPaused = true;
+      }
+      if (status?.ok && (status.pluginCommit !== undefined || status.dockerRemoteOnly !== undefined || status.updateMode !== undefined)) {
+        const { pluginVersion, pluginCommit, installedVersion, installedCommit, restartRequired,
+          agyVersion, agyOutdated, minRecommendedAgyVersion,
+          agyCliUpdateRequired, updateMode, dockerRemoteOnly, canRestartService: statusCanRestart } = status;
+        versionPatch = {
+          ...versionPatch,
+          pluginVersion,
+          pluginCommit,
+          ...(installedVersion ? { installedVersion } : {}),
+          ...(installedCommit ? { installedCommit } : {}),
+          ...(typeof restartRequired === 'boolean' ? { restartRequired } : {}),
+          agyVersion,
+          agyOutdated,
+          minRecommendedAgyVersion,
+          agyCliUpdateRequired,
+          updateMode,
+          activeNodeId: currentActiveNodeId || undefined,
+          ...(typeof dockerRemoteOnly === 'boolean' ? { dockerRemoteOnly } : {}),
+          ...(typeof statusCanRestart === 'boolean' ? { canRestartService: statusCanRestart } : {}),
+        };
+        consoleModal?.updateState(versionPatch);
+      }
+    } catch {
+      // 旧服务端没有该端点：忽略。
+    }
+    if (!identity.activeUrl) {
+      try {
+        const config = await client.getConfig();
+        rememberActiveBridgeV1Url(config?.bridgeV1Url);
+      } catch {
+        // 缺少权威地址时等待宿主就绪。
+      }
+    }
+  };
+  await discoverEndpoint();
+
+  const canAutoBind = (current: ApiRouteSnapshot): boolean => {
+    if (!identity.activeUrl || sawExternal || deferredBindForNodeSetup || isPaused) return false;
+    if (current.route === 'bridge') {
+      return classifyBridgeEndpoint(current.customUrl, identity) === 'verified-legacy' || !hasBridgeHistory(identity);
+    }
+    // 只有宿主明确加载完成且 Custom 配置为空，才视为首次安装。
+    return settingsLoaded && current.emptyCustom && !hasBridgeHistory(identity);
+  };
+
+  const sameConnection = (a: ApiRouteSnapshot, b: ApiRouteSnapshot): boolean =>
+    a.route === b.route && a.emptyCustom === b.emptyCustom && a.selectedId === b.selectedId && a.mainApi === b.mainApi &&
+    a.chatCompletionSource === b.chatCompletionSource && a.customUrl === b.customUrl &&
+    a.customModel === b.customModel && a.reverseProxy === b.reverseProxy;
+
+  const ensureBound = async (explicit = false): Promise<boolean> => {
+    if (disposed || isPaused || generating || hostGenerating || bindInFlight) return false;
+    const before = snapshot();
+    if (!explicit && !canAutoBind(before)) return false;
+    const revision = connectionRevision;
     const run = async (): Promise<boolean> => {
       bindingState = 'binding';
-      let activatedProfile = false;
+      let previousSecret: string | null = null;
       try {
         const auto = await client.autoBind();
+        if (auto.ok && auto.previousActiveSecretId && auto.previousActiveSecretId !== auto.bridgeSecretId) {
+          previousSecret = auto.previousActiveSecretId;
+        }
+        const current = snapshot();
+        if (!auto.ok || !auto.bridgeSecretId?.trim() || !auto.bridgeModel?.trim() ||
+            !isAcpBridgeCustomUrl(auto.bridgeV1Url) || disposed || isPaused || generating || hostGenerating ||
+            revision !== connectionRevision || !sameConnection(current, before)) return false;
         rememberActiveBridgeV1Url(auto.bridgeV1Url);
-        if (auto.ok && auto.bridgeV1Url) {
-          const binding: BridgeBinding = {
-            bridgeV1Url: activeBridgeV1Url || auto.bridgeV1Url,
-            bridgeModel: auto.bridgeModel,
-            ...(auto.bridgeSecretId ? { bridgeSecretId: auto.bridgeSecretId } : {}),
-          };
-          ensureBridgeConnectionProfile(binding, auto.previousActiveSecretId ?? null);
-          await activateBridgeConnectionProfile(binding, auto.previousActiveSecretId ?? null);
-          bindingState = 'configured';
-          activatedProfile = true;
-        }
-        // #10：启动拉取 /ui/acp/status 记住最新地址，并把旧端口的 custom_url 无缝对齐。
-        try {
-          const generation = accountContextGeneration;
-          const status = await client.getAcpPluginStatus();
-          if (generation === accountContextGeneration && !currentActiveNodeId && status?.ok) {
-            currentActiveNodeId = status.activeNodeId?.trim() ?? '';
-          }
-          rememberActiveBridgeV1Url(status?.bridgeV1Url);
-          if (status?.ok && (status.pluginCommit !== undefined || status.dockerRemoteOnly !== undefined || status.updateMode !== undefined)) {
-            const { pluginVersion, pluginCommit, installedVersion, installedCommit, restartRequired,
-              agyVersion, agyOutdated, minRecommendedAgyVersion,
-              agyCliUpdateRequired, updateMode, dockerRemoteOnly, canRestartService: statusCanRestart } = status;
-            versionPatch = {
-              ...versionPatch,
-              pluginVersion,
-              pluginCommit,
-              ...(installedVersion ? { installedVersion } : {}),
-              ...(installedCommit ? { installedCommit } : {}),
-              ...(typeof restartRequired === 'boolean' ? { restartRequired } : {}),
-              agyVersion,
-              agyOutdated,
-              minRecommendedAgyVersion,
-              agyCliUpdateRequired,
-              updateMode,
-              activeNodeId: currentActiveNodeId || undefined,
-              ...(typeof dockerRemoteOnly === 'boolean' ? { dockerRemoteOnly } : {}),
-              ...(typeof statusCanRestart === 'boolean' ? { canRestartService: statusCanRestart } : {}),
-            };
-            consoleModal?.updateState(versionPatch);
-          }
-        } catch {
-          // 旧服务端没有该端点：忽略。
-        }
-        let rewrote = false;
-        if (shouldRewriteAcpBridgeCustomUrl(readStCustomUrl(), activeBridgeV1Url)) {
-          rewrote = await applyActiveBridgeCustomUrl(activeBridgeV1Url);
-          if (rewrote && bindingState !== 'configured') {
-            bindingState = 'configured';
-          }
-        }
-        // #1：绑定 + 对齐完成后**自动连接**，彻底省掉人类手点红插头里的 Connect。
-        // 严格依据 ensureBridgeApiConnected 返回值决定是否晋升为 'connected'。
-        if (rewrote || activatedProfile) {
-          const apiConnected = await ensureBridgeApiConnected(activatedProfile);
-          bindingState = apiConnected ? 'connected' : 'configured';
-          return apiConnected;
-        }
-        bindingState = 'failed';
-        return false;
+        const binding: BridgeBinding = {
+          bridgeV1Url: identity.activeUrl,
+          bridgeModel: auto.bridgeModel,
+          bridgeSecretId: auto.bridgeSecretId,
+        };
+        const result = await activateBridgeConnectionProfile(binding, auto.previousActiveSecretId ?? null);
+        const matches = () => {
+          const live = snapshot();
+          return !disposed && !isPaused && live.route === 'bridge' &&
+            classifyBridgeEndpoint(live.customUrl, identity) === 'active' &&
+            live.customModel === binding.bridgeModel && live.selectedId === result.activeProfileId &&
+            !live.reverseProxy && live.streamOpenai;
+        };
+        if (!result.ok || !matches()) return false;
+        updateRoute();
+        const probeRevision = connectionRevision;
+        bindingState = 'configured';
+        if (!await ensureBridgeApiConnected(explicit) || !matches() || probeRevision !== connectionRevision) return false;
+        bindingState = 'connected';
+        return true;
       } catch {
-        // 端点绑定失败时仍继续挂载状态栏：原生直聊不受影响，用户可手动切配置。
-        if (bindingState === 'binding') bindingState = 'failed';
         return false;
+      } finally {
+        if (bindingState === 'binding') {
+          bindingState = 'failed';
+          // auto-bind 已在服务端激活密钥。仅原外部配置未变时补偿，避免覆盖用户的新选择。
+          if (explicit && previousSecret && before.route === 'external' && !disposed &&
+              revision === connectionRevision && sameConnection(snapshot(), before)) {
+            try {
+              await client.restoreApi({ targetSecretId: previousSecret });
+            } catch {
+              // 保留本地恢复信息，由切换入口统一提示失败。
+            }
+          }
+        }
       }
     };
-    bindInFlight = run().finally(() => {
-      bindInFlight = null;
-    });
+    bindInFlight = run().finally(() => { bindInFlight = null; });
     return bindInFlight;
   };
-  if (!isPaused && !deferredBindForNodeSetup) {
-    await ensureBound();
-  }
 
   /* ---------------- 2) 挂载独立 ACP 状态栏 + 「用量与控制台」弹窗 ---------------- */
   const lockedByEnv = deps.lockedByEnv === true;
@@ -3861,7 +3839,7 @@ export async function bootAcpMode(
   }
 
   /**
-   * 登录成功 / 重连 ACP 成功之后的**单次**模型补拉（同一账号去重；切号或无邮箱登录同样触发）。
+   * 登录成功 / 重载 ACP 成功之后的**单次**模型补拉（同一账号去重；切号或无邮箱登录同样触发）。
    */
   async function refreshModelsAfterAuth(
     accountLabel: string,
@@ -3972,7 +3950,7 @@ export async function bootAcpMode(
         });
         maybeSelfHealModelsAfterQuota(opts);
       },
-      // 网页登录 / 账号刷新 / 重连 ACP / 退出登录之后：状态栏与模型缓存立即同步。
+      // 网页登录 / 账号刷新 / 重载 ACP / 退出登录之后：状态栏与模型缓存立即同步。
       onAccountLabelChange: (opts) => {
         if (opts.reason === 'logout') {
           handleAuthLoggedOutUi();
@@ -4008,9 +3986,9 @@ export async function bootAcpMode(
             authenticated: opts.authenticated,
           });
         }
-        // #1：网页登录成功 / 手动重连 ACP 成功后，顺手补一次静默自动连接。
+        // #1：网页登录成功 / 手动重载 ACP 成功后，顺手补一次静默自动连接。
         // 红线不变：只有 custom_url 仍指向本插件且尚未绿灯时才会真正点击。
-        if (opts.authenticated !== false) {
+        if (opts.authenticated !== false && !switching && !bindInFlight && !switchFailed) {
           void ensureBridgeApiConnected(false);
         }
       },
@@ -4018,7 +3996,7 @@ export async function bootAcpMode(
         handleAuthLoggedOutUi();
       },
       // 阶段 2：用户在控制台显式点击「保存并启用」或手动切换启用节点后，
-      // 清除零节点空态并在此前尚未绑定桥接时自动触发 ensureBound() 完成酒馆 API 绑定。
+      // 清除零节点空态。只有首次安装或旧端口迁移可以自动绑定。
       onNodeActivated: async (nodeId) => {
         changeActiveNode(nodeId);
         noAvailableNodes = false;
@@ -4039,7 +4017,8 @@ export async function bootAcpMode(
         statusBar?.setNoAvailableNodes(false);
         consoleModal?.updateState({ noAvailableNodes: false });
         if (!isPaused) {
-          await ensureBound({ force: bindingState !== 'connected' });
+          await ensureBound();
+          refreshRoute();
         }
         await syncFirstPaintAccount();
         void refreshModels();
@@ -4049,9 +4028,19 @@ export async function bootAcpMode(
 
   let extensionMenu: ExtensionMenuHandle | null = null;
   let statusBar: AcpStatusBarHandle | null = null;
+  let manualBridgeCollapsed = false;
+  let externalCollapsed = true;
+  let lastKnownRoute: ApiRouteSnapshot['route'] = 'unknown';
+  let route: ApiRouteSnapshot['route'] = 'unknown';
+  let refreshTimer = () => {};
+  const externalHint = '当前正在使用外部 API，请先点「切回 ACP」';
   if (doc) {
     statusBar = mountAcpStatusBar(doc, {
+      onBlocked: () => toast(externalHint),
       onToggleCollapsed: (collapsed) => {
+        if (route === 'external') externalCollapsed = collapsed;
+        else manualBridgeCollapsed = collapsed;
+        refreshTimer();
         extensionMenu?.setStatusBarCollapsed(collapsed);
       },
       onSelectModel: (modelId) => {
@@ -4126,6 +4115,7 @@ export async function bootAcpMode(
    */
   const restoreOriginalApi = async (): Promise<boolean> => {
     try {
+      if (snapshot().route !== 'bridge') return true;
       const restored = await restoreUserConnectionProfile();
       try {
         await client.restoreApi({
@@ -4142,7 +4132,9 @@ export async function bootAcpMode(
 
   const applyPausedUi = (hidden: boolean): void => {
     try {
+      isPaused = hidden;
       statusBar?.setPausedHidden(hidden);
+      refreshRoute();
     } catch {
       // 状态栏显隐失败绝不影响菜单本身。
     }
@@ -4181,10 +4173,11 @@ export async function bootAcpMode(
           }
           isPaused = false;
           applyPausedUi(false);
-          // 阶段 2：暂停后的恢复操作明确补齐重新绑定步骤（零节点且未绑定时继续延迟）。
+          // 恢复时沿用首次安装判定，不抢占已选的外部 API。
           if (!deferredBindForNodeSetup) {
             try {
-              await ensureBound({ force: true });
+              await ensureBound();
+              refreshRoute();
             } catch {
               // 重新绑定失败绝不阻断状态栏恢复显示。
             }
@@ -4280,7 +4273,7 @@ export async function bootAcpMode(
   let freshSessionPending = false;
   /** 「✓ 已换新」确认态的自动恢复定时器（绝不留存到卸载之后）。 */
   let freshSessionDoneTimer: ReturnType<typeof setTimeout> | null = null;
-  const debounce = createHumanIntentDebouncer();
+  let debounce = createHumanIntentDebouncer();
 
   /** 清掉「✓ 已换新」确认态定时器，并把按钮恢复到默认文案。 */
   const clearFreshSessionDone = (): void => {
@@ -4313,9 +4306,31 @@ export async function bootAcpMode(
     type: HumanIntentRequest['type'];
     swiped: boolean;
     isContinue: boolean;
+    revision: number;
     armedAt: number;
   }
   let pendingMainTurn: PendingMainTurn | null = null;
+  let observed = snapshot();
+  let observedPause = isPaused;
+  function updateRoute(): void {
+    const current = snapshot();
+    if (!sameConnection(current, observed) || observedPause !== isPaused) {
+      observedPause = isPaused;
+      connectionRevision++;
+      pendingMainTurn = null;
+      debounce = createHumanIntentDebouncer();
+      clearFreshSessionArm();
+      clearFreshSessionDone();
+      switchFailed = false;
+    }
+    observed = current;
+    route = current.route;
+    if (route === 'external') sawExternal = true;
+  }
+  function canSign(): boolean {
+    updateRoute();
+    return !disposed && !isPaused && !switching && !switchFailed && route === 'bridge';
+  }
 
   /**
    * 当前聊天键。
@@ -4358,6 +4373,7 @@ export async function bootAcpMode(
       type: payload.type,
       swiped: payload.swiped === true,
       isContinue: payload.isContinue === true,
+      revision: connectionRevision,
       armedAt: Date.now(),
     };
     return true;
@@ -4372,6 +4388,7 @@ export async function bootAcpMode(
   const reportHumanIntent = async (
     payload: HumanIntentRequest,
   ): Promise<boolean> => {
+    if (!canSign()) return false;
     const chatKey = String(payload?.chatKey ?? '').trim();
     // 空键一律本地拦截，绝不发出无主请求。
     if (!chatKey) return false;
@@ -4414,6 +4431,8 @@ export async function bootAcpMode(
       // dryRun 仅在前端内存计算 Prompt / Token 预览，不会发起 LLM 请求；
       // 既不登记待签状态，也不上报 quiet:true 避免在发送夹缝中误置 3 秒拒绝窗。
       if (dryRun === true) return;
+      hostGenerating = true;
+      if (!canSign()) return;
       // 真正的后台静默请求（type='quiet' 或 options.quiet_prompt 非空字符串/true）：
       // 既不登记，也绝不覆盖已有待签状态（并发后台插件不能把主对话挤掉）。
       const options = _options as Record<string, unknown> | undefined;
@@ -4505,22 +4524,17 @@ export async function bootAcpMode(
     let consumed: PendingMainTurn | null = null;
     let stuck = false;
     try {
-      // 0) #10：`custom_url` 仍是本插件旧端口时，当轮就地改写成最新地址。
-      //    红线：只改写确实指向本插件的 URL，任何第三方端点一律原样保留。
-      if (
-        !disposed &&
-        activeBridgeV1Url &&
-        shouldRewriteAcpBridgeCustomUrl(generateData?.custom_url, activeBridgeV1Url)
-      ) {
-        generateData.custom_url = activeBridgeV1Url;
-        void applyActiveBridgeCustomUrl(activeBridgeV1Url);
+      if (disposed) return;
+      const eligible = canSign();
+      if (!preserveBridgeMessageRoles(generateData, identity)) return;
+      if (shouldRewriteAcpBridgeCustomUrl(generateData.custom_url, identity.activeUrl)) {
+        generateData.custom_url = identity.activeUrl;
       }
-      // 1) 正向白名单：非本插件桥接端点 / 非 custom 源 / quiet / 带 tools[] 一律不贴签。
-      if (disposed || !isAllowedMainChatSettingsPayload(generateData)) return;
+      if (!eligible || !isAllowedMainChatSettingsPayload(generateData, identity)) return;
 
       // 2) 本地待签状态必须存在且未超过 3 分钟有效期。
       const armed = pendingMainTurn;
-      if (!armed || Date.now() - armed.armedAt > ACP_PENDING_MAIN_TURN_TTL_MS) {
+      if (!armed || armed.revision !== connectionRevision || Date.now() - armed.armedAt > ACP_PENDING_MAIN_TURN_TTL_MS) {
         pendingMainTurn = null;
         return;
       }
@@ -4537,6 +4551,16 @@ export async function bootAcpMode(
           : armed.type;
       const chatKey = (currentChatKey() || armed.chatKey).trim();
       const presetSnapshot = readStPresetSnapshot();
+      let promptSourceHints: HumanIntentRequest['promptSourceHints'];
+      try {
+        const ctx = (globalThis as any).SillyTavern?.getContext?.();
+        promptSourceHints = collectPromptSourceHints(ctx, generateData, {
+          intent: armed.isContinue ? 'continue' : armed.swiped ? 'swipe' : normalizedType,
+          substituteParams: readStSubstituteParams(),
+        });
+      } catch {
+        // 宿主上下文不可用时仍需签票。
+      }
       const swiped = armed.swiped || normalizedType === 'swipe';
       const isContinue = armed.isContinue || normalizedType === 'continue';
       const payload: HumanIntentRequest = {
@@ -4546,6 +4570,7 @@ export async function bootAcpMode(
         ...(swiped ? { swiped: true } : {}),
         ...(isContinue ? { isContinue: true } : {}),
         ...(presetSnapshot ? { presetSnapshot } : {}),
+        ...(promptSourceHints ? { promptSourceHints } : {}),
       };
 
       // 4b) 按需工具提示词临发包宏展开同步（哈希未变时 0 请求；失败静默降级绝不阻塞）。
@@ -4555,11 +4580,11 @@ export async function bootAcpMode(
         substituteParams: readStSubstituteParams(),
         state: toolPromptSyncState,
       });
-      if (disposed) return;
+      if (!canSign() || armed.revision !== connectionRevision || !isAllowedMainChatSettingsPayload(generateData, identity)) return;
 
       // 5) 现场签发（票据明文只在此处短暂存在，绝不打印）。
       const resp = await client.postHumanIntent(payload);
-      if (disposed) return;
+      if (!canSign() || armed.revision !== connectionRevision || !isAllowedMainChatSettingsPayload(generateData, identity)) return;
 
       // 6) 只写当次请求：拿到密签才贴，没拿到就保持原样（服务端会 0ms 403）。
       const ticketToken =
@@ -4582,7 +4607,7 @@ export async function bootAcpMode(
     } finally {
       // 收口：消费了却没能贴签 ⇒ 回滚待签状态，让人类这一次点击仍有机会被签上。
       // （下一次 CHAT_COMPLETION_SETTINGS_READY 会重新消费它。）
-      if (stuck && consumed && !disposed) {
+      if (stuck && consumed && canSign() && consumed.revision === connectionRevision) {
         if (pendingMainTurn === null) pendingMainTurn = consumed;
         toast(ACP_TURN_TICKET_RETRY_TEXT);
       }
@@ -4599,7 +4624,6 @@ export async function bootAcpMode(
   /* ---------------- 4) 轻量 SSE 订阅 ---------------- */
   /** 上游 ACP 子进程是否已连接（由 HELLO / STATUS_UPDATE 下发的 `acpConnected` 驱动）。 */
   let connected = false;
-  let generating = false;
   /** 是否曾经建立过 SSE 连接（用于识别重启服务后的断线重连）。 */
   let sawConnection = false;
   /**
@@ -4644,7 +4668,7 @@ export async function bootAcpMode(
     const busy = generating === true;
     try {
       button.classList.toggle('is-busy', busy);
-      if (busy) button.setAttribute('aria-disabled', 'true');
+      if (busy || switching || switchFailed || route === 'external') button.setAttribute('aria-disabled', 'true');
       else button.removeAttribute('aria-disabled');
       button.dataset.busy = busy ? 'true' : 'false';
     } catch {
@@ -4654,7 +4678,9 @@ export async function bootAcpMode(
 
   const paintStatus = (): void => {
     const label = formatAcpStatusText({ connected, generating, sseOpen, sawConnection });
-    statusBar?.setStatusText(label);
+    const view = isPaused ? 'paused' : route === 'unknown' ? 'unknown' :
+      switching ? 'switching' : switchFailed ? 'external' : route;
+    statusBar?.setStatusText(label, view);
     consoleModal?.updateState({ statusText: label });
     paintFreshSessionBusy();
   };
@@ -4694,7 +4720,10 @@ export async function bootAcpMode(
    * 全程零网络请求 —— 只按本机时间戳重算文本。
    */
   const scheduleFreshnessTick = (): void => {
-    if (disposed) return;
+    if (disposed || isPaused || (route === 'external' && externalCollapsed)) {
+      clearFreshnessTick();
+      return;
+    }
     const info = latestCacheFreshness;
     if (!info || !(Number(info.lastTurnAt) > 0)) {
       clearFreshnessTick();
@@ -5048,27 +5077,131 @@ export async function bootAcpMode(
     return true;
   };
 
-  /* 4b) CHAT_CHANGED：同步当前活跃聊天 */
-  if (stSource?.on && stSource.chatChanged) {
-    stSource.on(stSource.chatChanged, () => {
-      clearFreshSessionArm();
-      syncCurrentActiveChat();
-      // O(1) 兜底：切聊天常伴随第三方扩展刷新快捷回复栏。
-      statusBar?.ensureMounted?.();
-    });
+  refreshTimer = scheduleFreshnessTick;
+  function refreshRoute(): void {
+    if (disposed) return;
+    updateRoute();
+    if (!switching && !switchFailed && route !== 'unknown' && route !== lastKnownRoute) {
+      if (route === 'external') externalCollapsed = true;
+      lastKnownRoute = route;
+      const collapsed = route === 'external' ? externalCollapsed : manualBridgeCollapsed;
+      if ((statusBar?.root.dataset.collapsed === 'true') !== collapsed) statusBar?.setCollapsed(collapsed);
+    }
+    paintStatus();
+    refreshTimer();
   }
 
-  /* 4c) APP_READY：酒馆真正装配完成后再补一次身份同步与绑定复检 */
-  const appReady = String(readStEventTypes()?.APP_READY ?? '');
-  if (stSource?.on && appReady) {
-    stSource.on(appReady, () => {
-      // 两件事都必须幂等：身份未变时重复 POST 由服务端就地覆盖；
-      // 暂停态或纯远端首次待配置节点时绝不越权抢占用户当前 API。
-      syncCurrentActiveChat();
-      if (!isPaused && !deferredBindForNodeSetup && bindingState !== 'connected') {
-        void ensureBound();
+  const switchToAcp = async () => {
+    if (disposed || switching || isPaused || bindInFlight) return;
+    refreshRoute();
+    if (route !== 'external' && !switchFailed) return;
+    if (generating || hostGenerating) {
+      toast('请等待生成结束后再切回 ACP');
+      return;
+    }
+    switching = true;
+    paintStatus();
+    try {
+      const success = await ensureBound(true);
+      updateRoute();
+      switchFailed = !success && route !== 'unknown';
+      if (!success && !disposed) toast('切回 ACP 失败，请检查连接配置后重试');
+    } finally {
+      switching = false;
+      refreshRoute();
+    }
+  };
+  statusBar?.badge.addEventListener('click', switchToAcp);
+  disposers.push(() => statusBar?.badge.removeEventListener('click', switchToAcp));
+
+  let queued = false;
+  let discoveryPending = false;
+  let retryDiscovery = false;
+  const queueRoute = () => {
+    if (disposed || queued) return;
+    queued = true;
+    queueMicrotask(async () => {
+      queued = false;
+      if (disposed) return;
+      refreshRoute();
+      if (!identity.activeUrl && !discoveryPending && retryDiscovery && !switching) {
+        retryDiscovery = false;
+        discoveryPending = true;
+        try { await discoverEndpoint(); } finally { discoveryPending = false; }
+        refreshRoute();
+      }
+      if (!disposed && !switching && !bindInFlight && bindingState === 'idle' && canAutoBind(snapshot())) {
+        await ensureBound();
+        refreshRoute();
       }
     });
+  };
+  const types = readStEventTypes();
+  const listen = (key: string, handler: () => void) => {
+    const event = String(types?.[key] ?? '');
+    if (!stSource?.on || !event) return;
+    stSource.on(event, handler);
+    disposers.push(() => offStEvent(event, handler));
+  };
+  listen('CHAT_CHANGED', () => {
+    clearFreshSessionArm();
+    syncCurrentActiveChat();
+    statusBar?.ensureMounted?.();
+  });
+  for (const key of ['GENERATION_ENDED', 'GENERATION_STOPPED']) listen(key, () => { hostGenerating = false; });
+  for (const key of ['APP_READY', 'SETTINGS_LOADED', 'MAIN_API_CHANGED', 'CHATCOMPLETION_SOURCE_CHANGED',
+    'CONNECTION_PROFILE_LOADED', 'OAI_PRESET_CHANGED_AFTER', 'ONLINE_STATUS_CHANGED']) {
+    listen(key, () => {
+      if (key === 'APP_READY') syncCurrentActiveChat();
+      if (key === 'APP_READY' || key === 'SETTINGS_LOADED') {
+        settingsLoaded = true;
+        retryDiscovery = true;
+      }
+      if (key !== 'ONLINE_STATUS_CHANGED') updateRoute();
+      queueRoute();
+    });
+  }
+  let typing: ReturnType<typeof setTimeout> | undefined;
+  const routeInput = (event: Event) => {
+    const id = (event.target as HTMLElement)?.id;
+    if (id === 'custom_api_url_text') {
+      if (route === 'bridge' || switching) updateRoute();
+      clearTimeout(typing);
+      if (event.type === 'input') {
+        typing = setTimeout(queueRoute, 180);
+        return;
+      }
+    } else if (event.type !== 'change' || !['main_api', 'chat_completion_source', 'connection_profiles'].includes(id)) {
+      return;
+    }
+    if (event.isTrusted && id === 'connection_profiles') {
+      connectionRevision++;
+      pendingMainTurn = null;
+      debounce = createHumanIntentDebouncer();
+      clearFreshSessionArm();
+    }
+    queueRoute();
+  };
+  doc?.addEventListener('input', routeInput, true);
+  doc?.addEventListener('change', routeInput, true);
+  const onPageShow = () => {
+    retryDiscovery = true;
+    queueRoute();
+  };
+  win?.addEventListener?.('pageshow', onPageShow);
+  disposers.push(() => {
+    clearTimeout(typing);
+    doc?.removeEventListener('input', routeInput, true);
+    doc?.removeEventListener('change', routeInput, true);
+    win?.removeEventListener?.('pageshow', onPageShow);
+  });
+  refreshRoute();
+  // 先安装宿主监听器，避免异步建档、探测期间漏掉用户的新选择。
+  if (canAutoBind(snapshot())) {
+    await ensureBound();
+    refreshRoute();
+  } else if (!isPaused && snapshot().route === 'bridge') {
+    void ensureBridgeApiConnected(false);
   }
 
   /* ---------------- 5) 状态栏交互实现 ---------------- */
@@ -5158,7 +5291,7 @@ export async function bootAcpMode(
   /**
    * 按需拉取一次模型列表并渲染状态栏下拉框。
    *
-   * 红线：**纯按需单次请求**（启动 / HELLO / 登录成功 / 重连 ACP / 恢复桥接），
+   * 红线：**纯按需单次请求**（启动 / HELLO / 登录成功 / 重载 ACP / 恢复桥接），
    * 绝不做任何 setInterval 轮询。列表不可用（未登录 / 云端暂不可用）时
    * 必须退出加载态，给出可读占位而不是永远卡在「加载模型中…」。
    */

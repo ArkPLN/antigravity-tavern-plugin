@@ -29,12 +29,17 @@ export interface RawChatTruncationOptions {
    * 只有显式传入 `{ allowEmpty: true }` 才会真正截断到 0 条。
    */
   allowEmpty?: boolean;
+  /** P0-4：截断前期望绑定的聊天键（不一致时强制放弃截断）。 */
+  expectedChatKey?: string;
+  /** P0-4：截断执行瞬间的活跃聊天键（与 expectedChatKey 配对核验）。 */
+  currentChatKey?: string;
 }
 
 /**
  * 计算原始 chat 数组的截断计划。
  *
  * - `targetLength` 非法 / 负数 → 不截断；
+ * - `expectedChatKey` 与 `currentChatKey` 不一致 → 不截断；
  * - `targetLength === 0` 且未显式 `{ allowEmpty: true }` → 不截断
  *   （拒绝清空整条聊天，防止上游把「缺失游标」误判成「截断到 0」）；
  * - `targetLength >= chat.length` → 不截断（绝不反向补消息）；
@@ -55,6 +60,11 @@ export function planRawChatTruncation(
     removed: 0,
     shouldTruncate: false,
   };
+  const expectedChatKey = String(options.expectedChatKey ?? '').trim();
+  if (expectedChatKey) {
+    const currentChatKey = String(options.currentChatKey ?? '').trim();
+    if (!currentChatKey || currentChatKey !== expectedChatKey) return unchanged;
+  }
   if (!Number.isFinite(targetLength) || targetLength < 0) return unchanged;
 
   const cutIndex = Math.max(0, Math.trunc(targetLength));

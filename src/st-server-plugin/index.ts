@@ -39,6 +39,7 @@ import {
   bridgeUiLog,
   previewText,
   shortId,
+  CALLING_GENERATE_TRACE_LIMIT_BYTES,
   sanitizeTraceBody,
 } from './bridge-log.js';
 import { buildChatKey } from './diff-engine.js';
@@ -53,6 +54,7 @@ import {
   readBridgeConfigForMerge,
   persistAcpPreferences,
   normalizeRemoteQuotaRefresh,
+  ACP_BRIDGE_MODEL,
   persistEngineMode,
   readAcpRuntimeConfig,
   resolveAcpAutoCleanOnDirty,
@@ -76,6 +78,7 @@ import {
   AcpNodeRegistryError,
   AcpNodeRouter,
 } from './acp-node-registry.js';
+import { sanitizePromptSourceHints } from '../shared/protocol.js';
 import { allowsRemoteWebLogin, LOCAL_NODE_ID } from '../shared/remote-node-protocol.js';
 
 const REMOTE_NODE_AUTH_LOCAL_ONLY = 'REMOTE_NODE_AUTH_LOCAL_ONLY';
@@ -7526,7 +7529,26 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   router.post(
     '/ui/trace',
     guard(async (req, res) => {
-      const result = sanitizeTraceBody((req as any).body);
+      let trace = bodyOf(req);
+      const detail = trace.detail;
+      const hasHints = detail && typeof detail === 'object' && !Array.isArray(detail)
+        && Object.hasOwn(detail, 'promptSourceHints');
+      // 仅 settings-ready 的来源摘要共享 32 KB 总预算。其余字段仍过原门禁，
+      // 摘要只透传给协调器，不进入日志。
+      if (Object.hasOwn(trace, 'promptSourceHints') ||
+          (hasHints && trace.stage !== 'chat_completion_settings_ready')) {
+        sendJson(res, 400, { ok: false, error: 'invalid_body' });
+        return;
+      }
+      if (hasHints) {
+        if (Buffer.byteLength(JSON.stringify(trace), 'utf8') > CALLING_GENERATE_TRACE_LIMIT_BYTES) {
+          sendJson(res, 413, { ok: false, error: 'payload_too_large' });
+          return;
+        }
+        trace = { ...trace, detail: { ...detail } };
+        delete trace.detail.promptSourceHints;
+      }
+      const result = sanitizeTraceBody(hasHints ? trace : req.body);
       if (!result.ok) {
         if (result.reason === 'payload_too_large') {
           sendJson(res, 413, { ok: false, error: result.reason });
@@ -7539,7 +7561,11 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       // `calling_generate.chatLengthBefore` 精确写入活跃回合；日志仍用脱敏副本。
       // 追踪是纯旁路：任何内部异常都不得影响主流程。
       try {
-        coordinator!.handleUiTrace(bodyOf(req));
+        if (hasHints) {
+          const hints = sanitizePromptSourceHints(detail.promptSourceHints);
+          if (hints) trace.detail.promptSourceHints = hints;
+        }
+        coordinator!.handleUiTrace(trace);
       } catch {
         // 忽略追踪处理异常。
       }
@@ -7577,7 +7603,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         sendJson(res, 200, {
           ok: true,
           bridgeV1Url,
-          bridgeModel: BRIDGE_MODEL,
+          bridgeModel: activeMode === 'acp' ? ACP_BRIDGE_MODEL : BRIDGE_MODEL,
           bridgeSecretId: synced.secretId,
           previousActiveSecretId: synced.previousActiveSecretId,
         });

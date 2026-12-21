@@ -52,10 +52,18 @@ export type ReconcileAssistantResult =
  *    - 若末尾已是用户消息（或尚无非 system 消息）→ 在末尾追加新的助手消息，
  *      绝不跨越用户消息覆盖更早的历史回复（`appended`）。
  */
+export interface ReconcileTargetIdentity {
+  /** 调度对账时绑定的目标助手楼层下标（用于防跨楼层误写）。 */
+  messageIndex?: number;
+  /** 调度对账时绑定的目标草稿下标（用于防覆写用户已切换的历史草稿）。 */
+  swipeIndex?: number;
+}
+
 export async function reconcileAssistantMessageInContext(
   context: ReconcileChatContext | null | undefined,
   reply: string,
   fallbackName?: string,
+  target?: ReconcileTargetIdentity,
 ): Promise<ReconcileAssistantResult> {
   if (!context || !Array.isArray(context.chat) || context.chat.length === 0) {
     return { action: 'noop' };
@@ -73,15 +81,55 @@ export async function reconcileAssistantMessageInContext(
   const tailMessage =
     lastNonSystemIndex >= 0 ? context.chat[lastNonSystemIndex] : undefined;
 
+  // P0-3：更新和追加都必须绑定调度时的楼层。
+  if (
+    typeof target?.messageIndex === 'number' &&
+    Number.isFinite(target.messageIndex) &&
+    Math.trunc(target.messageIndex) !== lastNonSystemIndex
+  ) {
+    return { action: 'noop' };
+  }
+
   if (tailMessage && tailMessage.is_user !== true) {
     const existing = String(tailMessage.mes ?? '');
+    const rawCurrentSwipe = Number(tailMessage.swipe_id);
+    const currentSwipeIndex =
+      Number.isFinite(rawCurrentSwipe) && rawCurrentSwipe >= 0
+        ? Math.trunc(rawCurrentSwipe)
+        : 0;
+
+    // P0-3：若用户已切回同一楼层的历史草稿（当前 swipe_id !== 原目标 swipeIndex），
+    // 绝不覆写用户当前选中的草稿正文；仅当目标槽位为空时安全补全该槽位。
+    if (
+      typeof target?.swipeIndex === 'number' &&
+      Number.isFinite(target.swipeIndex) &&
+      target.swipeIndex >= 0 &&
+      Math.trunc(target.swipeIndex) !== currentSwipeIndex
+    ) {
+      const targetSwipeIndex = Math.trunc(target.swipeIndex);
+      if (Array.isArray(tailMessage.swipes)) {
+        const slotExisting = tailMessage.swipes[targetSwipeIndex];
+        if (
+          targetSwipeIndex <= tailMessage.swipes.length &&
+          !String(slotExisting ?? '').trim()
+        ) {
+          tailMessage.swipes[targetSwipeIndex] = reply;
+          try {
+            await context.saveChat?.();
+          } catch {
+            // 保存失败不影响 UI。
+          }
+          return { action: 'updated', index: lastNonSystemIndex };
+        }
+      }
+      return { action: 'noop' };
+    }
+
     if (existing === reply) return { action: 'noop' };
 
     tailMessage.mes = reply;
     if (Array.isArray(tailMessage.swipes)) {
-      const rawIndex = Number(tailMessage.swipe_id);
-      const swipeIndex =
-        Number.isFinite(rawIndex) && rawIndex >= 0 ? Math.trunc(rawIndex) : 0;
+      const swipeIndex = currentSwipeIndex;
       // 并行 Swipe 的关键兜底：酒馆原生 `animateSwipe()` 会先把
       // `swipe_id` 推进到 `swipes.length`（新槽位），再由 `Generate('swipe')`
       // 写入正文。若流式连接中途断掉、ST 还没 push 新文本就走到这里，

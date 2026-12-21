@@ -554,10 +554,67 @@ export interface PendingWritebackEntry {
   lastDeliveredAt: number;
 }
 
+export interface TemporaryUserEnvelopeComparison {
+  kind: 'temporary_user_envelope';
+  coreDigest: string;
+  coreLength: number;
+  version: 1;
+}
+
+export interface SourceDigest {
+  exactDigest: string;
+  trimmedDigest: string;
+  normalizedDigest?: string;
+  length: number;
+}
+
+export interface PresetDialogueHint extends SourceDigest {
+  role: 'user' | 'assistant';
+  placement: 'prefix' | 'in_chat';
+  depth?: number;
+  /** 仅作辅助，不能单独作为来源证据。 */
+  observedMessageIndex?: number;
+}
+
+export interface RawChatDigestEntry extends SourceDigest {
+  chatIndex: number;
+  role: 'user' | 'assistant';
+}
+
+export interface RawChatWindowHint {
+  rawChatLength: number;
+  recentDigests: RawChatDigestEntry[];
+}
+
+export interface PromptSourceHints {
+  version: 1;
+  messageCount?: number;
+  presetDialogueHints?: PresetDialogueHint[];
+  rawCurrentUserHint?: SourceDigest;
+  rawChatWindowHint?: RawChatWindowHint;
+  impersonateHint?: SourceDigest & {
+    observedMessageIndex?: number;
+    observedRole?: 'system' | 'user';
+  };
+}
+
+export { sanitizePromptSourceHints } from './exact-digest.js';
+
 /** 分层快照中保存的一条非 system 对话。 */
 export interface TurnLayerDialogue {
+  /** Physical ctx.chat identity before rendering or escaping. */
+  rawSource?: SourceDigest;
+  comparison?: TemporaryUserEnvelopeComparison;
   role: 'user' | 'assistant';
   content: string;
+}
+
+export interface DialogueCorrection {
+  startIndex: number;
+  deleteCount: number;
+  insert: TurnLayerDialogue[];
+  reason: 'historical_edit' | 'draft_selection' | 'history_deletion' | 'continue'
+    | 'baseline_repair' | 'full_sync';
 }
 
 /**
@@ -571,6 +628,10 @@ export interface TurnLayerDialogue {
  * `initialNumSteps >= 当前步数` 的后缀，即可精确恢复第 K 层之前的全部状态。
  */
 export interface TurnLayerSnapshot {
+  dialogueCorrections?: DialogueCorrection[];
+  /** 本层选择其他草稿，回放哈希时跳过被替换层的独有增量。 */
+  releasePreviousDraftHashes?: boolean;
+  stChatLengthSource?: 'observed' | 'rollback_derived' | 'heartbeat' | 'estimated' | 'unknown';
   /** 本层 `/prepare` 时的 Antigravity initialNumSteps。 */
   initialNumSteps: number;
   /** 存活栈内 1-based 层号（回退弹出后自动重新编号）。 */
@@ -579,6 +640,8 @@ export interface TurnLayerSnapshot {
   mode: 'full' | 'incremental';
   /** 本层新增注入的 system 段落哈希与 `line:` 行级哈希。 */
   addedSystemHashes: string[];
+  /** 本轮生效指纹的变化，仅保存摘要，随层撤回。 */
+  activeSystemDelta?: { added: string[]; removed: string[] };
   /**
    * 栈底基础对话（仅首层写入）。
    *
@@ -589,8 +652,7 @@ export interface TurnLayerSnapshot {
   /**
    * 本层新增的对话（用户消息 + 助手回复）。
    *
-   * 任意第 K 层的完整历史 = 首层 `baseDialogue` + 前 K 层 `dialogueAdded` 依次拼接，
-   * 因此既不截断到 6 条，也不重复存储历史。
+   * 每层先拼接 baseDialogue，再应用 dialogueCorrections，最后拼接 dialogueAdded。
    */
   dialogueAdded: TurnLayerDialogue[];
   /**
@@ -989,6 +1051,8 @@ export interface BridgeSseEvent<T = unknown> {
 
 /** PREPARE_TURN 载荷：要求前端写入用户消息并发起原生 Generate。 */
 export interface PrepareTurnPayload {
+  promptSourceHints?: PromptSourceHints;
+  expectedChatKey?: string;
   conversationId: string;
   userInput: string;
   turnToken: string;

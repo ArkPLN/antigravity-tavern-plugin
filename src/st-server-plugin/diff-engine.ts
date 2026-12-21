@@ -14,7 +14,11 @@
  *   预设的 Main Prompt / Post-History Instructions 形成三重提示词冲突。
  */
 import crypto from 'node:crypto';
+import { digestText, hashExactText, sourceDigest } from '../shared/exact-digest.js';
 import type {
+  PromptSourceHints,
+  RawChatWindowHint,
+  SourceDigest,
   BridgeState,
   ChatMessage,
   ConversationBridgeState,
@@ -23,6 +27,7 @@ import type {
   PresetEntrySummary,
   PresetSnapshot,
   StaleBindingNotice,
+  DialogueCorrection,
   TurnLayerDialogue,
   TurnLayerSnapshot,
 } from '../shared/protocol.js';
@@ -36,8 +41,13 @@ import {
   formatIncrementalUpdate,
   formatPresetDelta,
   formatRecentContextSync,
+  formatSyncOmission,
   formatSystemContext,
   isExpandedTailUserMessage,
+  isUserInputCoveredInContext,
+  isTailUserCoveredBySystemBlocks,
+  prepareTurn,
+  type PreparedTurn,
   parsePromptMessages,
   splitSemanticBlocks,
   type ParsePromptMessagesOptions,
@@ -93,6 +103,14 @@ const LINE_HASH_PREFIX = 'line:';
 const MIN_LINE_HASH_LENGTH = 20;
 
 export interface DiffPromptOptions {
+  preparedTurn?: PreparedTurn;
+  promptSourceHints?: PromptSourceHints;
+  turnIntent?: PreparedTurn['intent'];
+  replaceFirstLayerInPlace?: boolean;
+  /** 同步对话正文与角色标记的 UTF-8 字节预算，默认 64 KiB。 */
+  syncBudgetBytes?: number;
+  /** 仅同一活跃会话的普通轮次可节选逐字匹配的助手消息。 */
+  compactMatchedNeighbors?: boolean;
   /** 强制模式 A 全量注入（用户编辑/撤回/切换角色时由上层触发）。 */
   forceFull?: boolean;
   /**
@@ -166,6 +184,28 @@ export interface DiffPromptOptions {
 }
 
 export interface DiffPromptStats {
+  rawDiagnostics?: {
+    rawChatLength: number;
+    recentDigestCount: number;
+    rawCurrentHintPresent: boolean;
+    rawAnchorCount: number;
+    rawSurvivorCount: number;
+    ambiguousRawMatches: number;
+    evictedCount: number;
+    deletedCount: number;
+    editedCount: number;
+  };
+  alignment?: {
+    expectedCount: number;
+    actualCount: number;
+    expectedRole: string;
+    actualRole: string;
+    expectedLength: number;
+    actualLength: number;
+    syncStart: number;
+    systemBytes: number;
+    syncBytes: number;
+  };
   totalInputMessages: number;
   prefixSystemSegments: number;
   inlineSystemSegments: number;
@@ -197,6 +237,8 @@ export interface DiffPromptStats {
    * **绝不改变任何既有 Diff 拼接输出与哈希逻辑**。
    */
   divergenceDepth?: number;
+  /** 与 ACP 用量账本的前缀变化标记同源。 */
+  prefixChanged?: boolean;
   /**
    * 只读观测：本轮前后快照是否为「整套预设名称切换」。
    *
@@ -206,6 +248,10 @@ export interface DiffPromptStats {
 }
 
 export interface DiffPromptResult {
+  presetTailBeforeInput?: string[];
+  presetTailAfterInput?: string[];
+  /** 当前输入已由本轮实际发送的容器承载，供 ACP 发送和检视共用。 */
+  userInputDelivered?: boolean;
   mode: 'full' | 'incremental';
   systemMessage: string;
   nextState: ConversationBridgeState;
@@ -645,8 +691,7 @@ function isClosingTagOnlyLine(line: string): boolean {
 /**
  * 提取块内「有意义」的行（供短行微调识别与顺序无关哈希使用）。
  *
- * 过滤规则：空行 / 纯标点分隔符 / 纯闭合 XML 标签，且去除空白后至少包含
- * 2 个文字或数字字符（CJK 与 `[A-Za-z0-9]` 均计入）。
+ * 单字和数字也是有效值，仅过滤空行、纯标点和闭合标签。
  */
 export function extractMeaningfulLines(block: string): string[] {
   const source = typeof block === 'string' ? block : '';
@@ -657,9 +702,6 @@ export function extractMeaningfulLines(block: string): string[] {
     const line = rawLine.trim();
     if (!line || seen.has(line)) continue;
     if (isPunctuationOnlyLine(line) || isClosingTagOnlyLine(line)) continue;
-    const compact = line.replace(/\s+/g, '');
-    const wordChars = compact.match(/[\p{L}\p{N}]/gu);
-    if (!wordChars || wordChars.length < 2) continue;
     seen.add(line);
     lines.push(line);
   }
@@ -679,11 +721,6 @@ export function sortedBlockHash(lines: readonly string[]): string {
     .sort();
   if (ordered.length === 0) return '';
   return `${SORTED_BLOCK_HASH_PREFIX}${hashBlock(ordered.join('\n'))}`;
-}
-
-/** 多行块的顺序无关哈希（每块一个取值；无有意义行时为空串）。 */
-function blockSortedHash(block: string): string {
-  return sortedBlockHash(extractMeaningfulLines(block));
 }
 
 /**
@@ -707,14 +744,6 @@ function shortLineHash(line: string): string {
   return lineHash(core || text);
 }
 
-/** 短行是否可直接作为「标题 / 锚点」行使用（如 `# 规则`、`<rules>`）。 */
-function looksLikeHeadingLine(line: string): boolean {
-  const text = String(line ?? '').trim();
-  if (!text) return false;
-  return /^#{1,6}\s/.test(text) || /^<[^<>/][^<>]*>$/.test(text);
-}
-
-/** 合并哈希并保持稳定顺序（只去重，不做截断）。 */
 function dedupeHashes(values: readonly string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
@@ -724,20 +753,6 @@ function dedupeHashes(values: readonly string[]): string[] {
     result.push(value);
   }
   return result;
-}
-
-/** 提取多行块中长度 >= 20 的非空语义行（已去除首尾空白）。 */
-function extractLongLines(block: string): string[] {
-  if (!block.includes('\n')) return [];
-  const lines: string[] = [];
-  const seen = new Set<string>();
-  for (const rawLine of block.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line.length < MIN_LINE_HASH_LENGTH || seen.has(line)) continue;
-    seen.add(line);
-    lines.push(line);
-  }
-  return lines;
 }
 
 /** 单行长文本的带前缀哈希。 */
@@ -794,20 +809,50 @@ function extractTableAnchor(block: string): string | undefined {
   return undefined;
 }
 
-/**
- * 块内**全部**有意义行的归一化哈希（长行按原文哈希，短行按归一化哈希）。
- *
- * 全量模式必须把短行也记入基线，否则第 2 轮会把第 1 轮已发过的短行当成
- * 「新增短行」再发一遍。
- */
-function meaningfulLineHashesForBlock(block: string): string[] {
-  const result: string[] = [];
-  for (const line of extractMeaningfulLines(block)) {
-    result.push(
-      line.length < MIN_LINE_HASH_LENGTH ? shortLineHash(line) : lineHash(line),
-    );
+function systemFingerprint(block: string) {
+  const anchor = isMarkdownTableBlock(block) ? extractTableAnchor(block) : undefined;
+  const tag = block.match(/^<([\w:.-]+)\b[^>]*>[\s\S]*<\/\1\s*>$/i)?.[1];
+  const lines = extractMeaningfulLines(block);
+  const rows = lines.map(line => {
+    const scope = anchor && isMarkdownTableRow(line) ? anchor : tag;
+    const hash = scope ? lineHash(scope + '\0' + line)
+      : line.length < MIN_LINE_HASH_LENGTH ? shortLineHash(line) : lineHash(line);
+    return { line, hash };
+  });
+  const paragraph = hashBlock(block);
+  const sorted = anchor ? sortedBlockHash([anchor + '\0', ...lines]) : sortedBlockHash(lines);
+  return { block, paragraph, sorted, rows, anchor, tag };
+}
+
+/** 重放存活层的生效集。被替换草稿的变化和历史投递记录一同跳过。 */
+function activeSystemHashes(layers: readonly TurnLayerSnapshot[]) {
+  const active = new Set<string>();
+  for (const [index, layer] of layers.entries()) {
+    if (index && layer.mode === 'incremental' && layers[index + 1]?.releasePreviousDraftHashes) continue;
+    for (const hash of layer.activeSystemDelta?.removed ?? []) active.delete(hash);
+    for (const hash of layer.activeSystemDelta?.added ?? layer.addedSystemHashes) active.add(hash);
   }
-  return result;
+  return active;
+}
+
+/** 只保留含变更行的成对 XML 容器，按原顺序输出。 */
+function partialBlock(block: string, selected: Set<string>): string {
+  const lines = block.split(/\r?\n/).map(line => line.trim());
+  const keep = lines.map(line => selected.has(line));
+  const stack: { tag: string; index: number; count: number }[] = [];
+  let count = 0;
+  for (const [index, line] of lines.entries()) {
+    const tag = line.match(/^<(\/?)([\w:.-]+)\b[^>]*>$/);
+    if (tag && !line.endsWith('/>')) {
+      if (!tag[1]) stack.push({ tag: tag[2]!, index, count });
+      else if (stack.at(-1)?.tag === tag[2]) {
+        const open = stack.pop()!;
+        if (count > open.count) keep[index] = keep[open.index] = true;
+      }
+    }
+    if (keep[index]) count++;
+  }
+  return lines.filter((_, index) => keep[index]).join('\n');
 }
 
 function isBlankChatKey(key: string): boolean {
@@ -883,7 +928,16 @@ function normalizeDialogue(value: unknown): TurnLayerDialogue[] {
     if (!role) continue;
     const content = typeof entry.content === 'string' ? entry.content : '';
     if (!content) continue;
-    result.push({ role, content });
+    const rawSource = sourceDigest(entry.rawSource);
+    const normalized: TurnLayerDialogue = { role, content, ...(rawSource ? { rawSource } : {}) };
+    const c = entry.comparison as Partial<TurnLayerDialogue['comparison']> | undefined;
+    if (role === 'user' && c?.kind === 'temporary_user_envelope' && c.version === 1 &&
+        typeof c.coreDigest === 'string' && /^[a-f0-9]{64}$/i.test(c.coreDigest) &&
+        typeof c.coreLength === 'number' && Number.isSafeInteger(c.coreLength) && c.coreLength >= 0) {
+      normalized.comparison = { kind: c.kind, version: 1,
+        coreDigest: c.coreDigest.toLowerCase(), coreLength: c.coreLength };
+    }
+    result.push(normalized);
   }
   return result;
 }
@@ -1070,6 +1124,10 @@ export function buildPresetDeltaLines(diff: PresetSnapshotDiff): string[] {
       `以下规则条目已更新，请以本轮最新增量内容为准覆盖此前旧版本：${diff.modifiedEntries.join('、')}`,
     );
   }
+  if (diff.addedEntries.length) {
+    lines.push('本轮新增或重新启用规则：' + diff.addedEntries.join('、') + '。同名旧版本作废。');
+  }
+  if (diff.presetSwitched) lines.push('切回曾用配置时，恢复当前配置启用的全部规则。');
   return lines;
 }
 
@@ -1112,6 +1170,24 @@ export function normalizeLayerCardAction(
   };
 }
 
+const correctionReasons = new Set<DialogueCorrection['reason']>([
+  'historical_edit', 'draft_selection', 'history_deletion', 'continue', 'baseline_repair', 'full_sync',
+]);
+
+function normalizeCorrections(value: unknown): DialogueCorrection[] {
+  const result: DialogueCorrection[] = [];
+  if (!Array.isArray(value)) return result;
+  for (const item of value) {
+    if (!item || !Number.isSafeInteger(item.startIndex) || item.startIndex < 0 ||
+        !Number.isSafeInteger(item.deleteCount) || item.deleteCount < 0 ||
+        !correctionReasons.has(item.reason) || !Array.isArray(item.insert)) continue;
+    const insert = normalizeDialogue(item.insert);
+    if (insert.length !== item.insert.length) continue;
+    result.push({ startIndex: item.startIndex, deleteCount: item.deleteCount, insert, reason: item.reason });
+  }
+  return result;
+}
+
 function normalizeTurnLayers(value: unknown): TurnLayerSnapshot[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const layers: TurnLayerSnapshot[] = [];
@@ -1140,11 +1216,24 @@ function normalizeTurnLayers(value: unknown): TurnLayerSnapshot[] | undefined {
     // 并行 Swipe 次数：只有合法正整数才保留，避免给无重抽层平白写入
     // `"swipeCount": 0` 污染 `bridge-state.json` 体积。
     const swipeCount = finiteNonNegativeInteger(layer.swipeCount);
+    const dialogueCorrections = normalizeCorrections(layer.dialogueCorrections);
+    const source = layer.stChatLengthSource;
     layers.push({
+      ...(source === 'observed' || source === 'rollback_derived' || source === 'heartbeat' ||
+        source === 'estimated' || source === 'unknown' ? { stChatLengthSource: source } : {}),
+      ...(layer.releasePreviousDraftHashes === true ? { releasePreviousDraftHashes: true } : {}),
+      ...(dialogueCorrections.length ? { dialogueCorrections } : {}),
       initialNumSteps: finiteNonNegativeInteger(layer.initialNumSteps),
       turnNumber: 0,
       mode,
       addedSystemHashes: normalizeStoredHashes(layer.addedSystemHashes),
+      ...(layer.activeSystemDelta && typeof layer.activeSystemDelta === 'object' &&
+          'added' in layer.activeSystemDelta && 'removed' in layer.activeSystemDelta ? {
+        activeSystemDelta: {
+          added: normalizeStoredHashes(layer.activeSystemDelta.added),
+          removed: normalizeStoredHashes(layer.activeSystemDelta.removed),
+        },
+      } : {}),
       baseDialogue,
       dialogueAdded,
       stChatLengthBefore,
@@ -1176,7 +1265,8 @@ export function unionLayerHashes(
 ): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
-  for (const layer of layers) {
+  for (const [index, layer] of layers.entries()) {
+    if (index > 0 && layer.mode === 'incremental' && layers[index + 1]?.releasePreviousDraftHashes) continue;
     for (const hash of layer.addedSystemHashes) {
       if (!hash || seen.has(hash)) continue;
       seen.add(hash);
@@ -1189,7 +1279,7 @@ export function unionLayerHashes(
 /**
  * 重建某一层栈的**完整**对话历史（不截断到 6 条）。
  *
- * 结构：栈底首层 `baseDialogue` + 逐层 `dialogueAdded` 顺序拼接。
+ * 按层回放基础对话、历史修正和本轮新增对话。
  * 因为每层只存增量，`bridge-state.json` 体积随回合数线性增长（O(N)）。
  */
 export function buildLayerHistory(
@@ -1198,9 +1288,30 @@ export function buildLayerHistory(
   const ordered = renumberLayers(layers);
   const history: TurnLayerDialogue[] = [];
   for (const layer of ordered) {
-    history.push(...layer.baseDialogue, ...layer.dialogueAdded);
+    for (const entry of layer.baseDialogue) history.push(entry);
+    for (const patch of layer.dialogueCorrections ?? []) {
+      const { startIndex, deleteCount, insert } = patch;
+      if (!Number.isSafeInteger(startIndex) || startIndex < 0 ||
+          !Number.isSafeInteger(deleteCount) || deleteCount < 0 ||
+          startIndex + deleteCount > history.length || !Array.isArray(insert)) continue;
+      if (deleteCount === insert.length) {
+        for (const [i, item] of insert.entries()) history[startIndex + i] = item;
+      } else {
+        const tail = history.slice(startIndex + deleteCount);
+        history.length = startIndex;
+        for (const item of insert) history.push(item);
+        for (const item of tail) history.push(item);
+      }
+    }
+    for (const entry of layer.dialogueAdded) history.push(entry);
   }
-  return history;
+  // Keep physical metadata on persisted layers. The rendered replay view
+  // exposes it for alignment without spreading it into prompt messages.
+  return history.map(entry => {
+    if (!entry.rawSource) return entry;
+    const { rawSource, ...rendered } = entry;
+    return Object.defineProperty(rendered, 'rawSource', { value: rawSource, enumerable: false });
+  });
 }
 
 /**
@@ -1273,6 +1384,7 @@ export function markConversationForceSync(
     ? existingState.turnLayers.map((layer) => ({
         ...layer,
         addedSystemHashes: [],
+        activeSystemDelta: undefined,
       }))
     : undefined;
   return {
@@ -1404,7 +1516,7 @@ function normalizeForDialogueCompare(value: string): string {
  * `<analysis>`，避免「变量分析块只在历史侧被剥离」造成每轮假分叉。
  */
 const NON_STORY_XML_BLOCK_TAGS =
-  'build|thinking|thought|critique|choices|status|analysis';
+  'build|thinking|thought|critique|choices|status|analysis|details|summary';
 
 /**
  * 剥离常见的思考 / 面板 XML 块后再做空白归一化。
@@ -1415,11 +1527,28 @@ const NON_STORY_XML_BLOCK_TAGS =
  */
 export function stripNonStoryXmlBlocks(value: string): string {
   const source = typeof value === 'string' ? value : '';
-  const pattern = new RegExp(
-    `<(${NON_STORY_XML_BLOCK_TAGS})\\b[^>]*>[\\s\\S]*?<\\/\\1>`,
-    'gi',
-  );
-  return normalizeForDialogueCompare(source.replace(pattern, ' '));
+  const tags = new RegExp('<(/?)(' + NON_STORY_XML_BLOCK_TAGS + ')\\b[^>]*>', 'gi');
+  const stack: string[] = [];
+  let cursor = 0;
+  let start = 0;
+  let output = '';
+  for (const match of source.matchAll(tags)) {
+    const name = match[2]!.toLowerCase();
+    if (!match[1]) {
+      if (match[0].endsWith('/>')) continue;
+      if (!stack.length) start = match.index!;
+      stack.push(name);
+    } else if (stack.at(-1) === name) {
+      stack.pop();
+      if (stack.length) continue;
+      const end = match.index! + match[0].length;
+      // 展示容器可能嵌套实际状态变更，保守保留整个容器。
+      if (/<(?:UpdateVariable|tableEdit)\b/i.test(source.slice(start, end))) continue;
+      output += source.slice(cursor, start) + ' ';
+      cursor = end;
+    }
+  }
+  return normalizeForDialogueCompare(output + source.slice(cursor));
 }
 
 /**
@@ -1441,398 +1570,507 @@ function coreMatchesOther(
   return longer.startsWith(shorter) || longer.includes(shorter);
 }
 
-/**
- * 判断两条对话是否视为同一条（容忍酒馆侧后处理差异）。
- *
- * 酒馆在拼装提示词时会执行宏替换 / 正则 / 状态栏清洗，因此模型实际看到的
- * 正文常与 Bridge 记录的原文不同。按以下顺序判定，任一命中即视为同一条：
- * 1. **精确匹配**：归一化后完全相等；
- * 2. **前缀匹配**：一方是另一方前缀且长度比 >= 0.8（尾部状态栏等微调）；
- * 3. **NAI `<User_Input>` 核心对齐**：双方都有核心时只比核心（核心不一致即
- *    真实改动 → 分叉）；仅一方有核心时把核心与另一方全文比对；
- * 4. **原样连续子串**：较短者 >= 40 字、比例 >= 0.45 且被较长者完整包含
- *    （ST 正则剥掉头部 `<build>` 与尾部 `<choices>` 的典型形态）；
- * 5. **中间非正文块剥离**：剥掉 `<critique>` 等成对块后双方一致 / 高度包含。
- *
- * 正文被真正编辑、划卡换回复、用户改动输入核心时，上述规则全部不命中，
- * 从而保证真实分叉 100% 被检测到。
- */
+/** 仅容忍可识别的展示清洗，正文前后增加剧情仍是编辑。 */
 export function dialogueContentMatches(left: string, right: string): boolean {
+  if (left === right) return true;
   const a = normalizeForDialogueCompare(left);
   const b = normalizeForDialogueCompare(right);
-  // 规则 1：精确匹配。
   if (a === b) return true;
   if (!a || !b) return false;
-  const [shorter, longer] = a.length <= b.length ? [a, b] : [b, a];
-
-  // 规则 2：既有前缀匹配（尾部落差视为后处理）。
-  if (shorter.length / longer.length >= 0.8 && longer.startsWith(shorter)) {
-    return true;
-  }
-
-  // 规则 3：NAI `<User_Input>` 核心对齐。
-  const coreA = extractUserInputTagCore(a);
-  const coreB = extractUserInputTagCore(b);
-  if (coreA && coreB) {
-    // 双方都有核心：只认可比核心；核心不一致说明用户真的改了输入，必须分叉。
-    return coreMatchesOther(coreA, coreB);
-  }
-  if (coreA || coreB) {
-    const core = coreA ?? coreB;
-    const other = coreA ? b : a;
-    if (core && coreMatchesOther(core, other, 8)) return true;
-  }
-
-  // 规则 4：ST 正则头尾剥离后的原样连续子串。
-  if (
-    shorter.length >= 40 &&
-    shorter.length / longer.length >= 0.45 &&
-    longer.includes(shorter)
-  ) {
-    return true;
-  }
-
-  // 规则 5：中间非正文标签块被剥离后的兜底对齐。
   const strippedA = stripNonStoryXmlBlocks(a);
   const strippedB = stripNonStoryXmlBlocks(b);
-  if (strippedA !== a || strippedB !== b) {
-    if (strippedA.length >= 40 && strippedB.length >= 40) {
-      if (strippedA === strippedB) return true;
-      const [sShorter, sLonger] =
-        strippedA.length <= strippedB.length
-          ? [strippedA, strippedB]
-          : [strippedB, strippedA];
-      if (
-        sShorter.length / sLonger.length >= 0.8 &&
-        sLonger.includes(sShorter)
-      ) {
-        return true;
-      }
+  if (strippedA && (strippedA === strippedB ||
+      ((a !== strippedA || b !== strippedB) &&
+        strippedA.replace(/\s/g, '') === strippedB.replace(/\s/g, '')))) return true;
+  if (/<(?:UpdateVariable|tableEdit)\b/i.test(a) || /<(?:UpdateVariable|tableEdit)\b/i.test(b)) return false;
+  const coreA = extractUserInputTagCore(a);
+  const coreB = extractUserInputTagCore(b);
+  if (coreA && coreB) return coreA === coreB;
+  if (coreA || coreB) return coreMatchesOther((coreA ?? coreB)!, coreA ? b : a, 8);
+  return false;
+}
+
+const recallTags = new Set(['recall', 'supplement', 'nai']);
+const auxiliaryTags = new Set(['advice_output_boundary', 'crisis_content', 'narrative_mechanics',
+  'research_execution', 'tech_info']);
+const protectedState = /<\/?(?:UpdateVariable|tableEdit)\b/i;
+
+/** 只移除正文两侧完整的顶级容器。扫描失败时保留整条消息。 */
+function envelopeCore(text: string, verifiedSource = false): string | undefined {
+  if (!text.includes('<') || protectedState.test(text)) return;
+  const stack: string[] = [];
+  let start = 0;
+  let left = 0;
+  let right = text.length;
+  let bodyStart = 0;
+  let explicit = false;
+  let wrapped = false;
+  const tag = /<(\/?)([a-zA-Z_][\w:.-]*)(?:\s[^<>]*)?\/?>/y;
+  for (let i = 0; i < text.length;) {
+    if (text[i++] !== '<') continue;
+    tag.lastIndex = i - 1;
+    const m = tag.exec(text);
+    if (!m) {
+      if (/[a-zA-Z_/]/.test(text[i] ?? '')) return;
+      continue;
     }
+    i = tag.lastIndex;
+    const name = m[2]!;
+    if (!m[1]) {
+      if (m[0].endsWith('/>')) continue;
+      if (stack.length >= 128) return;
+      if (!stack.length) start = m.index;
+      stack.push(name);
+      continue;
+    }
+    if (stack.pop() !== name || m[0] !== '</' + name + '>') return;
+    if (stack.length || (!recallTags.has(name) && !auxiliaryTags.has(name))) continue;
+    wrapped = true;
+    explicit ||= recallTags.has(name);
+    if (right !== text.length) {
+      if (text.slice(left, start).trim()) return;
+    } else if (text.slice(left, start).trim()) {
+      bodyStart = left;
+      right = start;
+    }
+    left = i;
+  }
+  if (stack.length || !wrapped || (!verifiedSource && !explicit)) return;
+  if (right < text.length && text.slice(left).trim()) return;
+  // 后置容器之前的正文起点由首个非空片段确定。
+  const body = right < text.length ? text.slice(bodyStart, right) : text.slice(left);
+  const core = body.trim();
+  const tagged = /^<user_input>([^<]*)<\/user_input>$/i.exec(core);
+  return (tagged ? tagged[1]!.trim() : core) || undefined;
+}
+
+function userEntry(content: string, turn?: PreparedTurn): TurnLayerDialogue {
+  const entry: TurnLayerDialogue = { role: 'user', content };
+  const hint = turn?.rawCurrentUserHint;
+  const raw = turn?.rawCurrentInput;
+  // Only the selected current slot may inherit its physical identity. An
+  // expanded tail selected by similarity alone can belong to a different turn.
+  const selected = raw && escapeTavernTags(raw) === content;
+  if (selected && turn?.rawSourceUserHint && (!hint || raw === turn.currentInput.trim())) {
+    entry.rawSource = turn.rawSourceUserHint;
+  }
+  if (raw && !hint) return entry;
+  const source = selected ? raw : content;
+  const core = envelopeCore(source, !!hint);
+  if (!core || (hint && hashExactText(core) !== hint.trimmedDigest)) return entry;
+  if (selected && hint) entry.rawSource = hint;
+  const stored = escapeTavernTags(core);
+  entry.comparison = { kind: 'temporary_user_envelope', version: 1,
+    coreLength: stored.length, coreDigest: hashExactText(stored) };
+  return entry;
+}
+
+export function dialogueEntriesMatch(expected?: TurnLayerDialogue, actual?: TurnLayerDialogue): boolean {
+  if (!expected || !actual || expected.role !== actual.role) return false;
+  if (dialogueContentMatches(expected.content, actual.content)) return true;
+  if (expected.role !== 'user' || protectedState.test(expected.content) || protectedState.test(actual.content)) return false;
+  const core = actual.content.trim();
+  const comparison = expected.comparison;
+  if (comparison?.kind === 'temporary_user_envelope') {
+    return core.length === comparison.coreLength && hashExactText(core) === comparison.coreDigest;
+  }
+  return !!core && envelopeCore(expected.content) === core;
+}
+
+type History = readonly TurnLayerDialogue[];
+
+function exactEntry(a: TurnLayerDialogue, b: TurnLayerDialogue): boolean {
+  return a.role === b.role && a.content === b.content;
+}
+
+export function detectCorruptedFixedPrefixDuplication(history: History, length: number): boolean {
+  if (!Number.isInteger(length) || length < 2 || history.length < 2 * length) return false;
+  const prefix = history.slice(0, length);
+  const texts = prefix.map(entry => entry.content.trim());
+  const distinctive = texts.some(text => text.length >= 16)
+    || texts.reduce((sum, text) => sum + text.length, 0) >= 24;
+  // 短协议标记也可能来自旧预设。普通短句自然重复不能证明基线污染。
+  const handshake = prefix[0]?.role === 'user' && prefix[1]?.role === 'assistant'
+    && /握手|\bhandshake\b/i.test(texts[0]!) && /回执|\back\b/i.test(texts[1]!);
+  const compactMarkers = texts.every(text => /^[A-Z][A-Z0-9_]*$/.test(text));
+  if (!distinctive && !handshake && !compactMarkers) return false;
+  for (let i = length; i <= history.length - length; i++) {
+    if (prefix.every((entry, j) => exactEntry(entry, history[i + j]!))) return true;
   }
   return false;
 }
 
-/**
- * {@link findHiddenUserWindowAlignment} 的对齐事实（只读观测，绝不参与拼接）。
- */
-interface HiddenUserWindowAlignment {
-  /** 与 {@link findDialogueDivergence} 完全一致的结论：`-1` 或滑窗内分歧下标。 */
-  divergence: number;
-  /** 标准后缀对齐起点（`expectedAssistants.length - right.length`）。 */
-  offset: number;
-  /** 窗口首条助手楼层对齐到的 `expectedAssistants` 下标。 */
-  start: number;
-  /** 自 `start` 起逐条一致的助手楼层数（窗口内连续匹配长度）。 */
-  matched: number;
-  /**
-   * 对齐来源，仅供只读分歧深度折算：
-   * - `suffix`：标准后缀对齐（含窗口内尾部改动）；
-   * - `earlier`：窗口在 assistant 子序列里命中更早位置；
-   * - `rewritten`：窗口内首条助手楼层就完全不命中（整段被替换）。
-   */
-  mode: 'suffix' | 'earlier' | 'rewritten';
+// 只接受完整历史的唯一子序列映射。相邻同文导致槽位歧义时交回常规对齐。
+function verifiedTailRepair(history: History, actual: History, turn?: PreparedTurn): DialogueCorrection[] {
+  if (!turn?.hasVerifiedHints || history.length <= actual.length) return [];
+  const raw = alignmentOptions(turn).rawChatWindowHint;
+  if (raw && raw.rawChatLength > actual.length - turn.fixedPrefixLength) return [];
+  // prepareTurn 只把与 in_chat 提示摘要吻合且已移除的原文放入这两个数组。
+  const verified = new Set([...turn.tailBeforeInput, ...turn.tailAfterInput]
+    .flatMap(t => [hashExactText(t), hashExactText(t.trim())]));
+  if (!verified.size) return [];
+  const kept: number[] = [];
+  const patches: DialogueCorrection[] = [];
+  for (const [i, entry] of history.entries()) {
+    const next = actual[kept.length];
+    if (next && dialogueEntriesMatch(entry, next)) kept.push(i);
+    else if (i >= turn.fixedPrefixLength && entry.role === 'user' && verified.has(hashExactText(entry.content))) {
+      patches.push({ startIndex: i, deleteCount: 1, insert: [], reason: 'baseline_repair' });
+    } else return [];
+  }
+  if (kept.length !== actual.length) return [];
+  let i = history.length;
+  for (let j = actual.length - 1; j >= 0; j--) {
+    while (i && !dialogueEntriesMatch(history[i - 1]!, actual[j]!)) i--;
+    if (--i !== kept[j]) return [];
+  }
+  return patches.reverse();
 }
 
-/**
- * 在 assistant 子序列上定位滑窗位置，返回 {@link HiddenUserWindowAlignment}。
- *
- * 本函数只做只读对齐，既供 {@link alignHiddenUserSuffix} 产出
- * `findDialogueDivergence` 的返回下标，也供
- * {@link computeDialogueDivergenceDepth} 还原「真实尾部受影响条数」。
- * 两处共用同一套匹配器与同一套分支顺序，结论绝不打架。
- *
- * @param left 期望历史（层栈重建的完整历史）。
- * @param right 实际历史（本轮提示词里的历史视图，全部为 assistant）。
- * @param matchesAt 与 {@link dialogueContentMatches} 完全一致的逐条比较器。
- * @returns 对齐事实；`null` 表示本分支不适用（交回既有滑窗逻辑）。
- */
-function findHiddenUserWindowAlignment(
-  left: readonly TurnLayerDialogue[],
-  right: readonly TurnLayerDialogue[],
-  matchesAt: (
-    a: TurnLayerDialogue | undefined,
-    b: TurnLayerDialogue | undefined,
-  ) => boolean,
-): HiddenUserWindowAlignment | null {
-  if (right.length === 0 || right.length >= left.length) return null;
-  if (!right.every((item) => item.role === 'assistant')) return null;
-  if (!left.some((item) => item.role === 'user')) return null;
-  const expectedAssistants = left.filter((item) => item.role === 'assistant');
-  // 助手楼层不够多时与「尾删」无差别，交回既有逻辑，绝不臆造对齐。
-  if (expectedAssistants.length < right.length) return null;
-
-  const offset = expectedAssistants.length - right.length;
-  /** 从 `expectedAssistants[start]` 起逐条对齐，返回首个分歧下标或全对齐。 */
-  const alignAt = (start: number): number => {
-    for (let index = 0; index < right.length; index += 1) {
-      if (!matchesAt(expectedAssistants[start + index], right[index])) return index;
-    }
-    return right.length;
-  };
-
-  // a) 标准后缀对齐：只丢了最早的若干条助手楼层 → 正常前进。
-  const suffixMatch = alignAt(offset);
-  if (suffixMatch === right.length) {
-    return {
-      divergence: -1,
-      offset,
-      start: offset,
-      matched: right.length,
-      mode: 'suffix',
-    };
-  }
-  if (suffixMatch > 0) {
-    return {
-      divergence: suffixMatch,
-      offset,
-      start: offset,
-      matched: suffixMatch,
-      mode: 'suffix',
-    };
-  }
-
-  // b) 首条助手回复在期望历史里更早的位置出现：仍是滑动窗口，
-  //    但窗口内若有不一致，返回窗口内下标。
-  for (let start = 0; start < offset; start += 1) {
-    if (!matchesAt(expectedAssistants[start], right[0])) continue;
-    const matched = alignAt(start);
-    // 窗口内全部一致，但没有覆盖到 expectedAssistants 末尾：ST 删除了尾部楼层。
-    if (matched === right.length) {
-      return {
-        divergence: Math.max(0, right.length - 2),
-        offset,
-        start,
-        matched,
-        mode: 'earlier',
-      };
-    }
-    return { divergence: matched, offset, start, matched, mode: 'earlier' };
-  }
-
-  // c) 全部不命中：正文已被整体改写 / 划卡替换成另一段回复 → 必须判分叉。
-  return {
-    divergence: alignAt(0),
-    offset,
-    start: 0,
-    matched: 0,
-    mode: 'rewritten',
-  };
+export interface AlignDialogueOptions {
+  fixedPrefixLength?: number;
+  rawChatWindowHint?: RawChatWindowHint;
 }
 
-/**
- * 酒馆滑窗隐藏全部历史 `user` 楼层时，返回滑窗内首个分歧下标。
- *
- * 语义与 {@link findDialogueDivergence} 的滑窗分支完全一致，实现委托给
- * {@link findHiddenUserWindowAlignment}（该函数同时提供分歧深度所需的对齐事实）。
- *
- * @param left 期望历史（层栈重建的完整历史）。
- * @param right 实际历史（本轮提示词里的历史视图，全部为 assistant）。
- * @param matchesAt 与 {@link dialogueContentMatches} 完全一致的逐条比较器。
- * @returns 分歧下标；`null` 表示本分支不适用（调用方继续既有尾删逻辑）。
- */
-function alignHiddenUserSuffix(
-  left: readonly TurnLayerDialogue[],
-  right: readonly TurnLayerDialogue[],
-  matchesAt: (
-    a: TurnLayerDialogue | undefined,
-    b: TurnLayerDialogue | undefined,
-  ) => boolean,
-): number | null {
-  const alignment = findHiddenUserWindowAlignment(left, right, matchesAt);
-  return alignment === null ? null : alignment.divergence;
-}
+type Range = { start: number; end: number };
+type Mapping = Array<number | null>;
 
-/**
- * 逐条比较两条历史楼层：角色与正文都判定为同一条时才相等。
- *
- * 与 {@link findDialogueDivergence} 内部使用的比较器完全一致（正文口径委托
- * {@link dialogueContentMatches}，容忍酒馆侧正则 / 宏替换造成的表层差异）。
- */
-function dialogueEntriesMatch(
-  a: TurnLayerDialogue | undefined,
-  b: TurnLayerDialogue | undefined,
-): boolean {
-  return !!a && !!b && a.role === b.role && dialogueContentMatches(a.content, b.content);
-}
-
-/**
- * 比较期望历史与实际历史，返回首个分歧下标；完全一致时返回 -1。
- *
- * 期望历史覆盖全部存活层，因此酒馆侧任意深度的编辑 / 划卡 / 删除都能被发现。
- *
- * Step 11.6：酒馆 `max_context` 达到上限后会从 `/v1/chat/completions` 提示词
- * **前端**滑出最早消息，此时 `actual` 是 `expected` 的后缀（tail）。这属于正常
- * 滑动窗口，绝不能再报「分歧」并每轮灌入 4KB 同步块：
- * - 后缀完全对齐 → `-1`；
- * - 后缀内某条被编辑 → 返回该条在 `actual` 中的下标；
- * - 尾部被删除（`startIdx + actual.length < expected.length`）→ 返回
- *   `max(0, actual.length - 2)`，让新的尾部重新同步。
- *
- * #13：酒馆预设 / 数据库正则把历史 `user` 楼层整体隐藏、`actual` 只剩连续
- * `assistant` 后缀时，上述原始下标对齐会逐轮错位并误报分叉。这种情况交由
- * {@link alignHiddenUserSuffix} 在 assistant 子序列上对齐（详见其文档）。
- */
-export function findDialogueDivergence(
-  expected: readonly TurnLayerDialogue[] | undefined | null,
-  actual: readonly TurnLayerDialogue[] | undefined | null,
-): number {
-  const left = Array.isArray(expected) ? expected : [];
-  const right = Array.isArray(actual) ? actual : [];
-
-  if (left.length === 0 || right.length === 0) {
-    return left.length === right.length ? -1 : Math.min(left.length, right.length);
-  }
-
-  /** 与 {@link dialogueContentMatches} 完全一致的逐条比较（角色 + 正文）。 */
-  const matchesAt = dialogueEntriesMatch;
-
-  /** 从 `left[start]` 起逐条对齐，返回首个分歧下标或 `right.length`（全对齐）。 */
-  const alignedAt = (start: number): number => {
-    for (let index = 0; index < right.length; index += 1) {
-      if (!matchesAt(left[start + index], right[index])) return index;
-    }
-    return right.length;
-  };
-
-  // ---- 滑动窗口：实际历史比期望历史短 ------------------------------
-  if (right.length < left.length) {
-    const offset = left.length - right.length;
-
-    // 1) 标准后缀对齐：只丢了最前面 `offset` 条 → 正常前进。
-    const suffixMatch = alignedAt(offset);
-    if (suffixMatch === right.length) return -1;
-
-    // 2) 酒馆滑窗隐藏了全部历史 `user` 楼层：`actual` 只剩连续的 assistant
-    //    后缀（预设 / 数据库正则把旧 user 楼层隐藏或收编）。
-    //    期望历史里 user 与 assistant 交替，按原始下标做后续任何对齐都必然
-    //    错位（逐轮误报分叉、反复重灌 `### Synced Dialogue`），因此这里改用
-    //    **assistant 子序列**并按与标准滑窗完全一致的语义给出结论。
-    //    仅在「`actual` 全为 assistant 且期望历史混有 user」时生效；其余所有
-    //    同时含 user 与 assistant 的形态（含全部既有单测）一律走下面原逻辑。
-    const hiddenUserDivergence = alignHiddenUserSuffix(left, right, matchesAt);
-    if (hiddenUserDivergence !== null) return hiddenUserDivergence;
-
-    if (suffixMatch > 0) return suffixMatch;
-
-    // 3) 首条消息在期望历史中更早的位置出现：仍视为滑动窗口，
-    //    但窗口内若有不一致，返回窗口内下标。
-    for (let start = 0; start < offset; start += 1) {
-      if (!matchesAt(left[start], right[0])) continue;
-      const matched = alignedAt(start);
-      if (matched > 0) {
-        // 窗口内全部一致，但没有覆盖到期望历史末尾：ST 侧删除了尾部消息。
-        if (matched === right.length) return Math.max(0, right.length - 2);
-        return matched;
+/** 小窗口用有界编辑距离对齐，首部允许滑出。大窗口先锁定两端，避免分配整张矩阵。 */
+function mapWindow(pool: number[], body: History, expected: History): Mapping {
+  const n = pool.length;
+  const m = body.length;
+  const matches = (i: number, j: number) => dialogueEntriesMatch(expected[pool[i]!], body[j]);
+  const offset = Math.max(0, n - m);
+  let best = offset;
+  let score = -1;
+  let hits = 0;
+  const budget = 250_000;
+  let remaining = Math.max(budget, n + m);
+  for (let s = offset; s >= 0 && remaining > 0; s--) {
+    let count = 0;
+    let roles = 0;
+    for (let j = Math.min(n, m) - 1; j >= 0; j--) {
+      if (roles + count + 2 * (j + 1) <= score) break;
+      remaining--;
+      if (expected[pool[s + j]!]!.role === body[j]!.role) {
+        roles++;
+        if (matches(s + j, j)) count++;
       }
     }
-
-    // 4) 尾部被删除：前缀全部一致，但没有覆盖到期望历史的末尾。
-    for (let index = 0; index < right.length; index += 1) {
-      const a = left[index];
-      const b = right[index];
-      if (!a || !b) return index;
-      if (a.role !== b.role) return index;
-      if (!dialogueContentMatches(a.content, b.content)) return index;
+    if (roles + count > score) {
+      score = roles + count;
+      hits = count;
+      best = s;
     }
-    return Math.max(0, right.length - 2);
+    if (count === m || !n) break;
   }
-
-  // ---- 等长 / 实际更长：逐条比较 ------------------------------------
-  const limit = Math.min(left.length, right.length);
-  for (let index = 0; index < limit; index += 1) {
-    const a = left[index];
-    const b = right[index];
-    if (!a || !b) return index;
-    if (a.role !== b.role) return index;
-    if (!dialogueContentMatches(a.content, b.content)) return index;
+  const result: Mapping = body.map((_, j) => pool[best + j] ?? null);
+  if (!n || !m || hits === m) return result;
+  let a = n;
+  let b = m;
+  const candidate: Mapping = Array(m).fill(null);
+  let count = 0;
+  while (a && b && matches(a - 1, b - 1)) {
+    candidate[--b] = pool[--a]!;
+    count++;
   }
-  return left.length === right.length ? -1 : limit;
+  let left = 0;
+  while (left < a && left < b && matches(left, left)) {
+    candidate[left] = pool[left]!;
+    left++;
+    count++;
+  }
+  const rows = b - left;
+  const cols = a - left;
+  if (rows && cols && rows * cols <= budget) {
+    const width = cols + 1;
+    const moves = new Uint8Array((rows + 1) * width);
+    const cost = new Int32Array(width);
+    // 可见窗口常因删楼缩短。跳过旧楼比插入新楼便宜，角色冲突比两者之和更贵。
+    const skipCost = 1;
+    const insertCost = 4;
+    for (let i = 1; i <= cols; i++) cost[i] = left ? i * skipCost : 0;
+    for (let j = 1; j <= rows; j++) {
+      let diagonal = cost[0]!;
+      cost[0] = j * insertCost;
+      for (let i = 1; i <= cols; i++) {
+        const up = cost[i]!;
+        const same = matches(left + i - 1, left + j - 1);
+        const sameRole = expected[pool[left + i - 1]!]!.role === body[left + j - 1]!.role;
+        const replace = diagonal + (same ? 0 : sameRole ? 2 : 7);
+        const skip = cost[i - 1]! + skipCost;
+        const insert = up + insertCost;
+        cost[i] = Math.min(replace, skip, insert);
+        moves[j * width + i] = cost[i] === replace ? 1 : cost[i] === skip ? 2 : 3;
+        diagonal = up;
+      }
+    }
+    while (a > left && b > left) {
+      const move = moves[(b - left) * width + a - left];
+      if (move === 2) a--;
+      else if (move === 3) b--;
+      else {
+        candidate[--b] = pool[--a]!;
+        if (matches(a, b)) count++;
+      }
+    }
+  } else {
+    while (a > left && b > left) {
+      candidate[--b] = pool[--a]!;
+      if (matches(a, b)) count++;
+    }
+  }
+  const conflicts = (mapping: Mapping) => mapping.reduce<number>((sum, index, j) =>
+    sum + Number(index !== null && expected[index]!.role !== body[j]!.role), 0);
+  const delta = conflicts(candidate) - conflicts(result);
+  return delta < 0 || (delta === 0 && count > hits) ? candidate : result;
 }
 
-/**
- * 计算只读的「历史分歧深度」（会话保鲜判定用）。
- *
- * `findDialogueDivergence` 在滑窗分支返回的是 **`actual`（滑窗）内的下标**，
- * 直接拿 `expected.length - div` 会把「重 roll 最新 1 轮」误算成整段历史的深度
- * 分歧（例如 `expected` 40 条、滑窗 2 条助手、`div = 0` → 误报 40）。本函数
- * 按**真实尾部受影响条数**折算，绝不改变 {@link findDialogueDivergence} 的返回值、
- * 也不参与任何 Diff 拼接 / 哈希逻辑。
- *
- * 口径：
- * - 无分歧（`div === -1`）→ `0`；
- * - 完整历史对齐（等长 / 实际更长 / 从下标 0 对齐）→ 既有语义
- *   `max(1, expected.length - div)`；
- * - 隐藏 `user` 滑窗 → 在 assistant 子序列上还原对齐起点，
- *   深度 = `(被丢弃助手楼层数 + 窗口内未匹配助手楼层数) * 2`；
- * - 普通滑窗 → 只统计对齐起点之后真正未匹配的尾部条数（至少 `1`）。
- *
- * @param expected 期望历史（层栈重建的完整历史）。
- * @param actual 实际历史（本轮提示词里的历史视图）。
- * @returns 非负整数分歧深度；无分歧恒为 `0`。
- */
-export function computeDialogueDivergenceDepth(
-  expected: readonly TurnLayerDialogue[] | undefined | null,
-  actual: readonly TurnLayerDialogue[] | undefined | null,
-): number {
-  const left = Array.isArray(expected) ? expected : [];
-  const right = Array.isArray(actual) ? actual : [];
-  if (left.length === 0) return 0;
-  const divergence = findDialogueDivergence(left, right);
-  if (divergence < 0) return 0;
-  if (right.length === 0) {
-    return Math.max(1, left.length - divergence);
-  }
-  // 完整历史对齐：`div` 就是 `expected` 内的真实分歧下标，沿用既有语义。
-  if (right.length >= left.length) {
-    return Math.max(1, left.length - divergence);
-  }
-
-  /** 从 `left[start]` 起逐条对齐，返回首个分歧下标或 `right.length`（全对齐）。 */
-  const alignedAt = (start: number): number => {
-    for (let index = 0; index < right.length; index += 1) {
-      if (!dialogueEntriesMatch(left[start + index], right[index])) return index;
+/** Match one ordered stream of visible rows and gaps against the bounded raw suffix.
+ * Prefix/suffix scores identify slots forced in every optimal alignment. */
+function rawSurvivors(expected: History, actual: History, mapping: Mapping, pool: number[],
+  hint: RawChatWindowHint, prefix: number, windowLength: number) {
+  const recent = hint.recentDigests;
+  const n = recent.length;
+  const width = n + 1;
+  const survivors = new Set<number>();
+  const replacements = new Map<number, SourceDigest>();
+  const matchesRaw = (a: SourceDigest, b: SourceDigest) =>
+    a.trimmedDigest === b.trimmedDigest ||
+    (a.normalizedDigest ?? a.trimmedDigest) === (b.normalizedDigest ?? b.trimmedDigest);
+  const rows: Array<{ i: number; j: number }> = [];
+  let k = 0;
+  for (let j = prefix; j < windowLength; j++) {
+    const i = mapping[j];
+    if (i == null) {
+      rows.push({ i: -1, j });
+      continue;
     }
-    return right.length;
+    while (k < pool.length && pool[k]! < i) rows.push({ i: pool[k++]!, j: -1 });
+    rows.push({ i, j });
+    k++;
+  }
+  while (k < pool.length) rows.push({ i: pool[k++]!, j: -1 });
+
+  // Maximize visible anchors first, then direct evidence over inferred edits,
+  // then gaps. A rendered envelope digest alone is not a physical identity.
+  const weights = rows.map(({ i, j }) => {
+    const old = expected[i];
+    const current = actual[j];
+    const entry = current ?? old!;
+    const edited = old && current && !dialogueEntriesMatch(old, current);
+    const canReuse = old && old.role === entry.role && (!edited ||
+      (!protectedState.test(old.content) && !protectedState.test(entry.content)));
+    const source = current?.rawSource ?? (canReuse ? old.rawSource : undefined);
+    const physical = (r: typeof recent[number]) => r.role === entry.role && source &&
+      (source.exactDigest === r.exactDigest || matchesRaw(source, r));
+    const usePhysical = !edited && source && recent.some(physical);
+    const digest = usePhysical ? undefined : digestText(entry.content.trim());
+    const previous = edited && canReuse && !source ? digestText(old.content.trim()) : undefined;
+    return recent.map(r => {
+      if (r.role !== entry.role) return 0;
+      const direct = digest ? matchesRaw(digest, r) : physical(r);
+      if (direct) return current ? width * width + width : 1;
+      if (edited && (physical(r) || (previous && matchesRaw(previous, r)))) return width * width;
+      return 0;
+    });
+  });
+  const forward = new Int32Array((rows.length + 1) * width);
+  for (let t = 0; t < rows.length; t++) {
+    const base = t * width;
+    for (let r = 0; r < n; r++) {
+      forward[base + width + r + 1] = Math.max(forward[base + r + 1]!,
+        forward[base + width + r]!, forward[base + r]! + weights[t]![r]!);
+    }
+  }
+  const best = forward[rows.length * width + n]!;
+  let suffix = new Int32Array(width);
+  let rawAnchorCount = 0;
+  let ambiguousRawMatches = 0;
+  let firstRecent = -1;
+  for (let t = rows.length - 1; t >= 0; t--) {
+    const { i, j } = rows[t]!;
+    const base = t * width;
+    const next = new Int32Array(width);
+    let slot = -1;
+    let optional = forward[base + n] === best;
+    let ambiguous = false;
+    for (let r = n - 1; r >= 0; r--) {
+      const weight = weights[t]![r]!;
+      const take = weight + suffix[r + 1]!;
+      next[r] = Math.max(next[r + 1]!, suffix[r]!, take);
+      if (forward[base + r]! + suffix[r]! === best) optional = true;
+      if (weight && forward[base + r]! + take === best) {
+        if (slot >= 0) ambiguous = true;
+        slot = r;
+      }
+    }
+    suffix = next;
+    if (slot < 0) continue;
+    if (optional || ambiguous) {
+      ambiguousRawMatches++;
+      continue;
+    }
+    if (slot === 0) firstRecent = t;
+    if (j < 0) survivors.add(i);
+    else {
+      rawAnchorCount++;
+      if (i >= 0 && !dialogueEntriesMatch(expected[i], actual[j]) &&
+          !protectedState.test(expected[i]!.content) && !protectedState.test(actual[j]!.content)) {
+        const old = expected[i]!;
+        const raw = recent[slot]!;
+        const priorDigest = old.rawSource ?? digestText(old.content.trim());
+        if (old.role === raw.role && matchesRaw(priorDigest, raw)) {
+          const identity = old.rawSource ?? sourceDigest(raw);
+          if (identity) replacements.set(i, identity);
+        }
+      }
+    }
+  }
+  // chatIndex includes system rows. Only infer gaps before a proven suffix
+  // boundary, and never exceed the remaining physical history capacity.
+  const mappedVisible = rows.filter(r => r.i >= 0 && r.j >= 0).length;
+  let older = Math.max(0, Math.min(hint.rawChatLength - n,
+    hint.rawChatLength - mappedVisible - survivors.size));
+  for (let t = firstRecent - 1; t >= 0 && older > 0; t--) {
+    const { i, j } = rows[t]!;
+    if (j >= 0) continue;
+    survivors.add(i);
+    older--;
+  }
+  return { survivors, replacements, rawAnchorCount, ambiguousRawMatches };
+}
+
+export function alignDialogue(expected: History, actual: History, appended = 0, options: AlignDialogueOptions = {}) {
+  const windowLength = Math.max(0, actual.length - appended);
+  let p = 0;
+  while (p < Math.min(options.fixedPrefixLength ?? 0, windowLength) &&
+      dialogueEntriesMatch(expected[p], actual[p])) p++;
+  const body = actual.slice(p, windowLength);
+  const rest = expected.slice(p);
+  const hidden = body.length > 0 && body.every(m => m.role === 'assistant') &&
+    rest.some(m => m.role === 'user') && (!p || rest.some(m => m.role === 'assistant'));
+  const pool = rest.map((_, i) => i + p).filter(i => !hidden || expected[i]!.role === 'assistant');
+  const alignedIndices: Mapping = Array.from({ length: p }, (_, i) => i);
+  const mapped = mapWindow(pool, body, expected);
+  for (const i of mapped) alignedIndices.push(i);
+  while (alignedIndices.length < actual.length) alignedIndices.push(null);
+  const indices = alignedIndices.filter((i): i is number => i !== null);
+  const evictedRanges: Range[] = [];
+  const deletedRanges: Range[] = [];
+  const edits: Array<{ actualIndex: number; expectedIndex: number }> = [];
+  const insertions: Array<{ actualIndex: number; beforeExpectedIndex: number }> = [];
+  let matchedCount = 0;
+  let firstMismatch = -1;
+  let change = expected.length;
+  const mark = (i: number, j: number) => {
+    change = Math.min(change, i);
+    if (firstMismatch < 0 || j < firstMismatch) firstMismatch = j;
   };
-  const offset = left.length - right.length;
-
-  /** 尾部真实未匹配条数：自对齐起点 `start` 起未覆盖到的期望历史长度。 */
-  const tailDepth = (start: number, matched: number): number =>
-    // 尾部被删除 / 改写时 `matched` 可能已覆盖到 `left` 末尾，此时至少记 1。
-    Math.max(1, left.length - start - matched);
-
-  // 隐藏 `user` 滑窗：`findDialogueDivergence` 在「后缀全对齐」之外优先走本分支，
-  // 因此这里必须先按 assistant 子序列还原对齐起点，再折算受影响助手楼梯数。
-  const suffixMatch = alignedAt(offset);
-  const hiddenUser = findHiddenUserWindowAlignment(left, right, dialogueEntriesMatch);
-  if (hiddenUser && hiddenUser.divergence !== -1) {
-    // 整段滑窗完全不命中（所有助手楼层都被替换）→ 按窗口自身规模兜底。
-    if (hiddenUser.mode === 'rewritten') {
-      return Math.max(1, right.length * 2);
+  let before = expected.length;
+  for (let j = actual.length - 1; j >= 0; j--) {
+    const i = alignedIndices[j];
+    if (i == null) {
+      insertions.push({ actualIndex: j, beforeExpectedIndex: before });
+      mark(before, j);
+    } else {
+      before = i;
+      if (dialogueEntriesMatch(expected[i], actual[j])) matchedCount++;
+      else {
+        edits.push({ actualIndex: j, expectedIndex: i });
+        mark(i, j);
+      }
     }
-    // 早期助手楼层被丢弃（重 roll / 回溯删除）时窗口会前移：真实受影响助手
-    // 楼梯数 = 丢弃数 + 窗口内未匹配数；窗口内尾部改动则丢弃数为 0。
-    // 丢弃数只能在 assistant 子序列坐标里计算，绝不能直接用原始历史长度差。
-    const dropped = Math.max(0, hiddenUser.offset - hiddenUser.start);
-    return Math.max(1, (dropped + right.length - hiddenUser.matched) * 2);
   }
-  // 隐藏 `user` 滑窗但尾部完全对齐（正常前进）：即便标准后缀对齐因角色错位而
-  // 返回非 -1，也绝不把它算成分歧深度。
-  if (hiddenUser) return 0;
-
-  // 普通滑窗的标准后缀对齐命中（含窗口内尾部改动）：`findDialogueDivergence`
-  // 在隐藏 `user` 分支不适用时按该下标返回，这里沿用同一口径。
-  if (suffixMatch > 0) return tailDepth(offset, suffixMatch);
-
-  // 普通滑窗：首条消息命中更早位置时，按该起点之后真正未匹配的尾部条数计算。
-  for (let start = 0; start < offset; start += 1) {
-    if (!dialogueEntriesMatch(left[start], right[0])) continue;
-    return tailDepth(start, alignedAt(start));
+  edits.reverse();
+  insertions.reverse();
+  // 完整原始窗口可以证明被隐藏的玩家楼已物理删除；部分窗口不能据此删楼。
+  const hint = options.rawChatWindowHint;
+  const physical = hidden && hint && hint.rawChatLength === hint.recentDigests.length
+    ? rest.map((_, i) => i + p) : pool;
+  const raw = hint
+    ? rawSurvivors(expected, actual, alignedIndices, physical, hint, p, windowLength) : undefined;
+  const survivors = raw?.survivors;
+  let j = p;
+  let head = true;
+  for (const i of physical) {
+    while (j < windowLength && alignedIndices[j] === null) j++;
+    if (alignedIndices[j] === i) {
+      j++;
+      head = false;
+      continue;
+    }
+    if (hidden && expected[i]!.role === 'user' && survivors?.has(i)) continue;
+    const evicted = survivors ? survivors.has(i) : head && j < windowLength;
+    const ranges = evicted ? evictedRanges : deletedRanges;
+    if (!evicted) mark(i, j);
+    const last = ranges.at(-1);
+    if (last?.end === i) last.end++;
+    else ranges.push({ start: i, end: i + 1 });
   }
+  const deletion = deletedRanges.length > 0;
+  // 隐藏投影按存活助手槽位折算，不能把已经计入物理历史的用户再算一次。
+  const depth = hidden ? pool.filter(i => i >= change).length * 2 : expected.length - change;
+  const divergenceDepth = !expected.length || firstMismatch < 0 ? 0 : Math.max(1, depth);
+  const syncMismatch = deletion && firstMismatch === actual.length
+    ? Math.max(p, actual.length - 2) : firstMismatch;
+  const projection: 'hidden_user' | 'normal' = hidden ? 'hidden_user' : 'normal';
+  const alignmentKind = hidden ? 'hidden_user' : deletion ? 'deletion' : evictedRanges.length ? 'window' : 'full';
+  return { expectedStart: indices[0] ?? expected.length, matchedCount, firstMismatch, alignmentKind,
+    divergenceDepth, syncMismatch, deletion, indices, alignedIndices, fixedPrefixLength: p, projection,
+    evictedRanges, deletedRanges, edits, insertions, rawReplacements: raw?.replacements,
+    rawCounts: {
+      rawAnchorCount: raw?.rawAnchorCount ?? 0,
+      rawSurvivorCount: survivors?.size ?? 0,
+      ambiguousRawMatches: raw?.ambiguousRawMatches ?? 0,
+      evictedCount: evictedRanges.reduce((sum, r) => sum + r.end - r.start, 0),
+      deletedCount: deletedRanges.reduce((sum, r) => sum + r.end - r.start, 0),
+      editedCount: edits.length,
+    } };
+}
 
-  // 兜底：无法定位对齐起点时沿用既有「未匹配尾部长度」口径。
-  return Math.max(1, left.length - divergence);
+export type DialogueAlignment = ReturnType<typeof alignDialogue>;
+
+export function findDialogueDivergence(expected?: History | null, actual?: History | null): number {
+  return alignDialogue(expected ?? [], actual ?? []).syncMismatch;
+}
+
+export function computeDialogueDivergenceDepth(expected?: History | null, actual?: History | null): number {
+  return alignDialogue(expected ?? [], actual ?? []).divergenceDepth;
+}
+
+function historyCorrections(actual: History, alignment: DialogueAlignment,
+  reason: DialogueCorrection['reason']): DialogueCorrection[] {
+  const patches = new Map<number, DialogueCorrection>();
+  const entryAt = (j: number) => {
+    const entry = actual[j]!;
+    return entry.role === 'user' ? userEntry(entry.content) : entry;
+  };
+  for (const { start, end } of alignment.deletedRanges) {
+    patches.set(start, { startIndex: start, deleteCount: end - start, insert: [],
+      reason: reason === 'baseline_repair' ? reason : 'history_deletion' });
+  }
+  for (const { expectedIndex, actualIndex } of alignment.edits) {
+    const rawSource = alignment.rawReplacements?.get(expectedIndex);
+    const replacement = entryAt(actualIndex);
+    patches.set(expectedIndex, { startIndex: expectedIndex, deleteCount: 1,
+      insert: [rawSource ? { ...replacement, rawSource } : replacement], reason });
+  }
+  // 同坐标的插入必须排在替换内容之前，同时避免对长数组反复 unshift。
+  const groups = new Map<number, TurnLayerDialogue[]>();
+  for (const { actualIndex, beforeExpectedIndex } of alignment.insertions) {
+    const start = alignment.projection === 'hidden_user' && reason === 'baseline_repair' &&
+      beforeExpectedIndex === alignment.expectedStart ? 0 : beforeExpectedIndex;
+    const entries = groups.get(start) ?? [];
+    entries.push(entryAt(actualIndex));
+    groups.set(start, entries);
+  }
+  for (const [startIndex, entries] of groups) {
+    const patch = patches.get(startIndex) ?? { startIndex, deleteCount: 0, insert: [], reason };
+    patch.insert = entries.concat(patch.insert);
+    patches.set(startIndex, patch);
+  }
+  return [...patches.values()].sort((a, b) => b.startIndex - a.startIndex);
 }
 
 /**
@@ -1867,76 +2105,215 @@ function buildLegacyBaseLayer(
   };
 }
 
+const wrapperLine = /^\s*<\/?[a-zA-Z_][\w:.-]*(?:\s[^<>]*)?\/?>\s*$/;
+const excerptMarker = '…（节选）…';
+
+function neighborExcerpts(actual: History, expected: History, alignment: DialogueAlignment,
+  neighbors: Set<number>, changed: Set<number>, forcedChange: boolean) {
+  const excerpts = new Map<number, string>();
+  const groups = new Map<string, number[]>();
+  const narrative = (content: string) => {
+    const lines = content.split('\n');
+    const skip = (line: string) => !line.trim() || wrapperLine.test(line);
+    let first = 0, end = lines.length;
+    while (first < end && skip(lines[first]!)) first++;
+    while (first < end && skip(lines[end - 1]!)) end--;
+    return Array.from(lines.slice(first, end).join('\n'));
+  };
+  const label = (i: number) => '〔#' + (i + 1) + '·原文节选〕';
+  const render = (i: number, points: string[], middle?: string) => {
+    const latest = i === actual.length - 1;
+    const cap = (latest ? 1024 : 640) - Buffer.byteLength(label(i));
+    const tailLength = latest ? 224 : 96;
+    if (points.length <= 96 + tailLength && Buffer.byteLength(points.join('')) <= cap) return points.join('');
+    const separator = middle ? excerptMarker + middle + excerptMarker : excerptMarker;
+    const head = points.slice(0, 96), tail = points.slice(-tailLength);
+    let bytes = Buffer.byteLength(head.join('') + separator + tail.join(''));
+    // 按两段原始比例收缩，始终保留完整码点。
+    while (bytes > cap) {
+      const removed = head.length * tailLength >= tail.length * 96 ? head.pop() : tail.shift();
+      bytes -= Buffer.byteLength(removed!);
+    }
+    return head.join('') + separator + tail.join('');
+  };
+  for (const i of neighbors) {
+    const entry = actual[i]!;
+    const latest = i === actual.length - 1;
+    const mapped = alignment.alignedIndices[i];
+    if (changed.has(i) || (latest && forcedChange) || entry.role !== 'assistant' ||
+        mapped == null || !expected[mapped] || !exactEntry(expected[mapped]!, entry) ||
+        protectedState.test(entry.content) || Buffer.byteLength(entry.content) <= (latest ? 1280 : 768)) continue;
+    const threshold = latest ? 500 : 300;
+    // 只需数到阈值，外壳也属于原消息长度。
+    let length = 0;
+    for (const point of entry.content) {
+      if (++length > threshold) break;
+    }
+    if (length <= threshold) continue;
+    const points = narrative(entry.content);
+    if (!points.length) continue;
+    const key = JSON.stringify([points.slice(0, 96).join(''), points.slice(-96).join('')]);
+    excerpts.set(i, label(i) + render(i, points));
+    const group = groups.get(key) ?? [];
+    group.push(i);
+    groups.set(key, group);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    const texts = group.map(i => narrative(actual[i]!.content));
+    const minLen = texts.reduce((min, t) => Math.min(min, t.length), Infinity);
+    const maxLen = texts.reduce((max, t) => Math.max(max, t.length), 0);
+    // 为组内每条寻找偏离其余多数成员的首个位置；仅两条时取首个差异点。
+    group.forEach((i, j) => {
+      const points = texts[j]!;
+      let center = -1;
+      if (texts.length === 2) {
+        const other = texts[1 - j]!;
+        for (let p = 0; p < maxLen; p++) {
+          if (points[p] !== other[p]) { center = p; break; }
+        }
+      } else {
+        for (let p = 0; p < maxLen; p++) {
+          const ch = points[p];
+          let matchCount = 0;
+          for (let k = 0; k < texts.length; k++) {
+            if (k !== j && texts[k]![p] === ch) matchCount++;
+          }
+          if (matchCount * 2 < texts.length - 1) { center = p; break; }
+        }
+        if (center < 0) {
+          for (let p = 0; p < minLen; p++) {
+            if (texts.some(t => t[p] !== points[p])) { center = p; break; }
+          }
+        }
+      }
+      if (center < 0) center = Math.floor(points.length / 2);
+      const start = Math.max(0, Math.min(center - 28, points.length - 56));
+      excerpts.set(i, label(i) + render(i, points, points.slice(start, start + 56).join('')));
+    });
+  }
+  return excerpts;
+}
+
 /**
  * 构造 `<tavern_recent_context_sync>` 内容（无分叉时返回空数组）。
  *
  * 触发场景：
  * 1. Antigravity 侧回退（`poppedLayers > 0`）：同步酒馆存活历史，给出续写起点；
- * 2. 酒馆侧在任意深度编辑/划卡/删除：从最早分歧点全量同步到末尾。
+ * 2. 酒馆侧编辑、划卡、删除时，在字节预算内同步分歧及其上下文。
  *
  * 正常前进且历史完全一致时返回空数组，绝不重复灌历史对话。
  */
 function buildRecentContextSync(
-  priorDialogue: readonly TurnLayerDialogue[],
-  expectedHistory: readonly TurnLayerDialogue[],
-  poppedLayers: readonly TurnLayerSnapshot[],
-  options: {
-    /**
-     * 情况 B / C：即便 `divergence === -1` 也要同步尾部对话。
-     *
-     * 玩家选了历史版本（`2/3`）或 AGY 撤回了栈顶层时，`priorDialogue` 与
-     * 存活层期望历史可能完全一致（`transcript.jsonl` 尚未截断），但本轮必须
-     * 明确把「所选版本正文」作为唯一基准重新声明。
-     */
-    forceTailSync?: boolean;
-  } = {},
-): TurnLayerDialogue[] {
-  if (priorDialogue.length === 0) return [];
-  const divergence =
-    expectedHistory.length > 0
-      ? findDialogueDivergence(expectedHistory, priorDialogue)
-      : -1;
-  const rolledBack = poppedLayers.length > 0;
-
-  if (!rolledBack && divergence === -1) {
-    if (options.forceTailSync !== true) return [];
-    // 强制尾部同步：只取最近若干条，绝不像真实分叉那样全量重灌。
-    return priorDialogue.slice(
-      Math.max(0, priorDialogue.length - ROLLBACK_SYNC_WINDOW),
-    );
+  actual: History, expected: History, alignment: DialogueAlignment,
+  forceTail: boolean, selected: boolean, budgetBytes?: number, compactMatchedNeighbors = false,
+) {
+  const mismatch = expected.length ? alignment.syncMismatch : -1;
+  const messages: TurnLayerDialogue[] = [];
+  const indices: number[] = [];
+  if (!actual.length || (mismatch < 0 && !forceTail)) return { messages, indices, start: -1 };
+  const start = Math.max(alignment.fixedPrefixLength, mismatch < 0 ? actual.length - ROLLBACK_SYNC_WINDOW : mismatch - 1);
+  let remaining = positiveInteger(budgetBytes, 64 * 1024);
+  const gapBytes = (left?: number, right?: number) =>
+    left === undefined || right === undefined ? 0 : Buffer.byteLength(formatSyncOmission(right - left - 1));
+  let forcedChange = false;
+  let note: string | undefined;
+  let activationBytes = 0;
+  const compactNote = alignment.deletion
+    ? '历史对话校订。删除 ' + alignment.rawCounts.deletedCount + ' 条消息。节选项原文未变。'
+    : '历史对话校订。序号为当前历史窗口内的消息序号。节选项原文未变。';
+  const take = (i: number, priority = false, excerpt?: string) => {
+    if (i < start || i >= actual.length) return;
+    let pos = 0, end = indices.length;
+    while (pos < end) {
+      const mid = (pos + end) >>> 1;
+      if (indices[mid]! < i) pos = mid + 1;
+      else end = mid;
+    }
+    if (indices[pos] === i) return;
+    // 按优先级插入时，原有间隔可能被拆分、缩短或填平，只计标记的净变化。
+    const left = indices[pos - 1], right = indices[pos];
+    const gapDelta = gapBytes(left, i) + gapBytes(i, right) - gapBytes(left, right);
+    const entry = actual[i]!;
+    const overhead = (entry.role === 'user' ? 9 : 14) + gapDelta;
+    const cost = Buffer.byteLength(excerpt ?? entry.content) + overhead + (excerpt && !note ? activationBytes : 0);
+    if (cost <= remaining) {
+      remaining -= cost;
+      if (excerpt) note = compactNote;
+      messages.splice(pos, 0, excerpt ? { role: entry.role, content: excerpt } : entry);
+    } else if (priority && remaining > overhead + 32) {
+      // 单条变更超过预算时保留首尾摘录。只裁剪发送视图，修正层始终记录全文。
+      forcedChange = true;
+      const bytes = Buffer.from(entry.content);
+      const half = Math.min(2048, Math.floor((remaining - overhead - Buffer.byteLength(excerptMarker)) / 2));
+      let head = half;
+      let tail = bytes.length - half;
+      while (head && (bytes[head]! & 0xc0) === 0x80) head--;
+      while (tail < bytes.length && (bytes[tail]! & 0xc0) === 0x80) tail++;
+      const content = bytes.toString('utf8', 0, head) + excerptMarker + bytes.toString('utf8', tail);
+      remaining -= Buffer.byteLength(content) + overhead;
+      messages.splice(pos, 0, { role: entry.role, content });
+    } else return;
+    indices.splice(pos, 0, i);
+  };
+  // 先选草稿和编辑，再选相邻上下文及最近历史，输出顺序始终按时间。
+  if (selected) take(actual.length - 1, true);
+  const changed = [...alignment.edits, ...alignment.insertions].map(item => item.actualIndex);
+  for (const i of changed) take(i, true);
+  const neighbors: number[] = [];
+  const addNeighbor = (i: number) => {
+    if (i >= start && i < actual.length) neighbors.push(i);
+  };
+  let cursor = 0;
+  for (const range of alignment.deletedRanges) {
+    while (cursor < actual.length && (alignment.alignedIndices[cursor] ?? -1) < range.end) cursor++;
+    addNeighbor(cursor - 1);
+    addNeighbor(cursor);
   }
-  if (divergence !== -1) {
-    const start = Math.max(0, divergence - 1);
-    return priorDialogue.slice(start);
+  for (const i of changed) {
+    addNeighbor(i - 1);
+    addNeighbor(i + 1);
   }
-
-  // 纯回退：酒馆历史仍与存活层一致，只需给出续写起点。
-  return priorDialogue.slice(Math.max(0, priorDialogue.length - ROLLBACK_SYNC_WINDOW));
+  if (!forceTail) addNeighbor(actual.length - 1);
+  if (compactMatchedNeighbors === true && !forceTail && !selected) {
+    const labels = new Map<number, string>();
+    const excerpts = neighborExcerpts(actual, expected, alignment, new Set(neighbors), new Set(changed), forcedChange);
+    if (excerpts.size) {
+      for (const { actualIndex: i } of alignment.edits) labels.set(i, '〔#' + (i + 1) + '·替换〕');
+      for (const { actualIndex: i } of alignment.insertions) labels.set(i, '〔#' + (i + 1) + '·新增〕');
+      // 仅首条入选节选承担标题、说明与变更标签。每条已计两个换行，末条退回。
+      activationBytes = Buffer.byteLength('### Synced Dialogue\n' + compactNote + '\n') - 2;
+      for (const i of indices) activationBytes += Buffer.byteLength(labels.get(i) ?? '');
+    }
+    for (const i of neighbors) take(i, false, excerpts.get(i));
+    if (note) indices.forEach((i, pos) => {
+      const label = labels.get(i);
+      if (label) messages[pos] = { ...messages[pos]!, content: label + messages[pos]!.content };
+    });
+  } else {
+    for (const i of neighbors) take(i);
+  }
+  if (forceTail) {
+    for (let i = actual.length - 1; i >= start; i--) take(i);
+  }
+  return { messages, indices, start: indices[0] ?? -1, note };
 }
 
-/**
- * 去重并截断，但**优先保留 `priority`**（段落哈希 / 排序块哈希 / 行哈希）。
- *
- * 只有 `priority` 全部收下且仍有余额时，才按顺序补入 `secondary`。因此即便
- * 调用方显式传入很小的 `maxStoredHashes`，最早的段落哈希也绝不会被后面的行
- * 哈希挤掉，第 2 轮不会因为截断而重复注入首轮静态预设。
- */
-function mergeHashes(
-  priority: readonly string[],
-  secondary: readonly string[],
-  maxStoredHashes: number,
-): string[] {
-  const limit = Math.max(0, Math.trunc(maxStoredHashes));
-  const result = dedupeHashes(priority).slice(0, limit);
-  if (result.length >= limit) return result;
-  const seen = new Set(result);
-  for (const hash of secondary) {
-    if (!hash || seen.has(hash)) continue;
-    seen.add(hash);
-    result.push(hash);
-    if (result.length >= limit) break;
-  }
-  return result;
+/** 全栈按段落、排序块、行统一限容，过滤原层，不把指纹迁到新层。 */
+function limitLayerHashes(layers: TurnLayerSnapshot[], limit: number) {
+  const all = dedupeHashes(layers.flatMap(layer => layer.addedSystemHashes));
+  if (all.length <= limit) return layers;
+  const rank = (hash: string) => hash.startsWith(LINE_HASH_PREFIX) ? 2
+    : hash.startsWith(SORTED_BLOCK_HASH_PREFIX) ? 1 : 0;
+  const retained = new Set(all.sort((a, b) => rank(a) - rank(b)).slice(0, limit));
+  return layers.map(layer => ({
+    ...layer,
+    addedSystemHashes: layer.addedSystemHashes.filter(hash => retained.has(hash)),
+    ...(layer.activeSystemDelta ? { activeSystemDelta: {
+      added: layer.activeSystemDelta.added.filter(hash => retained.has(hash)),
+      removed: layer.activeSystemDelta.removed.filter(hash => retained.has(hash)),
+    } } : {}),
+  }));
 }
 
 /**
@@ -2014,6 +2391,75 @@ function inputMessageCount(messages: readonly ChatMessage[] | undefined | null):
   return Array.isArray(messages) ? messages.length : 0;
 }
 
+function splitTurnHistory(parsed: ReturnType<typeof parsePromptMessages>, lastUserInput: string,
+  prepared?: PreparedTurn) {
+  // 酒馆侧本轮之前的完整对话（已剥离末尾与原生输入重复 / 已被尾部块覆盖的 user 消息）。
+  const priorDialogue: TurnLayerDialogue[] = parsed.dialogueMessages.map(
+    (message) => ({ role: message.role, content: message.content }),
+  );
+
+  // NAI 召回可能把本轮用户输入扩写成上万字，而预设没有 <latest_human_message>
+  // 之类的尾部块把它覆盖掉。此时这条消息会留在对话末尾：若直接当作历史，
+  // 既会比 baselineHistory 多一条而误触发 <tavern_recent_context_sync>，
+  // 又会在首层同时进入 baseDialogue 与 dialogueAdded。这里把它精准拆出来：
+  // - 历史对齐只用 historyPriorDialogue（不含本轮扩写）；
+  // - 本轮层快照 / 增量注入仍原样记录该正文（下轮对齐才不会假分叉）。
+  let expandedTailUser: string | undefined;
+  let historyPriorDialogue = priorDialogue;
+  if (
+    !parsed.hadDuplicateTailUser &&
+    !parsed.hadCoveredTailUser &&
+    priorDialogue.length > 0
+  ) {
+    const lastPrior = priorDialogue[priorDialogue.length - 1];
+    if (
+      lastPrior &&
+      lastPrior.role === 'user' &&
+      (isExpandedTailUserMessage(lastPrior.content, lastUserInput) ||
+        (!!lastUserInput.trim() && envelopeCore(lastPrior.content, !!prepared?.rawCurrentUserHint) ===
+          escapeTavernTags(lastUserInput.trim())))
+    ) {
+      expandedTailUser = lastPrior.content;
+      historyPriorDialogue = priorDialogue.slice(0, -1);
+    }
+  }
+
+  return { priorDialogue, historyPriorDialogue, expandedTailUser };
+}
+
+function alignmentOptions(turn?: PreparedTurn): AlignDialogueOptions {
+  const hint = turn?.rawChatWindowHint;
+  if (!turn || !hint || !turn.rawCurrentInput) return turn ?? {};
+  // 新发送的同文不能作为已删除旧楼仍在原聊天中的证据。
+  const recent = hint.recentDigests;
+  const last = recent.at(-1);
+  const count = (turn.intent === 'swipe' || turn.intent === 'regenerate') &&
+    last?.role === 'assistant' ? 2 : 1;
+  const current = recent.at(-count);
+  if (current?.role !== 'user' || current.trimmedDigest !==
+      (turn.rawCurrentUserHint?.trimmedDigest ?? hashExactText(turn.rawCurrentInput))) return turn;
+  return { fixedPrefixLength: turn.fixedPrefixLength, rawChatWindowHint: {
+    rawChatLength: Math.max(0, hint.rawChatLength - count), recentDigests: recent.slice(0, -count),
+  } };
+}
+
+/** 首轮扩写可能保存在 baseDialogue，替换草稿时必须连同原输入一起撤下。 */
+export function firstSwipeBaseline(layer: TurnLayerSnapshot): TurnLayerSnapshot {
+  const last = layer.baseDialogue.at(-1);
+  const inBase = last?.role === 'user' && last.content === layer.userInput &&
+    !layer.dialogueAdded.some(m => m.role === 'user');
+  return { ...layer, baseDialogue: inBase ? layer.baseDialogue.slice(0, -1) : layer.baseDialogue,
+    dialogueAdded: [] };
+}
+
+export function precheckDialogueDepth(layers: TurnLayerSnapshot[], prepared: PreparedTurn) {
+  const { historyPriorDialogue } = splitTurnHistory(prepared.parsed, prepared.currentInput, prepared);
+  const history = buildLayerHistory(layers);
+  if (detectCorruptedFixedPrefixDuplication(history, prepared.fixedPrefixLength) ||
+      verifiedTailRepair(history, historyPriorDialogue, prepared).length) return 0;
+  return alignDialogue(history, historyPriorDialogue, 0, alignmentOptions(prepared)).divergenceDepth;
+}
+
 /**
  * 构建本轮注入提示词。
  *
@@ -2040,15 +2486,25 @@ export function buildDiffPrompt(
   initialNumSteps: number,
   options: DiffPromptOptions = {},
 ): DiffPromptResult {
-  const parsed = parsePromptMessages(messages, lastUserInput, {
+  const prepared = options.preparedTurn ?? (options.promptSourceHints ? prepareTurn(messages ?? [], {
+    intent: options.turnIntent, promptSourceHints: options.promptSourceHints,
+    lastUserInputOverride: lastUserInput, dedupeCurrentInput: true,
+    compatAssistantPrefill: options.compatAssistantPrefill, isContinue: options.turnIntent === 'impersonate' || options.isContinue,
+  }) : undefined);
+  if (prepared) lastUserInput = prepared.currentInput;
+  const tails = prepared ? {
+    presetTailBeforeInput: prepared.tailBeforeInput, presetTailAfterInput: prepared.tailAfterInput,
+  } : {};
+  const parsed = prepared?.parsed ?? parsePromptMessages(messages, lastUserInput, {
+    dedupeCurrentInput: true,
     compatAssistantPrefill: options.compatAssistantPrefill,
     isContinue: options.isContinue,
   });
   const totalInputMessages = inputMessageCount(messages);
-  const maxStoredHashes = positiveInteger(
+  const maxStoredHashes = Math.min(DEFAULT_MAX_STORED_HASHES, positiveInteger(
     options.maxStoredHashes,
     DEFAULT_MAX_STORED_HASHES,
-  );
+  ));
   // 需求 D：默认（不传或传 0）**关闭**定期自动重灌 `<tavern_core_reminder>`；
   // 显式传入正整数时照常按该间隔刷新。
   const refreshIntervalTurns = normalizeRefreshInterval(
@@ -2084,7 +2540,7 @@ export function buildDiffPrompt(
 
   // 升级路径：扁平哈希折叠为合成基础层，保证升级后首轮仍是增量。
   const legacyBaseLayer =
-    existingLayers.length === 0 && !legacyRewind
+    !identityChanged && existingLayers.length === 0 && !legacyRewind
       ? buildLegacyBaseLayer(conversationState, normalizedSteps)
       : null;
   const effectiveLayers = legacyBaseLayer
@@ -2110,13 +2566,16 @@ export function buildDiffPrompt(
   const forceFull =
     options.forceFull === true || conversationState?.forceFullNextTurn === true;
 
-  const plan = computeTurnRollback(effectiveLayers, rollbackSteps);
+  const replacement = options.replaceFirstLayerInPlace && !forceFull && existingLayers.length === 1
+    ? firstSwipeBaseline(existingLayers[0]!) : undefined;
+  const plan = computeTurnRollback(effectiveLayers, replacement ? 0 : rollbackSteps);
   const poppedLayers = plan.poppedLayers;
-  const survivingLayers = plan.survivingLayers;
+  const survivingLayers = replacement
+    ? [replacement] : plan.survivingLayers;
   // 并行 Swipe / 情况 C 绝不删楼：酒馆楼层总数没有增加（或玩家已选定历史版本），
   // 这两种模式下永远不下发截断目标。
   const rollbackToChatLength =
-    isParallelSwipe || preserveSwipedTopLayer ? null : plan.rollbackToChatLength;
+    replacement || isParallelSwipe || preserveSwipedTopLayer ? null : plan.rollbackToChatLength;
   // 情况 C 的栈顶层被弹出后仍然「代表玩家选中的历史版本」，必须单独持有引用。
   const preservedTopLayer =
     preserveSwipedTopLayer && poppedLayers.length > 0
@@ -2154,7 +2613,7 @@ export function buildDiffPrompt(
         ),
       }
     : conversationState;
-  const mode = predictDiffMode(
+  const mode = replacement ? 'incremental' : predictDiffMode(
     predictedFromState,
     normalizedName,
     normalizedChatId,
@@ -2162,34 +2621,8 @@ export function buildDiffPrompt(
     rollbackSteps,
   );
 
-  // 酒馆侧本轮之前的完整对话（已剥离末尾与原生输入重复 / 已被尾部块覆盖的 user 消息）。
-  const priorDialogue: TurnLayerDialogue[] = parsed.dialogueMessages.map(
-    (message) => ({ role: message.role, content: message.content }),
-  );
-
-  // NAI 召回可能把本轮用户输入扩写成上万字，而预设没有 <latest_human_message>
-  // 之类的尾部块把它覆盖掉。此时这条消息会留在对话末尾：若直接当作历史，
-  // 既会比 baselineHistory 多一条而误触发 <tavern_recent_context_sync>，
-  // 又会在首层同时进入 baseDialogue 与 dialogueAdded。这里把它精准拆出来：
-  // - 历史对齐只用 historyPriorDialogue（不含本轮扩写）；
-  // - 本轮层快照 / 增量注入仍原样记录该正文（下轮对齐才不会假分叉）。
-  let expandedTailUser: string | undefined;
-  let historyPriorDialogue = priorDialogue;
-  if (
-    !parsed.hadDuplicateTailUser &&
-    !parsed.hadCoveredTailUser &&
-    priorDialogue.length > 0
-  ) {
-    const lastPrior = priorDialogue[priorDialogue.length - 1];
-    if (
-      lastPrior &&
-      lastPrior.role === 'user' &&
-      isExpandedTailUserMessage(lastPrior.content, lastUserInput)
-    ) {
-      expandedTailUser = lastPrior.content;
-      historyPriorDialogue = priorDialogue.slice(0, -1);
-    }
-  }
+  const { priorDialogue, historyPriorDialogue, expandedTailUser } =
+    splitTurnHistory(parsed, lastUserInput, prepared);
 
   // 兼容预填：被剥离的末尾 assistant 正文只透传给调用方（提示词尾部），
   // **绝不**进入 `dialogueAdded` / `baseDialogue` / 哈希基线，
@@ -2205,7 +2638,7 @@ export function buildDiffPrompt(
     parsed.coveredTailUserContent ??
     escapeTavernTags(String(lastUserInput ?? '').trim());
   let dialogueAdded: TurnLayerDialogue[] = currentUserContent
-    ? [{ role: 'user', content: currentUserContent }]
+    ? [userEntry(currentUserContent, prepared)]
     : [];
 
   // 首层记录栈底历史（开场白等）；后续层只记本层增量，避免重复与 O(N²) 体积。
@@ -2214,14 +2647,12 @@ export function buildDiffPrompt(
   // 就只保留在 dialogueAdded，避免层历史出现两条一模一样的 user 楼层。
   let baseDialogue: TurnLayerDialogue[] =
     survivingLayers.length === 0 ? historyPriorDialogue : [];
-  if (survivingLayers.length === 0 && expandedTailUser) {
-    // 首层：这条扩写消息本身就位于酒馆历史末尾，直接作为栈底历史完整保留，
-    // 整层历史里只出现一次即可，绝不再重复写入 dialogueAdded。
-    // currentUserContent 仍会写入层快照的 userInput，保证 !retry 能取回本轮台词。
-    baseDialogue = priorDialogue.slice();
+  if (!survivingLayers.length && expandedTailUser) {
+    baseDialogue = [...historyPriorDialogue, dialogueAdded[0]!];
     dialogueAdded = [];
   } else if (
     survivingLayers.length === 0 &&
+    !parsed.hadDuplicateTailUser && !parsed.hadCoveredTailUser &&
     currentUserContent &&
     baseDialogue.length > 0
   ) {
@@ -2261,7 +2692,7 @@ export function buildDiffPrompt(
   // 「上一轮」在层栈里对应的层：正常前进时是存活层栈顶；情况 C 时该层已被
   // 本轮弹出，落点为 `preservedTopLayer`（即 `poppedLayers[0]`）。
   // 并行 Swipe 属于「同一轮再次生成」，不存在续聊串戏问题，故不参与本判定。
-  const previousTopLayer = isParallelSwipe
+  const previousTopLayer = replacement || isParallelSwipe
     ? null
     : preserveSwipedTopLayer
       ? preservedTopLayer
@@ -2272,49 +2703,58 @@ export function buildDiffPrompt(
     0,
     Number(previousTopLayer?.swipeCount) || 0,
   );
-  // 并行 Swipe / 情况 C 下，栈顶层就是「玩家刚刚重抽 / 选定的那一轮」，
-  // 此时它已被本轮弹出；否则它仍在 `survivingLayers` 末尾。
-  const previousDialogueDivergence = findDialogueDivergence(
-    baselineHistory,
-    historyPriorDialogue,
-  );
-  // 情况 B：玩家在酒馆里切回了该轮的历史版本（`2/3`、`2/5`），导致历史
-  // 对齐命中栈顶层；或情况 C 的 `preserveSwipedTopLayer`。
-  const selectedHistoricalDraft =
-    !isParallelSwipe &&
-    (preserveSwipedTopLayer ||
-      (!!previousTopLayer &&
-        previousTopSwipeCount > 0 &&
-        previousDialogueDivergence !== -1));
-  // 情况 B 且栈顶层**仍在**存活层里：必须把该层独有哈希排除出已知基线，
-  // 让「第 3 轮首次触发的世界书增量」在本轮自动补回（静态预设绝不重复灌）。
-  // 并行 Swipe / 情况 C 时该层已被弹出，`survivingLayers` 的并集天然释放。
-  const releaseSurvivingTopLayerHashes =
-    selectedHistoricalDraft &&
-    !preserveSwipedTopLayer &&
-    survivingLayers.length > 0 &&
-    previousDialogueDivergence !== -1;
+  const visibleUsers = preservedTopLayer &&
+    historyPriorDialogue.slice(prepared?.fixedPrefixLength ?? 0).some(m => m.role === 'user');
+  const appended = preservedTopLayer
+    ? preservedTopLayer.dialogueAdded.filter(entry => entry.role === 'assistant' || visibleUsers).length : 0;
+  const tailRepair = verifiedTailRepair(baselineHistory, historyPriorDialogue, prepared);
+  const alignedHistory = tailRepair.length ? historyPriorDialogue : baselineHistory;
+  const alignment = alignDialogue(alignedHistory, historyPriorDialogue, appended, alignmentOptions(prepared));
+  const { divergenceDepth, firstMismatch, alignedIndices } = alignment;
+  const topReply = previousTopLayer?.dialogueAdded.at(-1);
+  const previousTopReplyIndex = alignedHistory.length - 1;
+  const actualIdx = alignedIndices.indexOf(previousTopReplyIndex);
+  const counterpart = actualIdx >= 0 ? historyPriorDialogue[actualIdx] : undefined;
+  const selectedHistoricalDraft = !isParallelSwipe && !preserveSwipedTopLayer &&
+    previousTopSwipeCount > 0 && topReply?.role === 'assistant' &&
+    counterpart?.role === 'assistant' && !dialogueEntriesMatch(topReply, counterpart);
+  // 安全模式显式选稿也要发送声明，即使撤回后原稿已经不在存活历史中。
+  const syncSelectedDraft = selectedHistoricalDraft || (!isParallelSwipe && preserveSwipedTopLayer);
+  const releaseSurvivingTopLayerHashes = selectedHistoricalDraft &&
+    survivingLayers.length > 1 && previousTopLayer?.mode === 'incremental';
   // 情况 A：无分叉、玩家就停留在最新版 `N/N`，但该轮确实抽过并行卡。
   const canonicalSelectionOnly =
     !isParallelSwipe &&
-    !selectedHistoricalDraft &&
+    !syncSelectedDraft &&
     previousTopSwipeCount > 0;
 
   // 历史对齐必须使用「去掉本轮扩写用户消息」的视图；否则会稳定多出一条，
   // 每轮都倒出上一楼并触发假分叉。
-  const syncMessages = buildRecentContextSync(
-    historyPriorDialogue,
-    baselineHistory,
-    isParallelSwipe || preserveSwipedTopLayer ? [] : poppedLayers,
-    { forceTailSync: selectedHistoricalDraft },
+  const { messages: syncMessages, indices: syncIndices, start: syncStart, note: syncNote } = buildRecentContextSync(
+    historyPriorDialogue, alignedHistory, alignment,
+    syncSelectedDraft || (!isParallelSwipe && poppedLayers.length > 0),
+    syncSelectedDraft, options.syncBudgetBytes,
+    options.compactMatchedNeighbors === true && !isParallelSwipe && !options.isContinue &&
+      (prepared?.intent ?? options.turnIntent ?? 'normal') === 'normal',
   );
-  // 情况 B / C：明确声明「此前同轮其它草稿已作废，以当前对齐对话为唯一基准」。
-  const recentSync = formatRecentContextSync(
-    syncMessages,
-    selectedHistoricalDraft
-      ? '以下为当前已对齐的剧情对话（按时间顺序，截止到本轮用户消息之前）。同一轮此前生成的其它备选草稿均已作废，请仅以本段对话作为唯一剧情基准继续叙事，不要复述这些内容。'
-      : undefined,
-  );
+  const cleared = alignment.deletion && historyPriorDialogue.length === alignment.fixedPrefixLength;
+  const recentSync = cleared
+    ? '### Synced Dialogue\n当前对话历史已清空，请忽略旧剧情，以本轮输入为准。'
+    : formatRecentContextSync(syncMessages, syncNote ?? (syncSelectedDraft
+      ? '同一轮此前生成的其它备选草稿均已作废，请仅以本段对话作为唯一剧情基准继续叙事，不要复述这些内容。'
+      : alignment.deletion ? '部分历史楼层已删除，请忽略已删除的内容，以以下存活对话为准。' : undefined),
+      syncIndices);
+  const root = survivingLayers[0];
+  const repair = root && !root.baseDialogue.length && !root.dialogueAdded.length &&
+    !root.stChatLengthAfter && !survivingLayers.some(layer =>
+      layer.dialogueCorrections?.some(p => p.reason === 'baseline_repair'));
+  const reason = repair ? 'baseline_repair' : mode === 'full' ? 'full_sync' :
+    selectedHistoricalDraft ? 'draft_selection' : 'historical_edit';
+  const corrections = tailRepair.length ? tailRepair : root ? historyCorrections(historyPriorDialogue, alignment, reason) : [];
+  const layerChanges = {
+    ...(corrections.length ? { dialogueCorrections: corrections } : {}),
+    ...(releaseSurvivingTopLayerHashes ? { releasePreviousDraftHashes: true } : {}),
+  };
   // 情况 A：不重复灌原文，只用一句极短定稿声明阻断模型被同轮废弃草稿串戏。
   const canonicalSelectionNotice = canonicalSelectionOnly
     ? formatCanonicalSelectionNotice()
@@ -2340,12 +2780,21 @@ export function buildDiffPrompt(
   // 口径：#16 起改由 computeDialogueDivergenceDepth 统一折算——滑窗分支返回的
   // 是窗口内下标，绝不能直接拿 baselineHistory.length 去减（否则重 roll 最新
   // 1 轮会被误算成整段历史的深度分歧）。无分歧恒为 0。
-  const divergenceDepth = computeDialogueDivergenceDepth(
-    baselineHistory,
-    historyPriorDialogue,
-  );
-  const presetSwitched = presetDiff ? presetDiff.presetSwitched === true : false;
+  const expectedEntry = firstMismatch < 0 ? undefined : baselineHistory[alignedIndices[firstMismatch] ?? -1];
+  const actualEntry = historyPriorDialogue[firstMismatch];
   const baseStats = {
+    rawDiagnostics: {
+      rawChatLength: prepared?.rawChatWindowHint?.rawChatLength ?? 0,
+      recentDigestCount: prepared?.rawChatWindowHint?.recentDigests.length ?? 0,
+      rawCurrentHintPresent: !!prepared?.rawSourceUserHint,
+      ...alignment.rawCounts,
+    },
+    alignment: {
+      expectedCount: baselineHistory.length, actualCount: historyPriorDialogue.length,
+      expectedRole: expectedEntry?.role ?? '', actualRole: actualEntry?.role ?? '',
+      expectedLength: expectedEntry?.content.length ?? 0, actualLength: actualEntry?.content.length ?? 0,
+      syncStart, systemBytes: 0, syncBytes: Buffer.byteLength(recentSync),
+    },
     totalInputMessages,
     prefixSystemSegments: parsed.prefixSystemBlocks.length,
     inlineSystemSegments: parsed.inlineSystemBlocks.length,
@@ -2354,67 +2803,36 @@ export function buildDiffPrompt(
     rollbackToChatLength,
     syncedDialogueCount: syncMessages.length,
     divergenceDepth,
-    presetSwitched,
+    presetSwitched: presetDiff?.presetSwitched === true,
+    prefixChanged: presetDiff?.presetSwitched === true || divergenceDepth > 0,
   };
 
+  const baselineLayers = releaseSurvivingTopLayerHashes ? survivingLayers.slice(0, -1) : survivingLayers;
+  const active = activeSystemHashes(baselineLayers);
+  const blocks = [...parsed.prefixSystemBlocks, ...parsed.inlineSystemBlocks].map(systemFingerprint);
+  // 仅有明确后处理标识的长消息可贡献规则行，普通长篇发言不进入系统基线。
+  const derived = mode === 'full' ? parsed.dialogueMessages
+    .filter(message => message.role === 'user' && message.content.length >= FULL_MODE_DIALOGUE_HASH_MIN_LENGTH &&
+      (DYNAMIC_RECALL_TAG_PATTERN.test(message.content) || /<(?:rules|instructions|system_prompt)\b/i.test(message.content)))
+    .flatMap(message => splitSemanticBlocks(message.content)).map(systemFingerprint) : [];
+  const sources = [...blocks, ...derived];
+  const paragraphHashes = dedupeHashes(blocks.map(item => item.paragraph));
+  const current = new Set(dedupeHashes([
+    ...paragraphHashes, ...sources.map(item => item.sorted),
+    ...sources.flatMap(item => item.rows.map(row => row.hash)),
+  ]));
+  const activeSystemDelta = {
+    added: [...current].filter(hash => replacement || !active.has(hash)),
+    removed: replacement ? [] : [...active].filter(hash => !current.has(hash)),
+  };
   if (mode === 'full') {
-    const allBlocks = [
-      ...parsed.prefixSystemBlocks,
-      ...parsed.inlineSystemBlocks,
-    ];
-    // 需求 A：酒馆后处理会把预设后半段静态规则并进一条超长 `role: 'user'`
-    // 对话消息（实测 ~19,562 字符）。第 2 轮这些规则会回到
-    // `inlineSystemBlocks`，若首轮不计入基线就会被整块重复注入。
-    // 只收「较长」的用户消息：普通短句绝不进入系统哈希基线，避免用户日后
-    // 复述同一句话时误把某个 system 段落判定为已注入。
-    const dialogueDerivedBlocks = parsed.dialogueMessages
-      .filter(
-        (message) =>
-          message.role === 'user' &&
-          message.content.length >= FULL_MODE_DIALOGUE_HASH_MIN_LENGTH,
-      )
-      .flatMap((message) => splitSemanticBlocks(message.content));
-    const hashSourceBlocks = [...allBlocks, ...dialogueDerivedBlocks];
-    // 需求 C：段落哈希 / 排序块哈希**优先**保留，行哈希只在有余量时补充，
-    // 截断时绝不把首轮最早的段落哈希挤掉。
-    const paragraphHashes = dedupeHashes(allBlocks.map(hashBlock));
-    const sortedHashes = dedupeHashes(
-      hashSourceBlocks.map((block) => blockSortedHash(block)).filter(Boolean),
-    );
-    // 行哈希必须与增量模式**逐行同源**（含超长 user 消息派生的块），否则第 2 轮
-    // 一旦把同一批行移进 system（或反之），未变更的行就会被当成新增内容重发。
-    const hashSourceRows = hashSourceBlocks.flatMap((block) =>
-      block.split(/\r?\n/).map((line) => line.trim()),
-    );
-    const paragraphAndSorted = dedupeHashes([
-      ...paragraphHashes,
-      ...sortedHashes,
-    ]);
-    const lineHashesList = dedupeHashes([
-      ...hashSourceRows
-        .filter((line) => line.length >= MIN_LINE_HASH_LENGTH)
-        .map((line) => lineHash(line)),
-      ...hashSourceRows
-        .filter(
-          (line) =>
-            line.length > 0 &&
-            line.length < MIN_LINE_HASH_LENGTH &&
-            !isPunctuationOnlyLine(line) &&
-            !isClosingTagOnlyLine(line),
-        )
-        .map((line) => shortLineHash(line))
-        .filter(Boolean),
-    ]);
-    const uniqueHashes = mergeHashes(
-      paragraphAndSorted,
-      lineHashesList,
-      maxStoredHashes,
-    );
     const layer: TurnLayerSnapshot = {
       initialNumSteps: normalizedSteps,
       turnNumber: survivingLayers.length + 1,
       mode: 'full',
-      addedSystemHashes: uniqueHashes,
+      ...layerChanges,
+      addedSystemHashes: [...current],
+      activeSystemDelta,
       baseDialogue,
       dialogueAdded,
       stChatLengthBefore,
@@ -2423,8 +2841,7 @@ export function buildDiffPrompt(
       ...(currentPreset ? { presetSnapshot: currentPreset } : {}),
       ...(isParallelSwipe ? { swipeCount: nextSwipeCount } : {}),
     };
-    const baseHashes = unionLayerHashes(survivingLayers);
-    const nextLayers = renumberLayers([...survivingLayers, layer]);
+    const nextLayers = limitLayerHashes(renumberLayers([...survivingLayers, layer]), maxStoredHashes);
     const stackStats = layerStackStats(nextLayers);
     const nextState: ConversationBridgeState = {
       characterName: normalizedName,
@@ -2432,11 +2849,7 @@ export function buildDiffPrompt(
       chatKey,
       // 全量层重建角色卡，但存活层的哈希仍需保留（否则下轮会重复注入）。
       // 段落 / 排序块哈希继续享有最高保留优先级。
-      injectedSystemHashes: mergeHashes(
-        baseHashes,
-        uniqueHashes,
-        maxStoredHashes,
-      ),
+      injectedSystemHashes: unionLayerHashes(nextLayers),
       totalTurns: stackStats.totalTurns,
       turnsSinceRefresh: stackStats.turnsSinceRefresh,
       lastFullInjectTurn: stackStats.lastFullInjectTurn,
@@ -2461,12 +2874,19 @@ export function buildDiffPrompt(
     }
     // 情况 A：上一轮抽过并行卡且玩家停在最新版 —— 全量重建同样需要一句
     // 极短定稿声明，避免模型把提示词里的旧草稿当成并行分支继续写。
+    if (cleared) sections.push(recentSync);
     if (canonicalSelectionNotice) sections.push(canonicalSelectionNotice);
     // 只收敛「连续多余空行」与行尾水平空白，正文语义与哈希口径完全不变。
     const systemMessage = collapseExcessBlankLines(sections.join('\n\n'));
 
+    const deliveredContainers = [...parsed.prefixSystemBlocks, ...(parsed.tailSystemBlocks ?? [])];
+    baseStats.alignment.systemBytes = Buffer.byteLength(blocks.map(item => item.block).join('\n\n'));
+    if (!cleared) baseStats.alignment.syncBytes = 0;
     return {
+      ...tails,
       mode: 'full',
+      userInputDelivered: !!expandedTailUser || parsed.hadCoveredTailUser ||
+        isUserInputCoveredInContext(deliveredContainers.join('\n\n'), lastUserInput),
       systemMessage,
       nextState,
       stats: {
@@ -2487,146 +2907,37 @@ export function buildDiffPrompt(
   // 那些世界书 / 数据库召回属于被玩家切走的旧版本，本轮要重新下发；
   // 已知哈希基线因此改用 `survivingLayers.slice(0, -1)` 的并集计算，
   // 第 1~2 层的静态预设哈希仍然完整保留，绝不重复灌。
-  const hashBaselineLayers = releaseSurvivingTopLayerHashes
-    ? survivingLayers.slice(0, -1)
-    : survivingLayers;
-  const previousHashes =
-    effectiveLayers.length > 0
-      ? unionLayerHashes(hashBaselineLayers)
-      : normalizeStoredHashes(conversationState?.injectedSystemHashes);
-  const knownHashes = new Set(previousHashes);
+  const knownHashes = new Set(effectiveLayers.length
+    ? unionLayerHashes(baselineLayers) : normalizeStoredHashes(conversationState?.injectedSystemHashes));
   const addedThisRound = new Set<string>();
   const newBlocks: string[] = [];
-  const newHashes: string[] = [];
-
-  /** 段内单行是否已注入过（长行与短行使用不同口径的哈希）。 */
-  const isKnownLine = (line: string): boolean => {
-    const hash =
-      line.length >= MIN_LINE_HASH_LENGTH ? lineHash(line) : shortLineHash(line);
-    return knownHashes.has(hash) || addedThisRound.has(hash);
-  };
-
-  /**
-   * 逐行判定：该行**既未注入过、也不是纯表格分隔符**才允许下发。
-   *
-   * `|---|---|` 这类纯标点分隔行不含任何语义，单独下发只是噪声；行内必须至少
-   * 含一个文字或数字字符才放行。
-   */
-  const isNovelMeaningfulLine = (line: string): boolean => {
-    if (!line) return false;
-    if (isPunctuationOnlyLine(line)) return false;
-    return !isKnownLine(line);
-  };
-
-  /** 记录一个哈希（同时进入本轮集合与层快照）。 */
-  const rememberHash = (hash: string): void => {
-    if (!hash) return;
-    newHashes.push(hash);
-    addedThisRound.add(hash);
-  };
-
-  for (const block of [
-    ...parsed.prefixSystemBlocks,
-    ...parsed.inlineSystemBlocks,
-  ]) {
-    const blockHash = hashBlock(block);
-    // 快路径：整块未变化。
-    if (knownHashes.has(blockHash) || addedThisRound.has(blockHash)) continue;
-
-    const sortedHash = blockSortedHash(block);
-    // 顺序无关命中：所有有意义行与已注入内容完全一致，只是被 ST 随机打乱了
-    // 行序 → 整块 0 字节跳过。
-    if (
-      sortedHash &&
-      (knownHashes.has(sortedHash) || addedThisRound.has(sortedHash))
-    ) {
-      continue;
+  const presetActivation = presetDiff && (presetDiff.presetSwitched ||
+    presetDiff.addedEntries.length || presetDiff.modifiedEntries.length);
+  for (const { block, paragraph, sorted, rows, anchor, tag } of blocks) {
+    const dynamic = presetActivation || anchor || tag || DYNAMIC_RECALL_TAG_PATTERN.test(block) ||
+      /(?:[:：=]|\bis\b|\d|^[\p{L}]$)/imu.test(block);
+    const known = (hash: string) => addedThisRound.has(hash) ||
+      (knownHashes.has(hash) && (!dynamic || active.has(hash)));
+    if (known(paragraph) || (sorted && known(sorted))) continue;
+    if (anchor || (block.includes('\n') && (tag || rows.some(row => row.line.length >= MIN_LINE_HASH_LENGTH)))) {
+      const novel = new Set(rows.filter(row => !known(row.hash)).map(row => row.line));
+      if (!novel.size) continue;
+      if (anchor) novel.add(anchor);
+      newBlocks.push(partialBlock(block, novel));
+    } else {
+      newBlocks.push(block);
     }
-
-    const longLines = extractLongLines(block);
-    // 含长行、或整块承载 Markdown 表格时一律逐行 diff：短行微调
-    // （`字数：3000` → `字数：5000`）与状态表单行变更都必须只下发真正变化的
-    // 那一行，绝不把整张表（含大量未变更行）重新发一遍。
-    if (longLines.length >= 1 || isMarkdownTableBlock(block)) {
-      const novelLongLines = longLines.filter((line) => isNovelMeaningfulLine(line));
-      const novelShortLines = extractMeaningfulLines(block).filter(
-        (line) => line.length < MIN_LINE_HASH_LENGTH && isNovelMeaningfulLine(line),
-      );
-
-      if (novelLongLines.length === 0 && novelShortLines.length === 0) continue;
-
-      const novelSet = new Set<string>([...novelLongLines, ...novelShortLines]);
-      // 表格块：额外保留 1 行表头锚点，让模型一眼看出变更属于哪张表。
-      const tableAnchor = isMarkdownTableBlock(block)
-        ? extractTableAnchor(block)
-        : undefined;
-      const orderedLines = block.split(/\r?\n/).map((line) => line.trim());
-      const emitted = new Set<string>();
-      const outputLines: string[] = [];
-      for (let index = 0; index < orderedLines.length; index += 1) {
-        const line = orderedLines[index];
-        if (!line) continue;
-        if (novelSet.has(line)) {
-          if (!emitted.has(line)) {
-            emitted.add(line);
-            outputLines.push(line);
-          }
-          continue;
-        }
-        if (emitted.has(line) || isKnownLine(line) || isPunctuationOnlyLine(line)) {
-          continue;
-        }
-        // 表格表头行：整块只保留这一行，且必须从未注入过。
-        if (tableAnchor !== undefined && line === tableAnchor) {
-          emitted.add(line);
-          outputLines.push(line);
-          continue;
-        }
-        // 紧接在新行之前的标题行（`# ...` / `<...>`）作为 1 行上下文锚点：
-        // 仅在它本身从未注入过时才附带，绝不重复搬运整块。
-        const nextLine = orderedLines[index + 1];
-        if (!nextLine || !novelSet.has(nextLine) || !looksLikeHeadingLine(line)) {
-          continue;
-        }
-        emitted.add(line);
-        outputLines.push(line);
-      }
-
-      if (outputLines.length === 0) continue;
-      newBlocks.push(outputLines.join('\n'));
-      rememberHash(blockHash);
-      if (sortedHash) rememberHash(sortedHash);
-      for (const line of novelLongLines) rememberHash(lineHash(line));
-      for (const line of novelShortLines) rememberHash(shortLineHash(line));
-      // 上下文锚点（表头 / 标题行）同样计入基线，下一轮才不会重复下发。
-      for (const line of outputLines) {
-        if (novelSet.has(line)) continue;
-        rememberHash(
-          line.length >= MIN_LINE_HASH_LENGTH ? lineHash(line) : shortLineHash(line),
-        );
-      }
-      continue;
-    }
-
-    // 单行新块或没有长行的短块：整块下发，并记录块哈希、排序块哈希与**全部**
-    // 有意义行（含短行）的行哈希 —— 下一轮只要这块一字未改就整块跳过。
-    newBlocks.push(block);
-    rememberHash(blockHash);
-    if (sortedHash) rememberHash(sortedHash);
-    for (const hash of meaningfulLineHashesForBlock(block)) rememberHash(hash);
-    for (const line of block.split(/\r?\n/).map((value) => value.trim())) {
-      if (line.length < MIN_LINE_HASH_LENGTH) continue;
-      rememberHash(lineHash(line));
-    }
+    addedThisRound.add(paragraph);
+    if (sorted) addedThisRound.add(sorted);
+    for (const row of rows) addedThisRound.add(row.hash);
   }
 
   // 未被尾部 system 块覆盖的 NAI 扩写当前轮用户消息：增量模式必须把这份正文
-  // 交给模型（它是本轮唯一的用户输入），并用哈希避免与已注入段落重复。
+  // 交给模型（它是本轮唯一的用户输入），只在同一轮内去重。
   if (expandedTailUser) {
     const expandedHash = hashBlock(expandedTailUser);
-    if (!knownHashes.has(expandedHash) && !addedThisRound.has(expandedHash)) {
+    if (!newBlocks.includes(expandedTailUser)) {
       newBlocks.push(expandedTailUser);
-      newHashes.push(expandedHash);
       addedThisRound.add(expandedHash);
     }
   }
@@ -2668,10 +2979,13 @@ export function buildDiffPrompt(
   // 只收敛「连续多余空行」与行尾水平空白，正文语义与哈希口径完全不变。
   const systemMessage = collapseExcessBlankLines(sections.join('\n\n'));
 
+  const newHashes = [...addedThisRound].filter(hash => !knownHashes.has(hash));
   const layer: TurnLayerSnapshot = {
+    activeSystemDelta,
     initialNumSteps: normalizedSteps,
     turnNumber: survivingLayers.length + 1,
     mode: 'incremental',
+    ...layerChanges,
     addedSystemHashes: newHashes,
     baseDialogue,
     dialogueAdded,
@@ -2681,7 +2995,18 @@ export function buildDiffPrompt(
     ...(currentPreset ? { presetSnapshot: currentPreset } : {}),
     ...(isParallelSwipe ? { swipeCount: nextSwipeCount } : {}),
   };
-  const nextLayers = renumberLayers([...survivingLayers, layer]);
+  const nextLayers = limitLayerHashes(replacement ? [{
+    ...replacement,
+    activeSystemDelta,
+    ...(currentPreset ? { presetSnapshot: currentPreset } : {}),
+    userInput: layer.userInput,
+    dialogueAdded,
+    ...(corrections.length ? {
+      dialogueCorrections: [...(replacement.dialogueCorrections ?? []), ...corrections],
+    } : {}),
+    addedSystemHashes: dedupeHashes([...replacement.addedSystemHashes, ...newHashes]),
+    swipeCount: Math.max(1, (replacement.swipeCount ?? 0) + 1),
+  }] : renumberLayers([...survivingLayers, layer]), maxStoredHashes);
   const stackStats = layerStackStats(nextLayers);
   const nextState: ConversationBridgeState = {
     characterName: normalizedName,
@@ -2691,13 +3016,19 @@ export function buildDiffPrompt(
     totalTurns: stackStats.totalTurns,
     turnsSinceRefresh: stackStats.turnsSinceRefresh,
     lastFullInjectTurn: stackStats.lastFullInjectTurn,
-    lastInitialNumSteps: normalizedSteps,
+    lastInitialNumSteps: replacement?.initialNumSteps ?? normalizedSteps,
     turnLayers: nextLayers,
     updatedAt: new Date().toISOString(),
   };
 
+  const injected = newBlocks.join('\n\n');
+  baseStats.alignment.systemBytes = Buffer.byteLength(injected);
   return {
+    ...tails,
     mode: 'incremental',
+    userInputDelivered: (!!expandedTailUser && newBlocks.includes(expandedTailUser)) ||
+      isUserInputCoveredInContext(injected, lastUserInput) ||
+      (parsed.hadCoveredTailUser && isTailUserCoveredBySystemBlocks([injected], currentUserContent)),
     systemMessage,
     nextState,
     stats: {
@@ -2723,7 +3054,7 @@ export function buildDiffPrompt(
  * 若被当作「静态预设」周期性重灌，只会污染上下文并白烧 Token。
  */
 const DYNAMIC_RECALL_TAG_PATTERN =
-  /<(latest_human_message|latest_user_message|user_input|nai|recall|supplement)\b[^>]*>/i;
+  /<(latest_human_message|latest_user_message|user_input|nai|recall|supplement|UpdateVariable|mvu|var_update)\b[^>]*>/i;
 
 /**
  * 只读提取「酒馆原生静态预设 + 角色卡」段落，供长对话保活周期性重灌。
@@ -2747,11 +3078,20 @@ const DYNAMIC_RECALL_TAG_PATTERN =
 export function extractStaticPresetBlocksForKeepAlive(
   messages: readonly ChatMessage[] | undefined | null,
   lastUserInput: string,
-  options?: ParsePromptMessagesOptions,
+  options?: ParsePromptMessagesOptions & { preparedTurn?: PreparedTurn },
 ): string[] {
-  const parsed = parsePromptMessages(messages, lastUserInput, options);
-  const collected: string[] = [...parsed.prefixSystemBlocks];
-  for (const block of parsed.inlineSystemBlocks) {
+  const clean = options?.preparedTurn?.parsed;
+  const source = clean ? [...clean.prefixSystemBlocks, ...clean.inlineSystemBlocks]
+    .map(content => ({ role: 'system' as const, content })) : messages;
+  const filtered = source?.map(message => {
+    if (typeof message.content !== 'string') return message;
+    const content = message.content.replace(
+      /<(latest_human_message|latest_user_message|user_input|nai|recall|supplement|UpdateVariable|mvu|var_update)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '\n\n');
+    return { ...message, content };
+  });
+  const parsed = parsePromptMessages(filtered, lastUserInput, options);
+  const collected: string[] = [];
+  for (const block of [...parsed.prefixSystemBlocks, ...parsed.inlineSystemBlocks]) {
     const text = String(block ?? '').trim();
     if (!text) continue;
     // 动态召回（NAI 数据库 / 世界书按轮注入）绝不进入保活快照。

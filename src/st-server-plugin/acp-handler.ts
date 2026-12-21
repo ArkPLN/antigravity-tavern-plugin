@@ -35,6 +35,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
+import { sanitizePromptSourceHints } from '../shared/protocol.js';
 import { LOCAL_NODE_ID } from '../shared/remote-node-protocol.js';
 import {
   ACP_AGENTS_MD_FILE_NAME,
@@ -76,6 +77,7 @@ import type {
   ChatMessage,
   ConversationBridgeState,
   PresetSnapshot,
+  PromptSourceHints,
   AcpVersionStatus,
   StatusUpdatePayload,
   AgyModelOption,
@@ -84,8 +86,10 @@ import {
   buildDiffPrompt,
   buildChatKey,
   buildLayerHistory,
-  computeDialogueDivergenceDepth,
+  firstSwipeBaseline,
+  precheckDialogueDepth,
   extractStaticPresetBlocksForKeepAlive,
+  detectCorruptedFixedPrefixDuplication,
   normalizeBridgeState,
   normalizePresetSnapshot,
   type DiffPromptOptions,
@@ -95,8 +99,8 @@ import {
   escapeTavernTags,
   formatCoreReminder,
   formatPrefillHint,
-  isExpandedTailUserMessage,
-  isUserInputCoveredInContext,
+  prepareTurn,
+  type PreparedTurn,
   parsePromptMessages,
 } from './prompt-flattener.js';
 import {
@@ -129,11 +133,9 @@ import {
   countAcpTranscriptTurns,
   emptyAcpPromptsResponse,
   isValidAcpSessionId,
-  parseAcpUserInputToSegments,
+  createSentSegments,
   resolveAcpAppDataDir,
   resolveAcpTranscriptPath,
-  type AcpPromptSegment,
-  type AcpPromptSegmentRole,
   type AcpPromptsResponse,
   type AcpPromptTurnTrace,
 } from './acp-prompt-inspector.js';
@@ -603,6 +605,7 @@ export interface HumanIntentPayload {
   quiet?: boolean;
   /** 本轮只读采集的活跃 OpenAI 预设摘要（仅 id / name / contentHash，用于停用/切换预设自动声明）。 */
   presetSnapshot?: PresetSnapshot;
+  promptSourceHints?: PromptSourceHints;
 }
 
 /** 单次有效的人类交互票据。 */
@@ -617,6 +620,7 @@ export interface HumanIntentTicket {
   isContinue: boolean;
   /** 经防御性清洗后的活跃预设摘要（缺失时省略）。 */
   presetSnapshot?: PresetSnapshot;
+  promptSourceHints?: PromptSourceHints;
   issuedAt: number;
   expiresAt: number;
 }
@@ -799,6 +803,7 @@ export class HumanIntentGate {
     }
 
     const presetSnapshot = normalizePresetSnapshot(source.presetSnapshot);
+    const promptSourceHints = sanitizePromptSourceHints(source.promptSourceHints);
     const ticket: HumanIntentTicket = {
       // 256-bit 随机密签：正向下发到签发它的前端，服务端只认逐字回传的同一串。
       token: crypto.randomBytes(32).toString('hex'),
@@ -807,6 +812,7 @@ export class HumanIntentGate {
       swiped: source.swiped === true,
       isContinue: source.isContinue === true,
       ...(presetSnapshot ? { presetSnapshot } : {}),
+      ...(promptSourceHints ? { promptSourceHints } : {}),
       issuedAt,
       expiresAt: issuedAt + this.ticketTtlMs,
     };
@@ -1062,7 +1068,7 @@ export interface AcpChatEngineOptions {
    * 生产由 `resolveAcpSessionPolicy(pluginDataDir)` 从 `bridge-config.json` 读取；
    * 缺省 `sticky` 时行为与旧版一致（只推送提醒，绝不自动换新）。
    */
-  acpSessionPolicy?: AcpSessionPolicy;
+  acpSessionPolicy?: AcpSessionPolicy | 'auto_clean';
   /** 独立开关：命中实质脏改时是否自动洗白（可选，默认 `false`）。 */
   acpAutoCleanOnDirty?: boolean;
   /** 定期自动换新配置（可选，默认双条件启用）。 */
@@ -1429,7 +1435,7 @@ export function extractLastUserInput(
   return '';
 }
 
-/** 最后一条非 `system` 消息的角色（无此类消息时返回空串）。 */
+/** 最后一条非 `system` / `tool` 消息的角色（无此类消息时返回空串）。 */
 export function lastNonSystemRole(
   messages: readonly ChatMessage[] | null | undefined,
 ): string {
@@ -1438,7 +1444,7 @@ export function lastNonSystemRole(
     const message = messages[index];
     if (!message || typeof message !== 'object') continue;
     const role = String(message.role ?? '');
-    if (!role || role === 'system') continue;
+    if (!role || role === 'system' || role === 'tool') continue;
     return role;
   }
   return '';
@@ -1558,6 +1564,30 @@ function projectUsage(usage: AcpUsageStats | undefined): Record<string, unknown>
   };
 }
 
+export const IMPERSONATE_NOTICE =
+  'Write only the next message from the human player’s perspective. Do not reply as the assistant or continue the assistant’s narration.';
+
+export interface OutboundSegment {
+  role: 'system' | 'incremental' | 'sync' | 'user' | 'notice' | 'preset_tail' | 'prefill_hint';
+  label: string;
+  content: string;
+  purpose?: 'swipe' | 'continue' | 'impersonate' | 'impersonate_draft_discard' | 'preset_tail';
+}
+
+function resolveTurnIntent(ticket: HumanIntentTicket): PreparedTurn['intent'] {
+  if (ticket.type === 'impersonate') return 'impersonate';
+  if (isContinueTurn(ticket)) return 'continue';
+  if (ticket.type === 'regenerate') return 'regenerate';
+  return SWIPE_TYPES.has(ticket.type) || ticket.swiped ? 'swipe' : 'normal';
+}
+
+interface PromptPlan {
+  segments: OutboundSegment[];
+  hasImpersonatePrompt: boolean;
+  impersonateSource?: PreparedTurn['impersonateSource'] | 'fallback';
+  presetTailCount: number;
+}
+
 /** 撤回 / 重生成的中性提示（绝不含任何插件自造人设与文风规则）。 */
 const SWIPE_NOTICE =
   'The human is regenerating the previous reply. Produce a fresh alternative response to the current input.';
@@ -1585,11 +1615,15 @@ export class AcpChatEngine {
    * 配置了 `dataDir` / `diffStateFile` 时同时落盘；否则退化为纯内存 Map，
    * 行为与旧版完全一致（既有单测不传目录即不受影响）。
    */
+  private readonly pendingImpersonateDraft = new Map<string, boolean>();
+  private readonly draftSessionIds = new Map<string, string>();
   private readonly diffStates = new Map<string, AcpDiffStateRecord>();
   /** 当前活跃酒馆聊天键（供 `/ui/status` 绑定展示）。 */
   private activeChatKey = '';
   /** 正在流式生成的请求数（`busy` 判定）。 */
   private inFlight = 0;
+  private readonly turnQueues = new Map<string, Promise<void>>();
+  private readonly partialChunkDirty = new Map<string, string>();
   private readonly updateRequiredNodes = new Set<string>();
   private versionStatus: AcpVersionStatus = {};
 
@@ -1876,7 +1910,7 @@ export class AcpChatEngine {
     this.diffStateFile = resolveDiffStateFile(options);
     this.compatAssistantPrefill = options.compatAssistantPrefill === true;
     // Batch 2：策略与保活配置缺省即为「sticky / off」，兼容旧 `auto_clean` 无缝映射。
-    const rawPolicyOption = options.acpSessionPolicy as unknown as string;
+    const rawPolicyOption = options.acpSessionPolicy;
     const legacyAutoClean =
       typeof rawPolicyOption === 'string' &&
       rawPolicyOption.trim().toLowerCase() === 'auto_clean';
@@ -2331,7 +2365,10 @@ export class AcpChatEngine {
   resetDiffBaseline(chatKey: string, nodeId?: string): boolean {
     const key = normalizeAcpChatKey(chatKey);
     if (!key) return false;
-    const removed = this.diffStates.delete(this.scopeKey(key, nodeId));
+    const sk = this.scopeKey(key, nodeId);
+    this.pendingImpersonateDraft.delete(sk);
+    this.draftSessionIds.delete(sk);
+    const removed = this.diffStates.delete(sk);
     // 只有真的删除成功才落盘：避免空转写盘，也避免无意义的时间戳抖动。
     if (removed) this.persistDiffStates();
     return removed;
@@ -2346,6 +2383,8 @@ export class AcpChatEngine {
    */
   clearAllDiffBaselines(): void {
     const hadAny = this.diffStates.size > 0;
+    this.pendingImpersonateDraft.clear();
+    this.draftSessionIds.clear();
     this.diffStates.clear();
     if (hadAny) this.persistDiffStates();
   }
@@ -2484,10 +2523,10 @@ export class AcpChatEngine {
   }
 
   /** 当前会话在当前 ACP 会话内已完成的轮数（含划卡；旧记录回落 `turnLayers.length`）。 */
-  getSessionTurnCount(chatKey?: string): number {
+  getSessionTurnCount(chatKey?: string, nodeId?: string): number {
     const key = normalizeAcpChatKey(chatKey) || this.activeChatKey;
     if (!key) return 0;
-    const record = this.diffStates.get(this.scopeKey(key));
+    const record = this.diffStates.get(this.scopeKey(key, nodeId));
     if (!record) return 0;
     if (
       typeof record.sessionTurnCount === 'number' &&
@@ -2500,29 +2539,27 @@ export class AcpChatEngine {
   }
 
   /** 按 `(nodeId, chatKey)` 隔离读取上下文窗口占用，绝不将其他对话或节点的占用串用到当前对话。 */
-  private resolveContextUsageForChat(chatKey: string, nodeId?: string): AcpContextUsage | null {
+  private resolveContextUsageForChat(chatKey: string, nodeId?: string, sessionId = ''): AcpContextUsage | null {
     const key = normalizeAcpChatKey(chatKey);
     if (!key) return null;
     const targetNodeId = String(nodeId ?? '').trim() || this.resolveActiveNodeId();
     const sk = this.scopeKey(key, targetNodeId);
     const perChat = this.lastContextUsageByChat.get(sk);
-    if (perChat) return perChat;
-    const storedSessionId = this.diffStates.get(sk)?.sessionId ?? '';
-    const lastUsageSession = this.lastContextSessionIdByChat.get(sk) ?? '';
-    if (this.lastContextUsage && storedSessionId && lastUsageSession === storedSessionId) {
-      return this.lastContextUsage;
-    }
+    const storedSessionId = sessionId || this.diffStates.get(sk)?.sessionId || '';
+    const owner = this.lastContextSessionIdByChat.get(sk);
+    if (perChat && (!storedSessionId || owner === storedSessionId)) return perChat;
     if (targetNodeId === this.resolveActiveNodeId()) {
       try {
         const status = this.readDriverStatus(key);
         const fromManager = normalizeAcpContextUsage(status?.session?.lastContextUsage);
-        if (fromManager) return fromManager;
+        if (fromManager && (!storedSessionId || status?.session?.sessionId === storedSessionId)) return fromManager;
       } catch {
         // 忽略驱动读取失败，走兜底。
       }
       // 仅在尚未记录过任何按 chatKey 隔离的占用（如白盒单测直接注入 lastContextUsage）
       // 且当前活跃对话就是 key 时才回落全局快照，彻底杜绝真实多对话串用。
       if (
+        nodeId === undefined &&
         this.lastContextUsage &&
         this.lastContextUsageByChat.size === 0 &&
         this.lastContextSessionIdByChat.size === 0 &&
@@ -3193,9 +3230,17 @@ export class AcpChatEngine {
     const characterName = identity.characterName || chatKey;
     const chatId = identity.chatId;
     // 续写轮：末尾若是助手旧回复，本轮没有新人类发言，绝不重发上一轮用户台词。
-    const lastUserInput = extractLastUserInput(messages, {
-      continue: isContinueTurn(ticket),
+    const intent = resolveTurnIntent(ticket);
+    const drafting = intent === 'impersonate';
+    const isContinue = intent === 'continue';
+    const isSwipeTurn = intent === 'swipe' || intent === 'regenerate';
+    const preserveAssistantHistory = isContinue || drafting;
+    const preparedTurn = prepareTurn(messages, {
+      intent,
+      promptSourceHints: ticket.promptSourceHints, dedupeCurrentInput: true,
+      compatAssistantPrefill: this.compatAssistantPrefill, isContinue: preserveAssistantHistory,
     });
+    const lastUserInput = drafting ? '' : preparedTurn.currentInput;
 
     // ---- 模型解析：屏蔽 ST 桥接占位名，让 UI 选择的模型真正生效 ----
     const effectiveModel = this.resolveEffectiveModel(requestedModel);
@@ -3204,17 +3249,30 @@ export class AcpChatEngine {
     // ---- Batch 2：会话保鲜「预检 → 条件洗白 → ensureSession → buildDiff」 ----
     // 红线：绝不能先 ensureSession 恢复旧会话再立刻 resetSession 关掉它（白跑一次
     // `session/resume` RPC）。因此所有脏度判定都在触碰传输层之前完成。
-    const isSwipeTurn = SWIPE_TYPES.has(ticket.type) || ticket.swiped === true;
-    const isContinue = isContinueTurn(ticket);
-    let turnNodeId = this.resolveActiveNodeId();
+    const turnNodeId = this.resolveActiveNodeId();
     const scopedChatKey = this.scopeKey(chatKey, turnNodeId);
+    const abortController = new AbortController();
+    const detach = this.bindAbort(res, req, abortController);
+    const clientClosed = () => abortController.signal.aborted || res.writableEnded || res.destroyed === true;
+    // 每个聊天独立排队，等待期间也监听断连。票据已经逐包校验并消费。
+    const previousTurn = this.turnQueues.get(scopedChatKey);
+    let releaseTurn!: () => void;
+    const pending = new Promise<void>(resolve => { releaseTurn = resolve; });
+    this.turnQueues.set(scopedChatKey, pending);
+    try {
+    if (previousTurn) await previousTurn;
+    if (clientClosed()) return { ok: true, streamed: isStreamRequested, chatKey, textLength: 0 };
+    if (turnNodeId !== this.resolveActiveNodeId()) {
+      this.writeJson(res, 409, { error: { message: '运行节点已切换，请重新发送。' } });
+      return { ok: true, streamed: isStreamRequested, chatKey, textLength: 0 };
+    }
     // 划卡计数：收到 swipe / regenerate 票据时 +1；正常前进 / 续写 / 换新时清零。
     if (isSwipeTurn) {
       this.consecutiveSwipesByChat.set(
         scopedChatKey,
         Math.max(0, Math.trunc(this.consecutiveSwipesByChat.get(scopedChatKey) ?? 0)) + 1,
       );
-    } else {
+    } else if (!drafting) {
       this.consecutiveSwipesByChat.delete(scopedChatKey);
     }
     const consecutiveSwipes = Math.max(
@@ -3285,7 +3343,7 @@ export class AcpChatEngine {
           });
         }
       }
-      if (!autoRefreshed && this.autoCleanOnDirty === true) {
+      if (!drafting && !autoRefreshed && this.autoCleanOnDirty === true) {
         // 轻量预检：只用内存 diffStates + presetSnapshot + consecutiveSwipes，
         // **绝不触碰 ACP 传输层**。
         const presetSwitched = this.resolvePresetSwitchedForPrecheck(
@@ -3300,6 +3358,7 @@ export class AcpChatEngine {
             lastUserInput,
             chatKey,
             isSwipeTurn,
+            preserveAssistantHistory, preparedTurn, turnNodeId,
           ),
           consecutiveSwipes,
           presetSwitched,
@@ -3336,6 +3395,7 @@ export class AcpChatEngine {
     let recreated = false;
     /** 本轮真正绑定的 ACP 会话 ID（提交基线时随记录一起落盘）。 */
     let ensuredSessionId = '';
+    let compactMatchedNeighbors = false;
     /** 详细诊断：会话准备（`session/new | session/resume`）耗时起点。 */
     const debugSessionStart = this.debugClock();
     /** 详细诊断：本轮会话来源（`new` / `resume`），由 driven 结果如实给出。 */
@@ -3406,18 +3466,24 @@ export class AcpChatEngine {
       if (typeof this.manager.pinActiveTargetForTurn === 'function') {
         pinnedTurn = this.manager.pinActiveTargetForTurn();
       }
-      turnNodeId = pinnedTurn?.nodeId ?? turnNodeId;
+      if (pinnedTurn && pinnedTurn.nodeId !== turnNodeId) {
+        throw new Error('运行节点已切换，请重新发送。');
+      }
       turnTarget = pinnedTurn?.target ?? this.manager;
       const ensured = await turnTarget.ensureSession(chatKey, modelForRequest, sessionOptions);
       ensuredSessionId = String(ensured?.sessionId ?? '').trim();
       debugSessionMode = ensured?.resumed === true ? 'resume' : 'new';
-      const storedSessionId = this.diffStates.get(scopedChatKey)?.sessionId ?? '';
+      const storedSessionId = this.diffStates.get(scopedChatKey)?.sessionId ||
+        this.draftSessionIds.get(scopedChatKey) || '';
       // 只有两种情况必须作废基线并强制全量：
       // 1. 会话被重建（`recreated === true`）；
       // 2. 恢复出的会话 ID 与基线归属的会话**不是同一个**。
       //
       // 反之（同一 sessionId 的 `session/resume`，`recreated === false`）必须继续
       // 复用跨进程恢复的基线走增量，绝不重灌 15K+ Token 的静态预设。
+      compactMatchedNeighbors = storedSessionId.length > 0 && storedSessionId === ensuredSessionId &&
+        ensured.recreated === false && ensured.resumed === false && !preTurnReset &&
+        !this.partialChunkDirty.has(scopedChatKey) && intent === 'normal';
       const sessionChanged =
         storedSessionId.length > 0 &&
         ensuredSessionId.length > 0 &&
@@ -3432,7 +3498,7 @@ export class AcpChatEngine {
         });
       }
       if (ensured.recreated === true || sessionChanged) {
-        this.resetDiffBaseline(chatKey);
+        this.resetDiffBaseline(chatKey, turnNodeId);
         recreated = true;
         // 会话被重建 / 换成了另一个 ID = 全新上下文：基线已作废，旧账本时间戳同样
         // 绝不回填（本轮成功提交基线后由 afterTurnCommitted 解除哨兵）。
@@ -3449,7 +3515,7 @@ export class AcpChatEngine {
       } else {
         // 同一 `session/resume`（ST 重启 / 刷新页面）：立刻把持久化的占用同步
         // 回来，外部状态栏的上下文百分比胶囊首屏即可见，无需等下一轮生成。
-        this.syncContextUsageFromSession(chatKey);
+        this.syncContextUsageFromSession(chatKey, turnNodeId, turnTarget, ensuredSessionId);
       }
     } catch (error) {
       this.invalidateLostSession(error, chatKey, turnNodeId);
@@ -3509,17 +3575,16 @@ export class AcpChatEngine {
     // Swipe / 划卡**绝不**重灌全量上下文：只有会话真被重建时才强制全量，
     // 否则连续划卡会把 60KB 提示词反复灌入同一会话，既撑爆上下文又破坏 Prefix Cache。
     // Batch 2：本轮已执行 stateless / 自动洗白时同样必然是全量（会话刚被换新）。
-    const diff = this.buildDiff(
-      messages,
-      lastUserInput,
-      chatKey,
-      characterName,
-      chatId,
-      recreated || preTurnReset,
-      ticket.presetSnapshot,
-      isContinue,
-      isSwipeTurn,
-    );
+    let diff: DiffPromptResult;
+    try {
+      diff = this.buildDiff(messages, lastUserInput, chatKey, characterName, chatId,
+        recreated || preTurnReset, ticket.presetSnapshot, preserveAssistantHistory, isSwipeTurn, turnNodeId, preparedTurn,
+        compactMatchedNeighbors);
+    } catch {
+      this.log('warn', 'diff assembly failed');
+      this.writeError(res, 500, 'prompt_assembly_failed', '提示词装配失败，本轮未发送。', 'PROMPT_ASSEMBLY_FAILED');
+      return { ok: false, reason: ACP_BACKGROUND_BLOCK_TYPE as 'background_extension_blocked', statusCode: 500 };
+    }
     try {
       this.lastPromptComposition = measurePromptComposition(messages, lastUserInput);
       if (this.lastContextUsage) {
@@ -3613,7 +3678,7 @@ export class AcpChatEngine {
           : null;
     const includeFullPresetThisTurn = tailDispatchPlan?.includeFullPreset === true;
     const keepAlivePlan = this.buildKeepAlivePlan({
-      chatKey,
+      chatKey, preparedTurn,
       messages,
       lastUserInput,
       diff,
@@ -3653,21 +3718,15 @@ export class AcpChatEngine {
         },
       });
     }
-    const promptText = this.composePromptText(diff, lastUserInput, ticket, keepAliveText);
-    // 提示词检视器：本轮「↑ 发送」的精确结构化快照（**只在内存**，绝不落盘）。
-    // 必须放在真正发给 ACP 之前生成：即便本轮被取消，用户也能看到到底发了什么。
+    if (clientClosed()) return { ok: true, streamed: isStreamRequested, chatKey, textLength: 0 };
+    const recovery = this.partialChunkDirty.get(scopedChatKey) === ensuredSessionId
+      ? '未完成回合的分片与回执均已作废，请忽略其内容，仅按本轮完整输入继续。' : '';
+    const plan = this.composePromptPlan(diff, lastUserInput, ticket, keepAliveText, preparedTurn,
+      this.pendingImpersonateDraft.has(scopedChatKey), recovery);
+    const promptText = plan.segments.map(s => s.content).join('\n\n') || 'continue';
     const promptTrace = this.buildPromptTrace({
-      nodeId: turnNodeId,
-      messages,
-      promptText,
-      diff,
-      lastUserInput,
-      chatKey,
-      sessionId: ensuredSessionId,
-      model: effectiveModel || this.safeSelectedModel(),
-      swipeNotice: isSwipeTurn ? SWIPE_NOTICE : '',
-      continueNotice: isContinue ? CONTINUE_NOTICE : '',
-      keepAliveText,
+      nodeId: turnNodeId, messages, promptText, diff, lastUserInput, chatKey, plan,
+      sessionId: ensuredSessionId, model: effectiveModel || this.safeSelectedModel(),
     });
 
     // ---- 单轮 USER_INPUT 体积守卫 + 四级语义分片 ----
@@ -3676,12 +3735,17 @@ export class AcpChatEngine {
     // HTTP 400 JSON（而不是先开 SSE 再补错误帧），也绝不会调用上游 promptStream
     // 或推进任何 Diff 基线。
     const chunkPlan = this.planPromptChunksForTurn({
+      nodeId: turnNodeId,
       promptText,
       diffMode: diff?.mode === 'incremental' ? 'incremental' : 'full',
       recreated,
       chatKey,
       ensuredSessionId,
     });
+    if (chunkPlan.status === 'chunked') {
+      promptTrace.chunkCount = chunkPlan.chunks.length;
+      promptTrace.chunkIndices = chunkPlan.chunks.map((_, index) => index + 1);
+    }
     // 会话准备与模型应用完成（diff 模式 / 分片数 / 最终生效模型，一次性可对照）。
     this.recordDebug(() => {
       const chunkSummary = this.describeChunkPlan(chunkPlan);
@@ -3700,6 +3764,7 @@ export class AcpChatEngine {
           model: effectiveModel || this.safeSelectedModel() || 'acp',
           ms: debugSessionMs,
           diffMode: diff?.mode === 'incremental' ? 'incremental' : 'full',
+          ...diff.stats.alignment,
           chunkCount: chunkSummary.chunkCount,
           chunkMode: chunkSummary.chunkMode,
           ...(isSwipeTurn ? { swipe: true } : {}),
@@ -3776,8 +3841,6 @@ export class AcpChatEngine {
     const id = 'chatcmpl-acp-' + crypto.randomBytes(8).toString('hex');
     const created = Math.floor(Date.now() / 1000);
     const modelId = effectiveModel || this.safeSelectedModel() || 'acp';
-    const abortController = new AbortController();
-    const detach = this.bindAbort(res, req, abortController);
     /** 本层自测的回合总耗时：驱动未回填 `elapsedMs` 时用它回落。 */
     const turnStartedAt = Date.now();
     const measureElapsed = (): number => Math.max(0, Date.now() - turnStartedAt);
@@ -3867,6 +3930,7 @@ export class AcpChatEngine {
           session: this.debugSessionTag(ensuredSessionId),
           model: modelId,
           diffMode: diff?.mode === 'incremental' ? 'incremental' : 'full',
+          ...diff.stats.alignment,
           chunkCount: chunkSummary.chunkCount,
           chunkMode: chunkSummary.chunkMode,
           streamed: isStream,
@@ -3880,6 +3944,15 @@ export class AcpChatEngine {
       keepAliveTimer = null;
     };
 
+    const finishTurn = (result: AcpPromptResult) => {
+      if (!this.commitBaseline(chatKey, diff, result, recreated, ensuredSessionId, ticket, turnNodeId)) return;
+      this.partialChunkDirty.delete(scopedChatKey);
+      if (drafting) return;
+      const consumeManual = tailDispatchPlan?.manual === true &&
+        (!!tailDispatchWorkspace || (tailDispatchPlan.includeFullPreset && !tailDispatchPlan.text.trim()));
+      this.afterTurnCommitted(chatKey, diff, keepAlivePlan, consecutiveSwipes, isSwipeTurn,
+        autoCleanedThisTurn, forcedKeepAliveKind, consumeManual, turnNodeId);
+    };
     try {
       // 红线：`session/prompt` 之前写入本轮尾部提醒；触发后由 finally 无条件清理，
       // 多聊天并发按 sessionId 隔离，绝不串台。
@@ -3894,8 +3967,6 @@ export class AcpChatEngine {
           if (store && ensuredSessionId && workspace) {
             writeTailDispatch(workspace, ensuredSessionId, tailDispatchPlan.text);
             tailDispatchWorkspace = workspace;
-            // 手动预约只在真正写入成功后消费（按当前 chatKey 精准消费，绝不误清其他对话）。
-            if (tailDispatchPlan.manual) store.setPendingManualTrigger(false, chatKey);
             // 脱敏诊断：只记模式 / 是否手动 / 字节数，**绝不含任何正文**。
             this.recordDiagnostic({
               level: 'info',
@@ -3956,6 +4027,7 @@ export class AcpChatEngine {
           sessionOptions,
           expectedSessionId: ensuredSessionId,
           plan: chunkPlan,
+          scopedChatKey,
           promptText,
           chatKey,
           modelId: modelForRequest,
@@ -3976,7 +4048,7 @@ export class AcpChatEngine {
           // 由 `applyContextUsage` 统一去抖（仅 used / size 真的变化才广播），
           // **绝不存在任何 `setInterval` 轮询**。
           onUsageUpdate: (next: { used: number; size: number }) => {
-            this.applyContextUsage(next, ensuredSessionId, chatKey);
+            this.applyContextUsage(next, ensuredSessionId, chatKey, turnNodeId);
           },
         });
         if (sendOutcome.cancelled) {
@@ -3995,9 +4067,7 @@ export class AcpChatEngine {
         const result = sendOutcome.result!;
         usage = result.usage;
         // 回合结束时驱动未回推 `usage_update`，但结果里带回了上下文占用。
-        this.applyContextUsage(result.contextUsage, ensuredSessionId, chatKey);
-        // 检视器：先落内存轨迹（含真实回复），再走网络收尾。
-        this.recordPromptTrace(promptTrace, result, ensuredSessionId, turnNodeId);
+        this.applyContextUsage(result.contextUsage, ensuredSessionId, chatKey, turnNodeId);
         stopKeepAlive();
 
         // P1-19：上游以 `stopReason === 'cancelled'` 返回 = 本轮被中断 / 取消。
@@ -4012,8 +4082,9 @@ export class AcpChatEngine {
           return { ok: true, streamed: true, chatKey, textLength: 0 };
         }
 
+        this.recordPromptTrace(promptTrace, result, ensuredSessionId, turnNodeId);
         this.clearAgyCliUpdateRequired(pinnedTurn?.nodeId);
-        if (res.writableEnded || res.destroyed === true) {
+        if (clientClosed()) {
           recordDebugTurnEnd({
             stopReason: String(result?.stopReason ?? '') || 'client_closed',
             generatedText: String(result?.text ?? ''),
@@ -4032,23 +4103,10 @@ export class AcpChatEngine {
         this.writeSseChunk(res, 'data: [DONE]\n\n');
         res.end();
 
-        this.commitBaseline(chatKey, diff, result, recreated, ensuredSessionId);
-        this.afterTurnCommitted(
-          chatKey,
-          diff,
-          keepAlivePlan,
-          consecutiveSwipes,
-          isSwipeTurn,
-          autoCleanedThisTurn,
-          forcedKeepAliveKind,
-          // 方案 1A：静态尾部为空时，完整预设重灌是唯一的注入内容，预约必须在
-          // 成功提交基线后消费（尾部文本非空的路径已在写盘成功后消费）。
-          tailDispatchPlan?.manual === true &&
-            tailDispatchPlan.includeFullPreset === true &&
-            tailDispatchPlan.text.trim().length === 0,
-        );
+        finishTurn(result);
         const elapsedMs = measureElapsed();
         this.appendUsageLedger({
+          nodeId: turnNodeId,
           chatKey,
           result,
           modelId,
@@ -4056,9 +4114,7 @@ export class AcpChatEngine {
           sessionId: ensuredSessionId,
           turnMode: diff.mode,
           sessionRecreated: recreated || preTurnReset,
-          prefixChanged:
-            diff?.stats?.presetSwitched === true ||
-            Number(diff?.stats?.divergenceDepth ?? 0) > 0,
+          prefixChanged: diff.stats.prefixChanged,
         });
         this.recordTurnSuccessLog(modelId, diff, result, elapsedMs, ensuredSessionId, true);
         recordDebugTurnEnd({
@@ -4074,12 +4130,13 @@ export class AcpChatEngine {
         sessionOptions,
         expectedSessionId: ensuredSessionId,
         plan: chunkPlan,
+        scopedChatKey,
         promptText,
         chatKey,
         modelId: modelForRequest,
         abortSignal: abortController.signal,
         onUsageUpdate: (next: { used: number; size: number }) => {
-          this.applyContextUsage(next, ensuredSessionId, chatKey);
+          this.applyContextUsage(next, ensuredSessionId, chatKey, turnNodeId);
         },
       });
       if (sendOutcome.cancelled) {
@@ -4095,8 +4152,7 @@ export class AcpChatEngine {
         return { ok: true, streamed: false, chatKey, textLength: 0 };
       }
       const result = sendOutcome.result!;
-      this.applyContextUsage(result.contextUsage, ensuredSessionId, chatKey);
-      this.recordPromptTrace(promptTrace, result, ensuredSessionId, turnNodeId);
+      this.applyContextUsage(result.contextUsage, ensuredSessionId, chatKey, turnNodeId);
       // P1-19：中断 / 取消轮次绝不推进 Diff 基线、绝不记「对话完成」成功日志。
       if (isCancelledResult(result)) {
         if (!abortController.signal.aborted) {
@@ -4116,24 +4172,13 @@ export class AcpChatEngine {
         this.handleCancelledResult({ res, diff, result, chatKey, streamed: false });
         return { ok: true, streamed: false, chatKey, textLength: 0 };
       }
+      this.recordPromptTrace(promptTrace, result, ensuredSessionId, turnNodeId);
       this.clearAgyCliUpdateRequired(pinnedTurn?.nodeId);
-      this.commitBaseline(chatKey, diff, result, recreated, ensuredSessionId);
-      this.afterTurnCommitted(
-        chatKey,
-        diff,
-        keepAlivePlan,
-        consecutiveSwipes,
-        isSwipeTurn,
-        autoCleanedThisTurn,
-        forcedKeepAliveKind,
-        // 方案 1A：静态尾部为空时，完整预设重灌是唯一的注入内容，预约必须在
-        // 成功提交基线后消费（尾部文本非空的路径已在写盘成功后消费）。
-        tailDispatchPlan?.manual === true &&
-          tailDispatchPlan.includeFullPreset === true &&
-          tailDispatchPlan.text.trim().length === 0,
-      );
+      if (clientClosed()) return { ok: true, streamed: false, chatKey, textLength: 0 };
+      finishTurn(result);
       const elapsedMs = measureElapsed();
       this.appendUsageLedger({
+        nodeId: turnNodeId,
         chatKey,
         result,
         modelId,
@@ -4141,9 +4186,7 @@ export class AcpChatEngine {
         sessionId: ensuredSessionId,
         turnMode: diff.mode,
         sessionRecreated: recreated || preTurnReset,
-        prefixChanged:
-          diff?.stats?.presetSwitched === true ||
-          Number(diff?.stats?.divergenceDepth ?? 0) > 0,
+        prefixChanged: diff.stats.prefixChanged,
       });
       this.recordTurnSuccessLog(modelId, diff, result, elapsedMs, ensuredSessionId, false);
       recordDebugTurnEnd({
@@ -4256,13 +4299,17 @@ export class AcpChatEngine {
       // 先回退计数再广播，确保正常结束 / 取消 / 出错三条路径都会让前端收到
       // busy=false（并顺带带上最新 lastUsage / acpSessionId）。
       this.inFlight = Math.max(0, this.inFlight - 1);
-      detach();
       this.broadcastStatus(chatKey);
     }
     } finally {
       // 释放本轮锁定的运行节点与 `AGENTS.md` 槽位：覆盖建档失败、超限拒发与正常/取消/异常全部路径。
       releasePinnedTurnOnce();
       releaseAgentsSlotOnce();
+    }
+    } finally {
+      detach();
+      releaseTurn();
+      if (this.turnQueues.get(scopedChatKey) === pending) this.turnQueues.delete(scopedChatKey);
     }
   }
 
@@ -4272,7 +4319,7 @@ export class AcpChatEngine {
    * 为本轮装配好的整段 USER_INPUT 生成发送计划（纯内存，绝不触碰传输层）。
    *
    * `currentContextUsedTokens` 口径（关键：不能因过时快照误拦正常增量轮）：
-   * - 本轮会话被重建 / 强制全量 / `diff.mode === 'full'` → 已有上下文按 `0` 计；
+   * - 仅重建会话时清零，旧会话全量同步仍占用窗口；
    * - 只有「本轮 ensuredSessionId 与最近一次上下文占用快照归属的会话**完全相同**」时，
    *   才把 `lastContextUsage.used` 计入（增量轮加上已有上下文不会静默爆窗）；
    * - 会话 ID 未知 / 不匹配 / 快照缺失 → 一律按 `0` 计，绝不凭空拦截。
@@ -4285,27 +4332,16 @@ export class AcpChatEngine {
     recreated: boolean;
     chatKey: string;
     ensuredSessionId: string;
+    nodeId?: string;
   }): AcpPromptChunkPlan {
     const promptText = String(input.promptText ?? '');
     try {
-      const freshSession = input.recreated === true || input.diffMode === 'full';
-      const usageSessionId = String(
-        this.lastContextSessionIdByChat.get(this.scopeKey(input.chatKey)) ?? '',
-      ).trim();
-      const ensuredSessionId = String(input.ensuredSessionId ?? '').trim();
-      const sameSession =
-        !freshSession &&
-        ensuredSessionId.length > 0 &&
-        usageSessionId.length > 0 &&
-        usageSessionId === ensuredSessionId;
-      const currentContextUsedTokens =
-        sameSession && this.lastContextUsage
-          ? Math.max(0, Math.trunc(this.lastContextUsage.used))
-          : 0;
-      const contextSizeTokens =
-        sameSession && this.lastContextUsage
-          ? Math.max(0, Math.trunc(this.lastContextUsage.size))
-          : 0;
+      const sk = this.scopeKey(input.chatKey, input.nodeId);
+      const sessionId = input.ensuredSessionId?.trim();
+      const usage = !input.recreated && sessionId && this.lastContextSessionIdByChat.get(sk) === sessionId
+        ? this.lastContextUsageByChat.get(sk) : undefined;
+      const currentContextUsedTokens = usage?.used ?? 0;
+      const contextSizeTokens = usage?.size ?? 0;
       return planAcpPromptChunks(promptText, {
         ...(contextSizeTokens > 0 ? { contextSizeTokens } : {}),
         ...(currentContextUsedTokens > 0 ? { currentContextUsedTokens } : {}),
@@ -4351,6 +4387,7 @@ export class AcpChatEngine {
     target?: AcpManagerLike;
     expectedSessionId?: string;
     plan: AcpPromptChunkPlan;
+    scopedChatKey?: string;
     promptText: string;
     chatKey: string;
     modelId?: string;
@@ -4366,6 +4403,7 @@ export class AcpChatEngine {
     // 每次 `await` 之后都必须重新读取中断状态（signal 可能随时翻转），
     // 因此统一走这个函数出口，绝不缓存布尔快照。
     const isAborted = (): boolean => input.abortSignal?.aborted === true;
+    if (isAborted()) return { cancelled: true, result: null };
     if (chunks.length === 0) {
       if (input.plan.status !== 'single' ||
           Buffer.byteLength(input.promptText, 'utf8') > ACP_USER_INPUT_SAFE_CHUNK_BYTES) {
@@ -4388,10 +4426,24 @@ export class AcpChatEngine {
       return { cancelled: false, result };
     }
 
-    // ---- 前置片：吞掉全部增量，只保留「是否已中断」这一个信号 ----
+    let usage: AcpUsageStats | undefined;
+    const accumulate = (part?: AcpUsageStats) => {
+      if (!part) return;
+      for (const key of ['inputTokens', 'cachedReadTokens', 'cachedWriteTokens',
+        'outputTokens', 'thoughtTokens', 'totalTokens'] as const) {
+        const value = part[key];
+        if (value === undefined || !Number.isFinite(value) || value < 0) continue;
+        usage ??= {};
+        usage[key] = (usage[key] ?? 0) + value;
+      }
+    };
     for (let index = 0; index < chunks.length - 1; index += 1) {
       if (isAborted()) {
         return { cancelled: true, result: null };
+      }
+      // 仅在首片真正即将发出时登记脏标记；只有成功提交完整回合才解除重对齐标记。
+      if (index === 0 && input.scopedChatKey) {
+        this.partialChunkDirty.set(input.scopedChatKey, expectedSessionId ?? '');
       }
       const preResult = await target.promptStream({
         ...input.sessionOptions,
@@ -4403,6 +4455,7 @@ export class AcpChatEngine {
         abortSignal: input.abortSignal,
         // 红线：刻意不传 onContentDelta / onThoughtDelta。
       });
+      accumulate(preResult.usage);
       expectedSessionId ||= preResult.sessionId;
       if (isAborted() || isCancelledResult(preResult)) {
         // 刻意**丢弃**前置片结果：它只可能是「已收到」之类的占位回执，
@@ -4428,7 +4481,8 @@ export class AcpChatEngine {
       ...(input.onContentDelta ? { onContentDelta: input.onContentDelta } : {}),
       ...(input.onUsageUpdate ? { onUsageUpdate: input.onUsageUpdate } : {}),
     });
-    return { cancelled: false, result };
+    accumulate(result.usage);
+    return { cancelled: false, result: { ...result, usage } };
   }
 
   /**
@@ -4493,10 +4547,7 @@ export class AcpChatEngine {
   /**
    * 预检：历史分歧深度（只读内存基线 + 本轮 messages，绝不触碰传输层）。
    *
-   * 口径与 `buildDiffPrompt` 的 `stats.divergenceDepth` **完全一致**：
-   * `findDialogueDivergence(baselineHistory, historyPriorDialogue)` 返回 `>= 0`
-   * 时取未匹配尾部长度（至少 1），否则为 `0`。
-   *
+   * 与正式装配复用相同的解析结果、历史拆分和物理下标对齐。
    * 任何异常都返回 0：预检失败绝不能阻断正常对话。
    */
   private resolveDivergenceDepthForPrecheck(
@@ -4504,8 +4555,11 @@ export class AcpChatEngine {
     lastUserInput: string,
     chatKey: string,
     isSwipeTurn = false,
+    isContinue = false,
+    preparedTurn?: PreparedTurn,
+    nodeId?: string,
   ): number {
-    const state = this.diffStates.get(this.scopeKey(chatKey))?.state;
+    const state = this.diffStates.get(this.scopeKey(chatKey, nodeId))?.state;
     if (!state) return 0;
     const layers = Array.isArray(state.turnLayers) ? state.turnLayers : [];
     if (layers.length === 0) return 0;
@@ -4513,34 +4567,13 @@ export class AcpChatEngine {
     // 并行草稿层弹出，因此预检基线必须同步改用 `layers.slice(0, -1)` 计算，
     // 否则预检拿「含旧草稿」的全量历史去比「酒馆已替换后的历史」，会把每
     // 一次连续重 roll 都误判为 deep_divergence 并触发 auto_clean 自动换新。
-    const baselineLayers = isSwipeTurn ? layers.slice(0, -1) : layers;
-    // 只有 1 层时重 roll 会回落 `full` 重建：没有可对齐的历史，恒为 0。
-    if (baselineLayers.length === 0) return 0;
+    const baselineLayers = !isSwipeTurn ? layers : layers.length === 1
+      ? [firstSwipeBaseline(layers[0]!)] : layers.slice(0, -1);
     try {
-      const baselineHistory = buildLayerHistory(baselineLayers);
-      if (baselineHistory.length === 0) return 0;
-      const parsed = parsePromptMessages(messages, lastUserInput, {
-        compatAssistantPrefill: this.compatAssistantPrefill === true,
-      });
-      let historyPriorDialogue = parsed.dialogueMessages.map((message) => ({
-        role: message.role,
-        content: message.content,
+      return precheckDialogueDepth(baselineLayers, preparedTurn ?? prepareTurn(messages, {
+        lastUserInputOverride: lastUserInput, isContinue, dedupeCurrentInput: true,
+        compatAssistantPrefill: this.compatAssistantPrefill,
       }));
-      if (
-        !parsed.hadDuplicateTailUser &&
-        !parsed.hadCoveredTailUser &&
-        historyPriorDialogue.length > 0
-      ) {
-        const lastPrior = historyPriorDialogue[historyPriorDialogue.length - 1];
-        if (
-          lastPrior &&
-          lastPrior.role === 'user' &&
-          isExpandedTailUserMessage(lastPrior.content, lastUserInput)
-        ) {
-          historyPriorDialogue = historyPriorDialogue.slice(0, -1);
-        }
-      }
-      return computeDialogueDivergenceDepth(baselineHistory, historyPriorDialogue);
     } catch {
       return 0;
     }
@@ -4575,6 +4608,7 @@ export class AcpChatEngine {
    * 红线：`customText` 绝不进入任何日志 / 诊断记录。
    */
   private buildKeepAlivePlan(input: {
+    preparedTurn?: PreparedTurn;
     chatKey: string;
     messages: readonly ChatMessage[];
     lastUserInput: string;
@@ -4625,6 +4659,7 @@ export class AcpChatEngine {
           {
             compatAssistantPrefill: this.compatAssistantPrefill === true,
             isContinue: input.isContinue === true,
+            preparedTurn: input.preparedTurn,
           },
         );
         if (blocks.length === 0) return '';
@@ -4833,9 +4868,10 @@ export class AcpChatEngine {
     autoCleanedThisTurn = false,
     forcedKind: AcpKeepAliveOnceKind | null = null,
     consumeTailManualPending = false,
+    nodeId?: string,
   ): void {
     try {
-      const sk = this.scopeKey(chatKey);
+      const sk = this.scopeKey(chatKey, nodeId);
       this.lastTurnCompletedAtByChat.set(sk, Date.now());
       // 新对话真正完成 → 换新哨兵解除，该 chatKey 恢复正常的保鲜计时。
       this.freshlyClearedChats.delete(sk);
@@ -4853,8 +4889,7 @@ export class AcpChatEngine {
         this.forceKeepAliveOnceByChat.delete(sk);
         this.incrementalTurnsSinceKeepAliveByChat.set(sk, 0);
       }
-      // 方案 1A：静态尾部为空时，手动预约的消费点后移到「成功提交基线」；
-      // 尾部文本非空的路径已在 `tail-dispatch` 写盘成功后消费（写盘失败绝不丢点击）。
+      // 手动预约仅在投递成功且基线已提交时消费。
       if (consumeTailManualPending && this.promptLayersStore) {
         try {
           this.promptLayersStore.setPendingManualTrigger(false, chatKey);
@@ -5041,18 +5076,26 @@ export class AcpChatEngine {
     presetSnapshot?: PresetSnapshot,
     isContinue = false,
     isSwipeTurn = false,
+    nodeId?: string,
+    preparedTurn?: PreparedTurn,
+    compactMatchedNeighbors = false,
   ): DiffPromptResult {
     // 跨进程恢复的基线与内存基线同源：都只取 `state`，绝不在此处降级全量。
-    const rawState = this.diffStates.get(this.scopeKey(chatKey))?.state;
+    const rawState = this.diffStates.get(this.scopeKey(chatKey, nodeId))?.state;
     // 旧持久化基线兼容：只读规范化（绝不破坏原对象），保证回退锚点严格递增。
-    const state = this.normalizeTurnLayerSteps(rawState);
-    const options: DiffPromptOptions = {};
+    const corrupt = !!preparedTurn && preparedTurn.fixedPrefixLength >= 2 && !!rawState?.turnLayers &&
+      detectCorruptedFixedPrefixDuplication(buildLayerHistory(rawState.turnLayers), preparedTurn.fixedPrefixLength);
+    if (corrupt) {
+      this.log('warn', 'fixed prefix duplication detected; rebuilding story baseline');
+      forceFull = true;
+    }
+    const state = corrupt ? undefined : this.normalizeTurnLayerSteps(rawState);
+    const options: DiffPromptOptions = { isContinue, preparedTurn, compactMatchedNeighbors };
     if (forceFull) options.forceFull = true;
     if (presetSnapshot) options.presetSnapshot = presetSnapshot;
     // 兼容预填：只在开关打开时显式传入，关掉时与旧版调用完全一致（零回归）。
     if (this.compatAssistantPrefill === true) {
       options.compatAssistantPrefill = true;
-      options.isContinue = isContinue === true;
     }
     const effectiveLayers = Array.isArray(state?.turnLayers) ? state.turnLayers : [];
     const topLayer =
@@ -5061,21 +5104,8 @@ export class AcpChatEngine {
       0,
       Math.trunc(Number(topLayer?.initialNumSteps) || 0),
     );
-    // 边界：被重 roll 的正好是第 1 层（也是唯一一层）时，按 `rollbackSteps`
-    // 弹出后存活层为空；此时**刻意不走** `full` 重建 —— 那会把静态预设 /
-    // 角色卡整段重灌，直接违反「划卡绝不重灌 60KB 上下文」的既有红线
-    //（`tests/acp-server-plugin.test.ts` Case 6e 保护的正是这条）。
-    //
-    // 改为只丢掉那一层本身、**保留其注入哈希基线**：`buildDiffPrompt` 会据此
-    // 把这批哈希折叠成只承载哈希、不含对话的合成基础层，对话则完全由本轮
-    // 酒馆真实历史重建。既彻底释放被重 roll 的旧草稿（绝不堆叠），又绝不重灌
-    // 静态预设，同时不产生任何假分歧或历史同步。
-    const singleLayerSwipe =
-      isSwipeTurn === true && !forceFull && effectiveLayers.length === 1;
-    const effectiveState: ConversationBridgeState | undefined =
-      singleLayerSwipe && state
-        ? { ...state, turnLayers: [], lastInitialNumSteps: 0 }
-        : state;
+    // 首层划卡沿用原开场和静态哈希，在同一物理锚点替换草稿。
+    const singleLayerSwipe = isSwipeTurn && !forceFull && effectiveLayers.length === 1;
     // 强制全量（会话刚重建 / 换新档）：本来就要重灌完整上下文，绝不叠加
     // 并行 Swipe 语义，改由 forceFull 直接驱动全量重建。
     //
@@ -5086,8 +5116,8 @@ export class AcpChatEngine {
       isSwipeTurn === true && !forceFull && !singleLayerSwipe && topLayer !== null;
     let initialNumSteps = 1;
     if (singleLayerSwipe) {
-      // 替换层严格递增 1 步：绝不与被替换层共用同一步数锚点。
-      initialNumSteps = topSteps + 1;
+      initialNumSteps = topSteps;
+      options.replaceFirstLayerInPlace = true;
     } else if (parallelSwipe) {
       // 被重 roll 的旧草稿层占据的那一步：新生成的替换层写回同一步数，
       // 因此连续重 roll 2 次、3 次、N 次每次都只精准替换栈顶那 1 层。
@@ -5103,90 +5133,74 @@ export class AcpChatEngine {
       // 正常前进轮：严格递增 1 步，`computeTurnRollback` 因此弹出 0 层。
       initialNumSteps = topLayer ? topSteps + 1 : 1;
     }
-    let diff: DiffPromptResult;
-    try {
-      diff = buildDiffPrompt(
-        messages,
-        lastUserInput,
-        effectiveState,
-        characterName,
-        chatId,
-        initialNumSteps,
-        options,
-      );
-    } catch (error) {
-      this.log('warn', 'diff assembly failed');
-      diff = {
-        mode: 'full',
-        systemMessage: '',
-        stats: {
-          totalInputMessages: messages.length,
-          prefixSystemSegments: 0,
-          inlineSystemSegments: 0,
-          dialogueCount: 0,
-          newSegmentsInjected: 0,
-          refreshedCore: false,
-          promptLength: 0,
-          poppedLayers: 0,
-          rollbackToChatLength: null,
-          syncedDialogueCount: 0,
-        },
-        nextState: (effectiveState ?? {
-          characterName,
-          chatId,
-          chatKey: buildChatKey(characterName, chatId),
-          injectedSystemHashes: [],
-          totalTurns: 0,
-          turnsSinceRefresh: 0,
-          lastFullInjectTurn: 0,
-          lastInitialNumSteps: 0,
-          turnLayers: [],
-          updatedAt: new Date().toISOString(),
-        }) as ConversationBridgeState,
-      };
-      void error;
-    }
-    return diff;
+    return buildDiffPrompt(messages, lastUserInput, state, characterName, chatId, initialNumSteps, options);
   }
 
   /**
    * 拼装最终发给 ACP 的正文。
    *
    * ACP 实测支持 65KB+ 直发，因此**绝不触发 46KB 临时文件落盘**：这里只做
-   * 分区拼接，原始用户台词恒为最后一段，保证模型拿到的是人类真实输入。
+   * 分区拼接，按酒馆原序把收底放在用户正文两侧。
    *
    * 兼容预填（{@link DiffPromptResult.trailingAssistantPrefill}）非空时，把
    * `### Prefill Hint` 追加在**用户正文之后**（末尾）：模型因此先看到人类真实
    * 发言，再看到预设要求的起始前缀 / 格式提示。
    */
-  private composePromptText(
-    diff: Pick<DiffPromptResult, 'systemMessage' | 'trailingAssistantPrefill'>,
-    lastUserInput: string,
-    ticket: HumanIntentTicket,
-    keepAliveText = '',
-  ): string {
-    const sections: string[] = [];
-    const context = String(diff?.systemMessage ?? '').trim();
-    if (context) sections.push(context);
-    if (SWIPE_TYPES.has(ticket.type) || ticket.swiped === true) {
-      sections.push(SWIPE_NOTICE);
+  private composePromptPlan(
+    diff: Pick<DiffPromptResult, 'systemMessage' | 'trailingAssistantPrefill' | 'userInputDelivered' |
+      'presetTailBeforeInput' | 'presetTailAfterInput'>,
+    lastUserInput: string, ticket: HumanIntentTicket, keepAliveText = '', prepared?: PreparedTurn,
+    pendingDraft = false, recovery = '',
+  ): PromptPlan {
+    const segments: OutboundSegment[] = [];
+    const add = (role: OutboundSegment['role'], label: string, content: string, purpose?: OutboundSegment['purpose']) => {
+      if (content) segments.push({ role, label, content, ...(purpose ? { purpose } : {}) });
+    };
+    const tails = (texts?: string[]) => {
+      for (const text of texts ?? []) add('preset_tail', '预设收底', '[User]\n' + text, 'preset_tail');
+    };
+    add('notice', '回合重对齐', recovery);
+    const context = diff.systemMessage?.trim() ?? '';
+    for (const part of context.split(/\n\n(?=### (?:Updated Context|Synced Dialogue|Context|Key Notes)\n)/)) {
+      if (part.startsWith('### Synced Dialogue\n')) add('sync', '历史同步', part);
+      else if (part.startsWith('### Updated Context\n')) add('incremental', '增量', part);
+      else add('system', 'system', part);
     }
-    if (ticket.isContinue === true || ticket.type === 'continue') {
-      sections.push(CONTINUE_NOTICE);
+    const notes = keepAliveText.trim();
+    const intent = resolveTurnIntent(ticket);
+    const drafting = intent === 'impersonate';
+    const plan: PromptPlan = { segments, hasImpersonatePrompt: drafting,
+      presetTailCount: (diff.presetTailBeforeInput?.length ?? 0) + (diff.presetTailAfterInput?.length ?? 0) };
+    if (drafting) {
+      add('system', '保活提醒', notes);
+      tails(diff.presetTailBeforeInput);
+      tails(diff.presetTailAfterInput);
+      plan.impersonateSource = prepared?.impersonateSource ?? 'fallback';
+      add('notice', '帮答指令', prepared?.impersonateInstruction || IMPERSONATE_NOTICE, 'impersonate');
+      return plan;
     }
-    const userText = String(lastUserInput ?? '').trim();
-    if (userText && !isUserInputCoveredInContext(context, userText)) {
-      sections.push(userText);
+    const continuing = intent === 'continue';
+    const swipe = intent === 'swipe' || intent === 'regenerate';
+    if (swipe) add('notice', '提示', SWIPE_NOTICE, 'swipe');
+    if (pendingDraft && !swipe && !continuing) {
+      add('notice', '草稿作废', 'Discard the player draft. Use only the player’s submitted message.', 'impersonate_draft_discard');
     }
-    // Batch 2 长对话保活：严格插在「用户输入之后、### Prefill Hint 之前」。
-    // 绝不预填插件自造规则（custom 模式为用户原文，full_preset 为酒馆原生预设）。
-    const notes = String(keepAliveText ?? '').trim();
-    if (notes) sections.push(notes);
-    // 兼容预填：只透传预设自己写下的起始前缀，绝不附加任何自造规则。
-    const prefillHint = formatPrefillHint(String(diff?.trailingAssistantPrefill ?? ''));
-    if (prefillHint) sections.push(prefillHint);
-    // 极端情况下（既无上下文也无用户正文）绝不发送空正文：ACP 需要非空文本。
-    return sections.join('\n\n') || 'continue';
+    tails(diff.presetTailBeforeInput);
+    if (continuing) add('notice', '提示', CONTINUE_NOTICE, 'continue');
+    else if (!diff.userInputDelivered) add('user', 'user', lastUserInput.trim());
+    tails(diff.presetTailAfterInput);
+    add('system', '保活提醒', notes);
+    const prefix = diff.trailingAssistantPrefill?.trim();
+    if (prefix) {
+      add('notice', '预填提示', formatPrefillHint(prefix).slice(0, -prefix.length).trimEnd());
+      add('prefill_hint', '预填', prefix);
+    }
+    if (!segments.length) add('notice', '提示', 'continue');
+    return plan;
+  }
+
+  private composePromptText(...args: Parameters<AcpChatEngine['composePromptPlan']>): string {
+    return this.composePromptPlan(...args).segments.map(s => s.content).join('\n\n') || 'continue';
   }
 
   /**
@@ -5200,44 +5214,57 @@ export class AcpChatEngine {
     result: AcpPromptResult,
     recreated: boolean,
     ensuredSessionId = '',
-  ): void {
-    void recreated;
+    ticket?: HumanIntentTicket,
+    nodeId?: string,
+  ): boolean {
     const text = String(result?.text ?? '');
     const cancelled = result?.cancelled === true || result?.stopReason === 'cancelled';
     if (cancelled || !text.trim()) {
       // 异常中止 / 空回复：绝不推进基线，下一轮仍按原锚点重新装配。
-      return;
+      return false;
     }
+    // 故事、系统哈希与层栈作为一个原子快照提交。会话用量独立记账。
+    const intent = ticket ? resolveTurnIntent(ticket) : 'normal';
+    const commitStory = intent !== 'impersonate';
     const nextState = diff.nextState;
     const layers = nextState.turnLayers;
     const topLayer = layers && layers.length > 0 ? layers[layers.length - 1] : null;
-    if (topLayer) {
-      const replyContent = escapeTavernTags(text.trim());
-      if (replyContent) {
-        topLayer.dialogueAdded = [
-          ...topLayer.dialogueAdded,
-          { role: 'assistant', content: replyContent },
-        ];
-        topLayer.stChatLengthAfter = topLayer.stChatLengthBefore + 2;
+    if (commitStory && topLayer && layers) {
+      if (intent === 'continue') {
+        const history = buildLayerHistory(layers);
+        const previous = history.at(-1);
+        if (previous?.role === 'assistant') {
+          (topLayer.dialogueCorrections ??= []).push({
+            startIndex: history.length - 1, deleteCount: 1, reason: 'continue',
+            insert: [{ role: 'assistant', content: previous.content + escapeTavernTags(text.trimEnd()) }],
+          });
+        }
+        topLayer.stChatLengthAfter = topLayer.stChatLengthBefore;
+      } else {
+        topLayer.dialogueAdded.push({ role: 'assistant', content: escapeTavernTags(text.trim()) });
       }
     }
     // 基线与归属会话 ID 一起落盘：进程重启后只有命中同一 `sessionId` 才允许
     // 继续增量（详见 `handleChatCompletions` 的 `sessionChanged` 判定）。
     const sessionId =
       String(result?.sessionId ?? '').trim() || String(ensuredSessionId ?? '').trim();
-    const sk = this.scopeKey(chatKey);
+    const sk = this.scopeKey(chatKey, nodeId);
     const prevRecord = this.diffStates.get(sk);
+    if (!commitStory && prevRecord && (recreated || (sessionId && prevRecord.sessionId && prevRecord.sessionId !== sessionId))) {
+      this.resetDiffBaseline(chatKey, nodeId);
+    }
     const sameSession =
       !recreated &&
       !!prevRecord &&
       (!prevRecord.sessionId || !sessionId || prevRecord.sessionId === sessionId);
-    const prevTurnCount = sameSession ? this.getSessionTurnCount(chatKey) : 0;
+    const prevTurnCount = sameSession ? this.getSessionTurnCount(chatKey, nodeId) : 0;
     const nextTurnCount = prevTurnCount + 1;
     let contextFloorExceeded = sameSession && prevRecord?.contextFloorExceeded === true;
     const finalContextUsage =
-      normalizeAcpContextUsage(result?.contextUsage) ?? this.resolveContextUsageForChat(chatKey);
+      normalizeAcpContextUsage(result?.contextUsage) ?? this.resolveContextUsageForChat(chatKey, nodeId, sessionId);
     if (finalContextUsage) {
       this.lastContextUsageByChat.set(sk, finalContextUsage);
+      if (sessionId) this.lastContextSessionIdByChat.set(sk, sessionId);
     }
     if (
       this.sessionPolicy === 'auto_refresh' &&
@@ -5274,13 +5301,18 @@ export class AcpChatEngine {
         }
       }
     }
-    this.diffStates.set(sk, {
-      sessionId,
-      state: nextState,
-      sessionTurnCount: nextTurnCount,
-      ...(contextFloorExceeded ? { contextFloorExceeded: true } : {}),
-    });
-    this.persistDiffStates();
+    if (commitStory) {
+      this.pendingImpersonateDraft.delete(sk);
+      this.draftSessionIds.delete(sk);
+      this.diffStates.set(sk, {
+        sessionId, state: nextState, sessionTurnCount: nextTurnCount,
+        ...(contextFloorExceeded ? { contextFloorExceeded: true } : {}),
+      });
+      this.persistDiffStates();
+    } else {
+      this.pendingImpersonateDraft.set(sk, true);
+      this.draftSessionIds.set(sk, sessionId);
+    }
     const usage = toProtocolUsage(result?.usage);
     if (usage) this.lastGlobalUsage = usage;
     // 本轮回复完成后把精确回复 Token（优先取 ACP 实测 outputTokens）并入助手段，重新对齐。
@@ -5299,20 +5331,12 @@ export class AcpChatEngine {
       );
     }
     this.broadcastStatus(chatKey);
+    return true;
   }
 
   /* ---------------- 提示词检视器（纯内存，绝不落盘） ---------------- */
 
-  /**
-   * 组装本轮的「↑ 发送」结构化轨迹（绝不写盘、绝不写日志）。
-   *
-   * 分段来源分三层（优先级从高到低）：
-   * 1. Diff 结果本身（systemMessage 原文）按我们自己的分区格式确定性解析；
-   * 2. 预填提示单独成 prefill_hint 段（只有开关打开时才可能非空）；
-   * 3. 原始用户正文单独成 user 段。
-   *
-   * @returns 尚未包含回复的运行期轨迹（回复在 recordPromptTrace 中补齐）。
-   */
+  /** 发送轨迹只在内存保留，直接复用投递计划。 */
   private buildPromptTrace(input: {
     nodeId: string;
     messages: readonly ChatMessage[];
@@ -5322,16 +5346,10 @@ export class AcpChatEngine {
     chatKey: string;
     sessionId: string;
     model: string;
-    /** 本轮实际插入的中性 swipe 提示（无则空串）。 */
-    swipeNotice?: string;
-    /** 本轮实际插入的中性 continue 提示（无则空串）。 */
-    continueNotice?: string;
-    /** 本轮实际插入的长对话保活分段文本（无则空串）。 */
-    keepAliveText?: string;
+    plan: PromptPlan;
   }): AcpPromptTurnTrace {
     const sessionId = input.sessionId;
     const promptText = String(input.promptText ?? '');
-    const systemMessage = String(input.diff?.systemMessage ?? '');
     // 原始酒馆 messages 的 Token 估算（与「实际发送」形成直观对照）。
     let rawStTokens = 0;
     try {
@@ -5342,49 +5360,14 @@ export class AcpChatEngine {
     // 绝对回合号：以磁盘 transcript 已记录的 USER_INPUT 条数为基准 + 1，
     // 这样「进程重启后继续同一个 ACP 会话」的回合号依然连续。
     const absoluteTurn = this.resolveAbsoluteTurnNumber(sessionId, input.nodeId);
-    const parsed = parseAcpUserInputToSegments(
-      systemMessage,
-      absoluteTurn,
-      estimatePromptTextTokens,
-    );
-    const segments: AcpPromptSegment[] = [...parsed.segments];
-    let seq = segments.length;
-    const pushSegment = (
-      role: AcpPromptSegmentRole,
-      label: string,
-      text: string,
-    ): void => {
-      const content = String(text ?? '').trim();
-      if (!content) return;
-      segments.push({
-        id: 'seg-' + String(absoluteTurn) + '-' + String(seq),
-        role,
-        label,
-        tokens: estimatePromptTextTokens(content),
-        content,
-      });
-      seq += 1;
-    };
-    // 与 composePromptText 的拼装顺序严格一致：
-    // systemMessage → swipe 提示 → continue 提示 → 用户正文 → 保活提醒 → 预填提示。
-    if (input.swipeNotice) pushSegment('notice', '提示', input.swipeNotice);
-    if (input.continueNotice) pushSegment('notice', '提示', input.continueNotice);
-    const traceUserText = String(input.lastUserInput ?? '').trim();
-    if (traceUserText && !isUserInputCoveredInContext(systemMessage.trim(), traceUserText)) {
-      pushSegment('user', 'user', input.lastUserInput);
-    }
-    // Batch 2：长对话保活分段必须如实出现在「↑ 发送」轨迹里（role 恒为 system）。
-    if (input.keepAliveText) {
-      pushSegment('system', '保活提醒', input.keepAliveText);
-    }
-    if (input.diff?.trailingAssistantPrefill) {
-      pushSegment('prefill_hint', '预填', input.diff.trailingAssistantPrefill);
-    }
+    const { segments: outbound, ...metadata } = input.plan;
+    const segments = createSentSegments(outbound, absoluteTurn, estimatePromptTextTokens);
     let sentTokens = 0;
     for (const segment of segments) sentTokens += Math.max(0, segment.tokens);
     return {
       sessionId,
       chatKey: input.chatKey,
+      ...metadata,
       turnNumber: absoluteTurn,
       mode: input.diff?.mode === 'incremental' ? 'incremental' : 'full',
       timestamp: new Date().toISOString(),
@@ -5555,7 +5538,7 @@ export class AcpChatEngine {
     this.clearPromptTrace(target);
     const previousCount = this.diffStates.size;
     for (const map of [this.lastContextUsageByChat, this.lastContextSessionIdByChat,
-      this.appliedSystemPromptByChat, this.diffStates]) {
+      this.appliedSystemPromptByChat, this.pendingImpersonateDraft, this.draftSessionIds, this.diffStates]) {
       for (const key of map.keys()) {
         if (this.splitScopeKey(key).nodeId === target) map.delete(key);
       }
@@ -6025,18 +6008,26 @@ export class AcpChatEngine {
    * 只认驱动持久化的 `lastContextUsage`；缺失时**保持原值不变**（绝不把已有
    * 的实时数值冲成 null）。
    */
-  private syncContextUsageFromSession(chatKey: string): void {
+  private syncContextUsageFromSession(
+    chatKey: string, nodeId?: string, target = this.manager, sessionId = '',
+  ): void {
     const key = normalizeAcpChatKey(chatKey);
     if (!key) return;
     let status: AcpDriverStatus | null = null;
     try {
-      status = this.readDriverStatus(key);
+      status = target.getStatus(key);
     } catch {
       status = null;
     }
     const restored = normalizeAcpContextUsage(status?.session?.lastContextUsage);
     if (!restored) return;
-    this.lastContextUsageByChat.set(this.scopeKey(key), restored);
+    const sk = this.scopeKey(key, nodeId);
+    const owner = status?.session?.sessionId?.trim();
+    if (sessionId && owner !== sessionId) return;
+    if (owner) {
+      this.lastContextUsageByChat.set(sk, restored);
+      this.lastContextSessionIdByChat.set(sk, owner);
+    }
     if (
       this.lastContextUsage &&
       this.lastContextUsage.used === restored.used &&
@@ -6055,16 +6046,17 @@ export class AcpChatEngine {
    * 防高频抖动：**仅当** `used` 或 `size` 真的变化时才更新状态并广播一次；
    * 绝不为此启动任何轮询定时器。
    */
-  private applyContextUsage(raw: unknown, sessionId = '', chatKey = ''): void {
+  private applyContextUsage(raw: unknown, sessionId = '', chatKey = '', nodeId?: string): void {
     const usage = normalizeAcpContextUsage(raw);
     if (!usage) return;
     // 记录占用快照归属的会话：体积守卫只认「同一会话」的已占用 Token。
     const owner = String(sessionId ?? '').trim();
     const ownerChat = normalizeAcpChatKey(chatKey) || normalizeAcpChatKey(this.activeChatKey);
     if (ownerChat) {
-      const sk = this.scopeKey(ownerChat);
+      const sk = this.scopeKey(ownerChat, nodeId);
       this.lastContextUsageByChat.set(sk, usage);
       if (owner) this.lastContextSessionIdByChat.set(sk, owner);
+      else this.lastContextSessionIdByChat.delete(sk);
     }
     const previous = this.lastContextUsage;
     const nextBreakdown = alignContextBreakdown(this.lastPromptComposition, usage);
@@ -6097,6 +6089,7 @@ export class AcpChatEngine {
    * - `elapsedMs` 驱动未回填时用本层测量的回合总耗时回落。
    */
   private appendUsageLedger(input: {
+    nodeId?: string;
     chatKey: string;
     result: AcpPromptResult;
     modelId: string;
@@ -6135,13 +6128,13 @@ export class AcpChatEngine {
       return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : null;
     };
     const identity = splitChatIdentity(input.chatKey);
-    const contextUsage =
-      normalizeAcpContextUsage(result.contextUsage) ?? this.lastContextUsage;
     const sessionId =
       String(result.sessionId ?? '').trim() ||
       String(input.sessionId ?? '').trim();
     try {
-      const activeNodeId = this.resolveActiveNodeId();
+      const activeNodeId = String(input.nodeId ?? '').trim() || this.resolveActiveNodeId();
+      const contextUsage = normalizeAcpContextUsage(result.contextUsage)
+        ?? this.resolveContextUsageForChat(input.chatKey, activeNodeId, sessionId);
       const activeNodeName = this.resolveActiveNodeName(activeNodeId);
       ledger.append({
         ts: Date.now(),

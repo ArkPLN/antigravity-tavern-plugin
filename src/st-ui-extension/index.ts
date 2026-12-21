@@ -38,7 +38,8 @@ import {
 import { AuxPaneBridge } from './aux-pane-bridge.js';
 // 分支 A（ACP 模式）的完全独立前端：同一处静态引入只服务于 boot() 首跳调用的
 // bootAcpMode + resolveBootEngineMode，绝不把 ACP 逻辑混进安全模式的执行链路。
-import { bootAcpMode, mountServerPluginMissingNotice, probeServerPluginNotMounted, resolveBootEngineMode } from './acp-bootstrap.js';
+import { sanitizePromptSourceHints } from '../shared/protocol.js';
+import { isAllowedMainChatSettingsPayload, bootAcpMode, mountServerPluginMissingNotice, probeServerPluginNotMounted, resolveBootEngineMode } from './acp-bootstrap.js';
 import {
   createConsoleModal,
   type ConsoleModalClient,
@@ -61,6 +62,7 @@ import {
   readBridgeSettings,
   restoreUserConnectionProfile,
   type BridgeBinding,
+  preserveBridgeMessageRoles,
 } from './settings-binder.js';
 import {
   beginProgrammaticSend,
@@ -112,6 +114,7 @@ import {
 import { prewarmUserscriptSettingsBridge } from './userscript-bridge-prewarm.js';
 import {
   collectActivePresetSnapshot,
+  collectPromptSourceHints,
   trimPresetSnapshotForTrace,
 } from './preset-snapshot.js';
 import {
@@ -174,6 +177,7 @@ interface SillyTavernContext {
   /** ST 官方当前聊天重载入口（跨面板同步用）。 */
   reloadCurrentChat?: () => Promise<void>;
   chatCompletionSettings?: Record<string, any>;
+  substituteParams?: (text: string) => string;
   /** ST 官方带防抖的落盘入口（`flush()` 可立即落盘，Step 14-Fix2）。 */
   saveSettingsDebounced?: (() => void) & { flush?: () => unknown };
   /** ST 官方生成入口（v1.19.0 `st-context.js` 导出 `generate: Generate`）。 */
@@ -1696,6 +1700,11 @@ function sanitizeTraceDetail(
   const safe: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(detail)) {
     if (TRACE_BLOCKED_KEY.test(key) || value === undefined) continue;
+    if (key === 'promptSourceHints') {
+      const hints = sanitizePromptSourceHints(value);
+      if (hints) safe[key] = hints;
+      continue;
+    }
     if (key === 'presetSnapshot') {
       const snapshot = sanitizePresetSnapshotForTrace(value);
       if (snapshot) safe[key] = snapshot;
@@ -3639,11 +3648,23 @@ function bindGenerationEvents(context: SillyTavernContext): void {
   }
 
   if (settingsReady) {
-    source.on(settingsReady, () => {
+    source.on(settingsReady, (generateData) => {
+      if (lastBinding) preserveBridgeMessageRoles(generateData, { activeUrl: lastBinding.bridgeV1Url });
       // Step 16：发送前召回与 Prompt 拼装已全部完成、即将发出 HTTP 请求，
       // 准备期必须在此立即收口，恢复对人物卡动作草稿的正常捕获。
       endTurnPromptPreparation();
-      traceActive('chat_completion_settings_ready');
+      const stage = 'chat_completion_settings_ready';
+      if (!activeTurnToken || !lastBinding ||
+          !isAllowedMainChatSettingsPayload(generateData, { activeUrl: lastBinding.bridgeV1Url })) {
+        traceActive(stage);
+        return;
+      }
+      const current = getContext() ?? context;
+      const promptSourceHints = collectPromptSourceHints(current, generateData, {
+        intent: generateData.type?.trim().toLowerCase(),
+        substituteParams: text => current.substituteParams?.(text) ?? text,
+      });
+      traceActive(stage, promptSourceHints ? { promptSourceHints } : undefined);
     });
   }
 
@@ -3833,7 +3854,7 @@ interface ChatTruncateResult {
  */
 async function truncateChatToLength(
   targetLength: number,
-  options: { allowEmpty?: boolean } = {},
+  options: { allowEmpty?: boolean; expectedChatKey?: string } = {},
 ): Promise<ChatTruncateResult> {
   const result: ChatTruncateResult = { removed: 0, before: 0, after: 0 };
   if (!Number.isFinite(targetLength) || targetLength < 0) return result;
@@ -3843,6 +3864,14 @@ async function truncateChatToLength(
   // 只在真实打开的聊天上截断，欢迎页 / 空面板绝不处理。
   if (!hasOpenChat(context) || !currentChatId(context)) return result;
 
+  const expectedChatKey = String(options?.expectedChatKey ?? '').trim();
+  const currentChatKey = expectedChatKey ? readCurrentChatIdentity().chatKey : '';
+  if (expectedChatKey && (!currentChatKey || currentChatKey !== expectedChatKey)) {
+    result.before = context.chat.length;
+    result.after = context.chat.length;
+    return result;
+  }
+
   const chat = context.chat;
   // 0 长度保护：默认拒绝清空整条聊天（内部真实清空必须显式 `allowEmpty`）。
   if (Math.trunc(targetLength) === 0 && options?.allowEmpty !== true) {
@@ -3851,7 +3880,10 @@ async function truncateChatToLength(
     return result;
   }
 
-  const plan = planRawChatTruncation(chat.length, targetLength, options);
+  const plan = planRawChatTruncation(chat.length, targetLength, {
+    ...options,
+    ...(expectedChatKey ? { expectedChatKey, currentChatKey } : {}),
+  });
   result.before = plan.before;
   result.after = plan.after;
   if (!plan.shouldTruncate) return result;
@@ -3909,12 +3941,26 @@ async function applyRollbackToChatLength(
   const raw = Number(payload?.rollbackToChatLength);
   if (!Number.isFinite(raw) || raw < 0) return false;
 
+  const expectedChatKey = String(payload?.expectedChatKey ?? '').trim();
+  const currentChatKey = readCurrentChatIdentity().chatKey;
+  if (expectedChatKey && (!currentChatKey || currentChatKey !== expectedChatKey)) {
+    sendTrace('rollback_skipped_chat_mismatch', {
+      target: Math.trunc(raw),
+      expectedChatKey,
+      currentChatKey,
+    });
+    return false;
+  }
+
   const target = Math.trunc(raw);
   sendTrace('rollback_start', {
     target,
     poppedLayers: Number(payload?.poppedLayers) || 0,
   });
-  const result = await truncateChatToLength(target);
+  const result = await truncateChatToLength(
+    target,
+    expectedChatKey ? { expectedChatKey } : {},
+  );
   if (result.removed > 0) {
     sendTrace('rollback_applied', {
       before: result.before,
@@ -4856,6 +4902,34 @@ interface ReconcileOutcome {
  */
 interface ReconcileAssistantMessageOptions {
   pendingRecovery?: boolean;
+  targetMessageIndex?: number;
+  targetSwipeIndex?: number;
+}
+
+function captureReconcileTarget(): {
+  chatKey: string;
+  targetMessageIndex?: number;
+  targetSwipeIndex?: number;
+} {
+  const chatKey = readCurrentChatIdentity().chatKey;
+  const context = getContext();
+  const chat = Array.isArray(context?.chat) ? context!.chat! : [];
+  for (let index = chat.length - 1; index >= 0; index -= 1) {
+    const message = chat[index];
+    if (!message || message.is_system === true) continue;
+    if (message.is_user !== true) {
+      const rawSwipe = Number(message.swipe_id);
+      const swipeIndex =
+        Number.isFinite(rawSwipe) && rawSwipe >= 0 ? Math.trunc(rawSwipe) : undefined;
+      return {
+        chatKey,
+        targetMessageIndex: index,
+        ...(swipeIndex !== undefined ? { targetSwipeIndex: swipeIndex } : {}),
+      };
+    }
+    break;
+  }
+  return { chatKey };
 }
 
 async function reconcileAssistantMessage(
@@ -4864,10 +4938,22 @@ async function reconcileAssistantMessage(
 ): Promise<ReconcileOutcome> {
   const context = getContext();
   if (!context) return { action: 'noop' };
+  const target =
+    options.targetMessageIndex !== undefined || options.targetSwipeIndex !== undefined
+      ? {
+          ...(options.targetMessageIndex !== undefined
+            ? { messageIndex: options.targetMessageIndex }
+            : {}),
+          ...(options.targetSwipeIndex !== undefined
+            ? { swipeIndex: options.targetSwipeIndex }
+            : {}),
+        }
+      : undefined;
   const result = await reconcileAssistantMessageInContext(
     context,
     reply,
     currentCharacterName(context),
+    target,
   );
   const action: ReconcileOutcome['action'] =
     result.action === 'updated'
@@ -4887,48 +4973,123 @@ async function reconcileAssistantMessage(
 /**
  * 延迟对账 + 写回确认（阶段 ②）。
  *
- * 无论对账结果是 `noop` / `updated` / `appended`，都必须回传 ACK 与真实
- * chat 长度：`noop` 同样意味着「正文已经存在」，Bridge 必须停止重复补推。
+ * P0-3：调度瞬间锁定 `conversationId`、`chatKey`、`turnToken`、
+ * 目标助手楼层下标与目标草稿下标。1.5s 回调执行前重新核验身份：
+ * - 若当前聊天已切换（`chatKey` 不一致），绝不写入新聊天、绝不发送 ACK；
+ * - 若用户已切回同一楼层的历史草稿，绝不覆写用户当前选中的旧草稿。
  */
 function scheduleReconcile(
   reply: string,
   conversationId: string,
   attempt = 0,
-  options: { turnToken?: string; pendingRecovery?: boolean } = {},
+  options: {
+    turnToken?: string;
+    pendingRecovery?: boolean;
+    chatKey?: string;
+    targetMessageIndex?: number;
+    targetSwipeIndex?: number;
+  } = {},
 ): void {
+  const captured =
+    attempt === 0 && options.chatKey === undefined
+      ? captureReconcileTarget()
+      : {
+          chatKey: options.chatKey ?? '',
+          targetMessageIndex: options.targetMessageIndex,
+          targetSwipeIndex: options.targetSwipeIndex,
+        };
+  const boundOptions = {
+    ...options,
+    chatKey: captured.chatKey,
+    ...(captured.targetMessageIndex !== undefined
+      ? { targetMessageIndex: captured.targetMessageIndex }
+      : {}),
+    ...(captured.targetSwipeIndex !== undefined
+      ? { targetSwipeIndex: captured.targetSwipeIndex }
+      : {}),
+  };
+
   window.setTimeout(() => {
     if (generating && attempt < 10) {
-      scheduleReconcile(reply, conversationId, attempt + 1, options);
+      scheduleReconcile(reply, conversationId, attempt + 1, boundOptions);
       return;
     }
     void (async () => {
+      // P0-3：1.5s 延迟回调终验聊天身份；若已切聊，放弃写回且绝不确认原聊天的待回写标记。
+      if (boundOptions.chatKey) {
+        const liveChatKey = readCurrentChatIdentity().chatKey;
+        if (!liveChatKey || liveChatKey !== boundOptions.chatKey) {
+          sendTrace('reconcile_skipped_chat_mismatch', {
+            conversationId,
+            expectedChatKey: boundOptions.chatKey,
+            currentChatKey: liveChatKey,
+          });
+          return;
+        }
+      }
       let outcome: ReconcileOutcome = { action: 'noop' };
       try {
-        // 把恢复语义透传下去：`pendingRecovery` 补写绝不误弹黄色警告。
+        // 把恢复语义与目标楼层/草稿身份透传下去。
         outcome = await reconcileAssistantMessage(reply, {
-          pendingRecovery: options.pendingRecovery === true,
+          pendingRecovery: boundOptions.pendingRecovery === true,
+          ...(boundOptions.targetMessageIndex !== undefined
+            ? { targetMessageIndex: boundOptions.targetMessageIndex }
+            : {}),
+          ...(boundOptions.targetSwipeIndex !== undefined
+            ? { targetSwipeIndex: boundOptions.targetSwipeIndex }
+            : {}),
         });
       } finally {
+        // 再次确认未被切换走，防止异步保存期间切聊导致误上报/误清空。
+        const liveChatKeyAfter = readCurrentChatIdentity().chatKey;
+        if (boundOptions.chatKey && liveChatKeyAfter !== boundOptions.chatKey) {
+          sendTrace('reconcile_ack_skipped_chat_mismatch', {
+            conversationId,
+            expectedChatKey: boundOptions.chatKey,
+            currentChatKey: liveChatKeyAfter,
+          });
+          return;
+        }
         // Step 11.6：正文对账/落盘完成后，上报真实原始 chat 长度，
         // 让 Bridge 回填顶层的 `stChatLengthAfter`（含 1-to-N 插件楼层）。
         const liveContext = getContext();
-        const chatLengthAfter = Array.isArray(liveContext?.chat)
-          ? liveContext!.chat!.length
-          : 0;
+        const liveChat = Array.isArray(liveContext?.chat) ? liveContext!.chat! : [];
+        // P0-3：若因目标楼层已被新回合推进/错位而返回 noop，禁止上报完成长度与 ACK。
+        if (
+          outcome.action === 'noop' &&
+          typeof boundOptions.targetMessageIndex === 'number' &&
+          Number.isFinite(boundOptions.targetMessageIndex)
+        ) {
+          let liveLastNonSystemIndex = -1;
+          for (let i = liveChat.length - 1; i >= 0; i--) {
+            const msg = liveChat[i];
+            if (!msg || msg.is_system === true) continue;
+            liveLastNonSystemIndex = i;
+            break;
+          }
+          if (liveLastNonSystemIndex !== Math.trunc(boundOptions.targetMessageIndex)) {
+            return;
+          }
+        }
+        const chatLengthAfter = liveChat.length;
         await sendTraceAwait(
           'turn_completed_chat_length',
-          { chatLengthAfter, conversationId },
+          {
+            chatLengthAfter,
+            conversationId,
+            ...(boundOptions.turnToken ? { turnToken: boundOptions.turnToken } : {}),
+          },
           '',
         );
         // 阶段 ②：显式写回确认，Bridge 立刻清除回复暂存，避免重连重复补推。
         void client.sendWritebackAck({
           conversationId,
-          ...(options.turnToken ? { turnToken: options.turnToken } : {}),
+          ...(boundOptions.turnToken ? { turnToken: boundOptions.turnToken } : {}),
           chatLengthAfter,
           clientId,
         });
       }
-      if (options.pendingRecovery === true && outcome.action !== 'noop') {
+      if (boundOptions.pendingRecovery === true && outcome.action !== 'noop') {
         // 首轮跨页交接 / 断联恢复：补写成功只给温和的绿色提示，绝不惊吓用户。
         toast('success', '已自动补回断联期间完成的 AGY 回复并保存。');
         sendTrace('pending_recovery_synced', { action: outcome.action });

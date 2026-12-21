@@ -10,7 +10,136 @@
  * 服务端只需比对相邻回合的摘要，即可无感感知用户停用 / 修改 / 切换预设，
  * 全程不需要触碰酒馆设置，也不会产生任何设置篡改风险。
  */
-import type { PresetEntrySummary, PresetSnapshot } from '../shared/protocol.js';
+import { digestText, sanitizePromptSourceHints } from '../shared/exact-digest.js';
+import type {
+  PresetEntrySummary, PresetSnapshot, PresetDialogueHint, PromptSourceHints,
+} from '../shared/protocol.js';
+
+/** 仅在已授权的主聊 settings-ready 现场调用，原文仅用于本地匹配与摘要。 */
+export function collectPromptSourceHints(
+  context: unknown,
+  generateData: Record<string, unknown> | undefined,
+  options: { intent?: string; substituteParams?: (text: string) => string } = {},
+): PromptSourceHints | undefined {
+  try {
+    const ctx = asPlainObject(context);
+    if (!ctx) return;
+    const settings = asPlainObject(ctx.chatCompletionSettings) ?? asPlainObject(ctx.oai_settings);
+    const messages = Array.isArray(generateData?.messages) ? generateData.messages : undefined;
+    const hints: PromptSourceHints = { version: 1 };
+    if (messages) hints.messageCount = messages.length;
+    const expand = (value: unknown): string =>
+      typeof value === 'string' && value.trim() ? (options.substituteParams?.(value) ?? value) : '';
+    const prompts = new Map<string, Record<string, any>>();
+    for (const prompt of Array.isArray(settings?.prompts) ? settings.prompts : []) {
+      const id = safeString(prompt?.identifier);
+      if (id && !prompts.has(id)) prompts.set(id, prompt);
+    }
+    const order = selectOrderItems(
+      Array.isArray(settings?.prompt_order) ? settings.prompt_order : [], parseCharacterId(ctx.characterId),
+    );
+    const active = (order.length ? order : [...prompts.values()]).filter(item => item.enabled === true);
+    const history = active.findIndex(item => item.identifier === 'chatHistory');
+    // 只在本次采集内按角色索引原文，避免每个预设条目都重扫整段历史。
+    const observed = { user: new Map<string, number>(), assistant: new Map<string, number>() };
+    messages?.forEach((message, index) => {
+      const role = message?.role;
+      if ((role === 'user' || role === 'assistant') && typeof message.content === 'string') {
+        const lookup = role === 'user' ? observed.user : observed.assistant;
+        const text = message.content.trim();
+        if (!lookup.has(text)) lookup.set(text, index);
+      }
+    });
+    const presets: PresetDialogueHint[] = [];
+    const groups = new Map<string, { role: PresetDialogueHint['role']; depth: number; parts: string[] }>();
+    function record(text: string, role: PresetDialogueHint['role'], depth?: number, merged = false) {
+      const placement = depth === undefined ? 'prefix' : 'in_chat';
+      const index = observed[role].get(text.trim()) ?? -1;
+      if (merged && index < 0) return;
+      presets.push({
+        role, placement, ...digestText(text),
+        ...(depth === undefined ? {} : { depth }),
+        ...(index < 0 ? {} : { observedMessageIndex: index }),
+      });
+    }
+    const seenIds = new Set<string>();
+    for (const [i, item] of active.entries()) {
+      const id = safeString(item.identifier);
+      if (!id || seenIds.has(id)) continue;
+      seenIds.add(id);
+      const prompt = prompts.get(id);
+      if (!prompt || isSystemMarker(prompt, id)) continue;
+      const role = prompt.role;
+      if (role !== 'user' && role !== 'assistant') continue;
+      const inChat = Number(prompt.injection_position) === 1;
+      if (!inChat && i >= history) continue;
+      const text = expand(prompt.content);
+      if (!text.trim()) continue;
+      if (!inChat) {
+        record(text, role);
+        continue;
+      }
+      const depth = Number(prompt.injection_depth ?? 0);
+      if (!Number.isSafeInteger(depth) || depth < 0) continue;
+      record(text, role, depth);
+      const key = role + depth;
+      const group = groups.get(key) ?? { role, depth, parts: [] as string[] };
+      group.parts.push(text);
+      groups.set(key, group);
+    }
+    const singleCount = presets.length;
+    for (const { role, depth, parts } of groups.values()) {
+      if (parts.length > 1) record(parts.join('\n'), role, depth, true);
+    }
+    // 仅在超出传输限额时优先保留已观测的合并摘要。
+    if (presets.length) hints.presetDialogueHints = presets.length > 64
+      ? presets.slice(singleCount).concat(presets.slice(0, singleCount)) : presets;
+
+    const intent = options.intent ?? generateData?.type;
+    if (Array.isArray(ctx.chat)) {
+      const recent: Array<{ chatIndex: number; role: 'user' | 'assistant'; text: string }> = [];
+      let rawChatLength = 0;
+      for (let chatIndex = ctx.chat.length - 1; chatIndex >= 0; chatIndex--) {
+        const msg = ctx.chat[chatIndex];
+        if (!msg || msg.is_system === true) continue;
+        const text = String(msg.mes ?? '');
+        if (!text.trim()) continue;
+        rawChatLength++;
+        if (recent.length < 64) recent.push({ chatIndex, role: msg.is_user === true ? 'user' : 'assistant', text });
+      }
+      const recentDigests = recent.reverse().map(({ chatIndex, role, text }) =>
+        ({ chatIndex, role, ...digestText(text) }));
+      hints.rawChatWindowHint = { rawChatLength, recentDigests };
+      if (intent !== 'impersonate' && intent !== 'continue') {
+        const last = recentDigests.at(-1);
+        const retry = intent === 'swipe' || intent === 'regenerate';
+        const replacing = retry && last?.role === 'assistant' && last.chatIndex === ctx.chat.length - 1;
+        const candidate = replacing ? recentDigests.at(-2) : last;
+        if (candidate?.role === 'user' && candidate.chatIndex === ctx.chat.length - (replacing ? 2 : 1)) {
+          const { exactDigest, trimmedDigest, length } = candidate;
+          hints.rawCurrentUserHint = { exactDigest, trimmedDigest, length };
+        }
+      }
+    }
+    if (intent === 'impersonate') {
+      const text = expand(settings?.impersonation_prompt ?? ctx.oai_settings?.impersonation_prompt
+        ?? ctx.impersonation_prompt ?? generateData?.impersonation_prompt);
+      if (text.trim()) {
+        const tail = messages?.at(-1);
+        const content = typeof tail?.content === 'string' ? tail.content.trim() : '';
+        hints.impersonateHint = digestText(text);
+        if (messages && (tail?.role === 'system' || tail?.role === 'user')
+          && (content === text.trim() || (tail.role === 'system' && content.endsWith('\n' + text.trim())))) {
+          hints.impersonateHint.observedMessageIndex = messages.length - 1;
+          hints.impersonateHint.observedRole = tail.role;
+        }
+      }
+    }
+    return Object.keys(hints).length > 1 ? sanitizePromptSourceHints(hints) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 /** FNV-1a 32 位质数（FNV prime）。 */
 const FNV_PRIME = 0x01000193;
@@ -107,7 +236,7 @@ export function hashPresetContent(content: string): string {
  *
  * 浏览器与 Node 结果一致，且对代理对（emoji 等）按 4 字节计。
  */
-function utf8ByteLength(text: string): number {
+export function utf8ByteLength(text: string): number {
   let bytes = 0;
   for (let index = 0; index < text.length; index += 1) {
     const code = text.charCodeAt(index);

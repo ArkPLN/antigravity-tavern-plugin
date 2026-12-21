@@ -13,7 +13,283 @@
  * - **绝不拼装插件自造的人设/输出规则**：酒馆预设本身已含 Main Prompt、
  *   Post-History Instructions 与叙事人称要求，插件只负责原样搬运原生上下文。
  */
-import type { ChatMessage } from '../shared/protocol.js';
+import { digestText, sanitizePromptSourceHints } from '../shared/exact-digest.js';
+import type { ChatMessage, PromptSourceHints } from '../shared/protocol.js';
+
+export interface PrepareTurnOptions extends ParsePromptMessagesOptions {
+  intent?: 'normal' | 'swipe' | 'regenerate' | 'continue' | 'impersonate';
+  promptSourceHints?: PromptSourceHints;
+  lastUserInputOverride?: string;
+}
+
+export interface PreparedTurn {
+  intent: NonNullable<PrepareTurnOptions['intent']>;
+  currentInput: string;
+  parsed: ParsedPromptMessages;
+  tailBeforeInput: string[];
+  tailAfterInput: string[];
+  impersonateInstruction?: string;
+  impersonateSource?: 'native_system' | 'native_user';
+  fixedPrefixLength: number;
+  /** 有来源提示时保留转义前的发送正文，用于与原始聊天摘要核对。 */
+  rawCurrentInput?: string;
+  rawSourceUserHint?: PromptSourceHints['rawCurrentUserHint'];
+  rawCurrentUserHint?: PromptSourceHints['rawCurrentUserHint'];
+  rawChatWindowHint?: PromptSourceHints['rawChatWindowHint'];
+  hasVerifiedHints: boolean;
+}
+
+type Digest = ReturnType<typeof digestText>;
+
+function matchesSource(actual: Digest, expected: Digest): boolean {
+  return (actual.length === expected.length && actual.exactDigest === expected.exactDigest)
+    || actual.trimmedDigest === expected.trimmedDigest;
+}
+
+/** 只改写本轮的数组副本。合并块只能在换行边界拆开，不能按任意子串删除。 */
+function separateInstruction(messages: ChatMessage[], hint: Digest):
+  Pick<PreparedTurn, 'impersonateInstruction' | 'impersonateSource'> {
+  const last = messages.at(-1);
+  if (!last || (last.role !== 'system' && last.role !== 'user')) return {};
+  const text = contentToText(last.content);
+  if (!text.trim()) return {};
+  if (matchesSource(digestText(text), hint)) {
+    messages.pop();
+    return {
+      impersonateInstruction: text,
+      impersonateSource: last.role === 'system' ? 'native_system' : 'native_user',
+    };
+  }
+  if (last.role !== 'system') return {};
+  // 精确长度可直接定位多行指令。外层空白变化时，再检查尾部行/段落。
+  const end = text.trimEnd().length;
+  const starts = new Set([
+    text.length - hint.length, end - hint.length,
+    text.lastIndexOf('\n\n', end - 1) + 2,
+    text.lastIndexOf('\n', end - 1) + 1,
+  ]);
+  for (const start of starts) {
+    if (start <= 0 || text[start - 1] !== '\n') continue;
+    const suffix = text.slice(start);
+    if (!suffix.trim() || !matchesSource(digestText(suffix), hint)) continue;
+    messages[messages.length - 1] = { ...last, content: text.slice(0, start).replace(/(?:\r?\n){1,2}$/, '') };
+    return { impersonateInstruction: suffix, impersonateSource: 'native_system' };
+  }
+  return {};
+}
+
+/**
+ * 所有摘要均基于 contentToText 原文，早于 cleanupMessageContent 的 trim 和
+ * escapeTavernTags。保留 CRLF、内部空白和标签，仅另行允许首尾 trim 匹配。
+ */
+export function prepareTurn(messages: readonly ChatMessage[], options: PrepareTurnOptions = {}): PreparedTurn {
+  const intent = options.intent ?? (options.isContinue ? 'continue' : 'normal');
+  const hints = sanitizePromptSourceHints(options.promptSourceHints);
+  const source = messages.slice();
+  const instruction = intent === 'impersonate' && hints?.impersonateHint
+    ? separateInstruction(source, hints.impersonateHint) : {};
+  const presets = hints?.presetDialogueHints ?? [];
+  const tails = presets.filter(h => h.placement === 'in_chat' && h.role === 'user');
+  const removed = new Set<number>();
+  const usedAfterTrailing = new Set<number>();
+  const usedBeforeTrailing = new Set<number>();
+  const rawMatchIndices: number[] = [];
+  const observedTails = new Set<number>();
+  let hasDepthZero = false;
+  let hasDepth = false;
+  let currentIndex = -1;
+  let canSkipPrefill = options.compatAssistantPrefill && intent !== 'continue' && intent !== 'impersonate';
+  let canSkipTrailingAssistant = tails.length > 0 && (intent === 'continue' || intent === 'impersonate');
+  let pastTrailingAssistant = false;
+  const recentRaw = hints?.rawChatWindowHint?.recentDigests;
+  // continue/impersonate 无 rawCurrentUserHint，用完整末尾 raw 窗口的 user 摘要防止误吞仅存的真实玩家楼层。
+  const latestRawUser = (intent === 'continue' || intent === 'impersonate') && recentRaw?.length
+    ? [...recentRaw].reverse().find(r => r.role === 'user') : undefined;
+  const markConsumedWithComponents = (used: Set<number>, idx: number, text: string) => {
+    used.add(idx);
+    const lines = text.split('\n').filter(line => line.trim());
+    if (lines.length < 2) return;
+    const componentIdxs: number[] = [];
+    for (const line of lines) {
+      const ld = digestText(line);
+      const ci = tails.findIndex((h, k) => k !== idx && !used.has(k) && !componentIdxs.includes(k) &&
+        (h.depth === tails[idx]!.depth) && matchesSource(ld, h));
+      if (ci < 0) return;
+      componentIdxs.push(ci);
+    }
+    for (const ci of componentIdxs) used.add(ci);
+  };
+  const componentsAlreadyConsumed = (used: Set<number>, idx: number, text: string) => {
+    const lines = text.split('\n').filter(line => line.trim());
+    if (lines.length < 2) return false;
+    const depth = tails[idx]!.depth;
+    // 若该文本是多条同深条目的合并版，且其中任意组成条目已在当前区段被单独剥离，则不能再吞掉同文合并消息。
+    return lines.every(line => {
+      const ld = digestText(line);
+      return tails.some((h, k) => k !== idx && h.depth === depth && matchesSource(ld, h));
+    }) && lines.some(line => {
+      const ld = digestText(line);
+      return tails.some((h, k) => k !== idx && used.has(k) && h.depth === depth && matchesSource(ld, h));
+    });
+  };
+  const countMatchesBefore = (limit: number, digest: Digest) => {
+    let count = 0;
+    for (let k = 0; k < limit; k++) {
+      const msg = source[k];
+      if (msg?.role === 'user' && matchesSource(digestText(contentToText(msg.content)), digest)) count++;
+    }
+    return count;
+  };
+  for (let i = source.length - 1; i >= 0; i--) {
+    const message = source[i];
+    if (!message || message.role === 'system' || message.role === 'tool') continue;
+    if (message.role === 'assistant') {
+      if (canSkipPrefill) {
+        // 预填在解析时才剥离，只允许跳过末尾一条 assistant。
+        canSkipPrefill = false;
+        continue;
+      }
+      if (canSkipTrailingAssistant) {
+        // continue/impersonate 末尾是上一轮助手回复，允许越过它检查紧邻其前的 @depth=1 预设收底。
+        canSkipTrailingAssistant = false;
+        pastTrailingAssistant = true;
+        continue;
+      }
+      break;
+    }
+    if (message.role !== 'user') continue;
+    canSkipPrefill = false;
+    if (tails.length) {
+      const text = contentToText(message.content);
+      const actual = digestText(text);
+      const isRaw = hints?.rawCurrentUserHint && matchesSource(actual, hints.rawCurrentUserHint);
+      const eligibleIdx = (h: typeof tails[number]) =>
+        !pastTrailingAssistant || h.depth === 1 || h.depth === undefined;
+      const matching = text.trim() ? tails.filter(h => eligibleIdx(h) && matchesSource(actual, h)) : [];
+      if (isRaw) {
+        rawMatchIndices.push(i);
+        if (matching.some(h => h.depth === 0)) hasDepthZero = true;
+        if (matching.some(h => h.depth !== undefined)) hasDepth = true;
+        if (matching.some(h => h.observedMessageIndex === i)) observedTails.add(i);
+      }
+      const used = pastTrailingAssistant ? usedAfterTrailing : usedBeforeTrailing;
+      const trackUsage = intent === 'continue' || intent === 'impersonate';
+      if (matching.length) {
+        if (trackUsage) {
+          const slotIdx = tails.findIndex((h, idx) =>
+            eligibleIdx(h) && !used.has(idx) && matchesSource(actual, h) && !componentsAlreadyConsumed(used, idx, text));
+          if (slotIdx >= 0) {
+            // 若 raw 窗口证实最后一条真实玩家消息就是这段文本且前面已无副本，则保留该玩家消息。
+            if (pastTrailingAssistant && latestRawUser && matchesSource(actual, latestRawUser) &&
+                countMatchesBefore(i, actual) === 0) {
+              break;
+            }
+            markConsumedWithComponents(used, slotIdx, text);
+            removed.add(i);
+            continue;
+          }
+          if (pastTrailingAssistant) break;
+        } else {
+          removed.add(i);
+          continue;
+        }
+      }
+      if (!isRaw && text.includes('\n')) {
+        const lines = text.split('\n').filter(line => line.trim());
+        if (lines.length >= 2) {
+          if (trackUsage) {
+            const claimed = new Set<number>();
+            let allMatched = true;
+            for (const line of lines) {
+              const digest = digestText(line);
+              const li = tails.findIndex((h, idx) =>
+                eligibleIdx(h) && !used.has(idx) && !claimed.has(idx) && matchesSource(digest, h));
+              if (li < 0) {
+                allMatched = false;
+                break;
+              }
+              claimed.add(li);
+            }
+            if (allMatched && !(pastTrailingAssistant && latestRawUser && matchesSource(actual, latestRawUser) &&
+                countMatchesBefore(i, actual) === 0)) {
+              for (const li of claimed) used.add(li);
+              removed.add(i);
+              continue;
+            }
+          } else if (lines.every(line => {
+            const digest = digestText(line);
+            return tails.some(h => matchesSource(digest, h));
+          })) {
+            removed.add(i);
+            continue;
+          }
+        }
+      }
+    }
+    canSkipTrailingAssistant = false;
+    if (pastTrailingAssistant) break;
+    if (intent !== 'impersonate' && currentIndex < 0) currentIndex = i;
+    if (!tails.length) break;
+  }
+  // 逆序收集。同文的 depth=0 占用末个槽位，其他深度的注入均早于玩家输入。
+  if (rawMatchIndices.length) {
+    const player = rawMatchIndices.find(i => !removed.has(i))
+      ?? (hasDepthZero ? rawMatchIndices[1] : !hasDepth
+        ? rawMatchIndices.find(i => !observedTails.has(i)) : undefined)
+      ?? rawMatchIndices[0]!;
+    removed.delete(player);
+    if (intent !== 'impersonate') currentIndex = player;
+  }
+  // 没有分离出收底时沿用 extractLastUserInput 的回溯语义。已验证收底
+  // 占满尾区时不能越过历史 assistant，把上一轮用户误当本轮输入。
+  if (currentIndex < 0 && !removed.size && intent !== 'continue' && intent !== 'impersonate') {
+    for (let i = source.length - 1; i >= 0; i--) {
+      if (source[i]?.role === 'user') {
+        currentIndex = i;
+        break;
+      }
+    }
+  }
+
+  const tailBeforeInput: string[] = [];
+  const tailAfterInput: string[] = [];
+  const filtered = source.filter((message, i) => {
+    if (!removed.has(i)) return true;
+    const bucket = currentIndex >= 0 && i > currentIndex ? tailAfterInput : tailBeforeInput;
+    bucket.push(contentToText(message.content));
+    return false;
+  });
+  const currentInput = options.lastUserInputOverride ?? (currentIndex < 0 ? '' :
+    contentToText(source[currentIndex]!.content).trim());
+  const parsed = parsePromptMessages(filtered, currentInput, {
+    ...options, isContinue: intent === 'continue' || intent === 'impersonate' || options.isContinue,
+  });
+
+  // parse 只会从对话尾部去重/剥离预填，按解析后的长度约束原文前缀。
+  const prefix = presets.filter(h => h.placement === 'prefix');
+  let fixedPrefixLength = 0;
+  for (const message of filtered) {
+    const hint = prefix[fixedPrefixLength];
+    const dialogue = parsed.dialogueMessages[fixedPrefixLength];
+    if (!hint || !dialogue) break;
+    if (!message || message.role === 'system' || message.role === 'tool') continue;
+    const text = contentToText(message.content);
+    if (!text.trim()) continue;
+    if (message.role !== hint.role || dialogue.role !== hint.role || !matchesSource(digestText(text), hint)) break;
+    fixedPrefixLength++;
+  }
+  const raw = hints?.rawCurrentUserHint;
+  const rawCurrentInput = currentIndex >= 0 ? contentToText(source[currentIndex]!.content).trim() : '';
+  const inputMatchesRaw = raw && matchesSource(digestText(rawCurrentInput), raw);
+  return {
+    intent, currentInput, parsed, tailBeforeInput, tailAfterInput, ...instruction, fixedPrefixLength,
+    ...(raw ? { rawSourceUserHint: raw } : {}),
+    ...(raw && rawCurrentInput ? { rawCurrentInput } : {}),
+    ...(raw && rawCurrentInput && !inputMatchesRaw ? { rawCurrentUserHint: raw } : {}),
+    ...(hints?.rawChatWindowHint ? { rawChatWindowHint: hints.rawChatWindowHint } : {}),
+    hasVerifiedHints: fixedPrefixLength > 0 || removed.size > 0 || !!instruction.impersonateSource,
+  };
+}
 
 /** 需要转义的 XML 分区标签名（含历史标签，防止旧内容残留破坏分区闭合）。 */
 const SECTION_TAGS = [
@@ -64,6 +340,8 @@ export interface ParsedPromptMessages {
   dialogueMessages: PromptDialogueMessage[];
   /** 穿插在历史中或末尾的 system / tool 注释区块，已按语义段落拆分。 */
   inlineSystemBlocks: string[];
+  /** 仅保留本轮尾部容器，避免把历史中的同名标签当作输入。 */
+  tailSystemBlocks?: string[];
   /** 是否剥离了与 `lastUserInput` 重复的末尾 user 消息。 */
   hadDuplicateTailUser: boolean;
   /** 被剥离的末尾 user 消息正文（酒馆实际写入聊天的那一条，已转义标签）。 */
@@ -390,7 +668,10 @@ export function isUserInputCoveredInContext(
   contextText: string,
   userInput: string,
 ): boolean {
-  const rawContext = typeof contextText === 'string' ? contextText : '';
+  // 历史对话永远不代表当前输入。
+  const rawContext = typeof contextText === 'string'
+    ? contextText.split(/(?=^### )/m).filter(part => !/^### (?:Recent|Synced) Dialogue\b/.test(part)).join('\n')
+    : '';
   const rawUser = typeof userInput === 'string' ? userInput : '';
   const normalizedUser = normalizeForCompare(rawUser);
   if (!rawContext.trim() || !normalizedUser) return false;
@@ -539,6 +820,7 @@ function cleanupMessageContent(content: unknown): string {
 
 /** `parsePromptMessages()` 的可选行为开关（缺省时与旧版逐字节一致）。 */
 export interface ParsePromptMessagesOptions {
+  dedupeCurrentInput?: boolean;
   /**
    * 兼容「末尾 assistant 预填」的历史（可选，默认 `false`）。
    *
@@ -664,9 +946,9 @@ export function parsePromptMessages(
       // 的互斥限制。修复「有尾块即盲区」：ST 后处理为 None 时，尾部仍可能有
       // Post-History system 块，旧逻辑会整段跳过本判定，把本轮普通用户输入留在
       // dialogueMessages 里，导致下一轮历史多一条、触发假分叉。
-      // 仅当尾部块达到 Post-History 规则块规模时才启用，保持短提示的既有语义。
+      // Diff 独立投递当前输入，短提示也剥离。普通扁平化保留短提示的对话视图。
       isDuplicateUserMessage(tailDialogue.content, lastUserInput) &&
-      (tailBlocks.length === 0 || tailBlocksReachPostHistoryScale(tailBlocks))
+      (options?.dedupeCurrentInput || tailBlocks.length === 0 || tailBlocksReachPostHistoryScale(tailBlocks))
     ) {
       duplicateTailUserContent = tailDialogue.content;
       normalized.splice(lastDialogueIndex, 1);
@@ -693,9 +975,9 @@ export function parsePromptMessages(
   for (const message of normalized) {
     if (message.role === 'system') {
       if (!sawNonSystem) {
-        prefixSystemBlocks.push(...splitSemanticBlocks(message.content));
+        for (const block of splitSemanticBlocks(message.content)) prefixSystemBlocks.push(block);
       } else {
-        inlineSystemBlocks.push(...splitSemanticBlocks(message.content));
+        for (const block of splitSemanticBlocks(message.content)) inlineSystemBlocks.push(block);
         orderedEntries.push({ kind: 'note', content: message.content });
       }
       continue;
@@ -710,7 +992,7 @@ export function parsePromptMessages(
         content: message.content,
       });
     } else if (message.role === 'tool') {
-      inlineSystemBlocks.push(...splitSemanticBlocks(message.content));
+      for (const block of splitSemanticBlocks(message.content)) inlineSystemBlocks.push(block);
       orderedEntries.push({ kind: 'note', content: message.content });
     } else {
       dialogueMessages.push({ role: 'user', content: message.content });
@@ -722,6 +1004,7 @@ export function parsePromptMessages(
     prefixSystemBlocks,
     dialogueMessages,
     inlineSystemBlocks,
+    ...(options?.dedupeCurrentInput ? { tailSystemBlocks: tailBlocks } : {}),
     hadDuplicateTailUser,
     ...(duplicateTailUserContent ? { duplicateTailUserContent } : {}),
     hadCoveredTailUser,
@@ -773,6 +1056,10 @@ export function formatIncrementalUpdate(blocks: readonly string[]): string {
   return `### Updated Context\n${blocks.join('\n\n')}`;
 }
 
+export function formatSyncOmission(omitted: number): string {
+  return omitted > 0 ? `…（省略 ${omitted} 条对话）…\n\n` : '';
+}
+
 /**
  * 中性 Markdown 分段标题：已对齐到当前层的对话事实。
  *
@@ -782,13 +1069,14 @@ export function formatIncrementalUpdate(blocks: readonly string[]): string {
 export function formatRecentContextSync(
   messages: readonly PromptDialogueMessage[],
   note = '以下是当前已对齐的剧情对话（按时间顺序，截止到本轮用户消息之前），请以此为唯一剧情基准继续叙事，不要复述这些内容。',
+  indices?: readonly number[],
 ): string {
   if (messages.length === 0) return '';
-  const lines = messages.map((message) =>
-    message.role === 'assistant'
-      ? `[Assistant] ${message.content}`
-      : `[User] ${message.content}`,
-  );
+  const lines = messages.map((message, k) => {
+    const gap = indices && k > 0 ? formatSyncOmission(indices[k]! - indices[k - 1]! - 1) : '';
+    const role = message.role === 'assistant' ? 'Assistant' : 'User';
+    return `${gap}[${role}] ${message.content}`;
+  });
   return `### Synced Dialogue\n${note}\n${lines.join('\n\n')}`;
 }
 
