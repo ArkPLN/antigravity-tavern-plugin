@@ -55,7 +55,7 @@ A zero-dependency, compliant **SillyTavern & TauriTavern (TT) ACP bridge plugin*
 Send this single line to Antigravity or any AI coding assistant — it reads [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) directly, asks **whether you are installing for SillyTavern or TauriTavern (TT)** and whether you want local `agy`, remote-only client mode, or a standalone Remote ACP Node, then completes installation, verification, and hands over the [ACP Quickstart Guide](./docs/ACP_QUICKSTART.md):
 
 ```text
-Follow this guide to install the tavern bridge for me: https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md
+Read this full guide first, then follow it to install the tavern bridge for me: https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md
 ```
 
 ### Option 2: Manual Installation (Expand Your Tavern & Environment)

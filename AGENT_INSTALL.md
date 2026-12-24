@@ -135,7 +135,7 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalk
 | **更新 / 卸载** | **酒馆**：更新 `-Update -NonInteractive`（沿用 `-SkipAgy`，恢复加 `-WithAgy`）· 卸载 `-Uninstall -NonInteractive`<br>**节点**：更新 `-NodeUpdate -NonInteractive` · 卸载 `-NodeUninstall -NonInteractive` |
 
 > 可选参数：`-Port <端口>`（省略则随机 `10001–59999`）、`-Proxy http://<host>:<port>`。
-> 接入现有 ST（`-Mode external -NonInteractive`）不会擅改 `config.yaml`；若 `enableServerPlugins` 未为 `true`，须先征得用户同意，再备份 `config.yaml.agy-bak` 并开启，重启酒馆生效（或双击 `enable-agy-plugin.bat`）。
+> 接入现有 ST（`-Mode external -NonInteractive`）不会擅改 `config.yaml`；若 `enableServerPlugins` 未为 `true`，须先征得用户同意，再备份 `config.yaml.agy-bak` 并开启，重启酒馆生效。
 
 ---
 

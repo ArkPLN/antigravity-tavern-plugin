@@ -52,7 +52,7 @@
 把下面这句话直接发给 Antigravity 或任意 AI 编码助手即可（助手会直接读取 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md)，**先问清你要装在原版 SillyTavern 还是 TauriTavern（TT 酒馆）**、是否在本机装 `agy` 或只部署远端节点，再全自动完成安装、自检并附上 [ACP 使用指南](./docs/ACP_QUICKSTART.md)）：
 
 ```text
-按此文档帮我安装酒馆桥接：https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md
+请先完整读取此文档，再按文档帮我安装酒馆桥接：https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md
 ```
 
 ### 方式二：手动安装（按你的酒馆与环境展开）
