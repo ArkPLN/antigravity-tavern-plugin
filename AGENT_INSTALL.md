@@ -5,8 +5,8 @@
 > **读红线 → 探测环境 → 询问用户安装形态 → 执行对应安装 → 按模式自检 → 汇报结果并停止**。
 > 目标：尽量全自动，且**绝不**触碰配置、凭据与安全红线。
 
-- **仓库**：`https://github.com/Stalker457/antigravity-tavern-plugin`
-- **插件构成**：原版 SillyTavern 为服务端插件 `plugins/agy-tavern-bridge/` + 前端扩展 `public/scripts/extensions/third-party/agy-tavern-bridge-ui/`（两者缺一不可，不能只用网页 Git URL 安装）；TauriTavern（TT 酒馆）为前端扩展 `data/default-user/extensions/agy-tavern-bridge-tt/`（搭配本机伴生节点或远端 `agy-tavern-node` 使用）
+- **仓库**：`https://github.com/Stalker457/antigravity-tavern-plugin`（TauriTavern 独立前端扩展仓库：`https://github.com/Stalker457/agy-tavern-bridge-tt`）
+- **插件构成**：原版 SillyTavern 为服务端插件 `plugins/agy-tavern-bridge/` + 前端扩展 `public/scripts/extensions/third-party/agy-tavern-bridge-ui/`（两者缺一不可，不能只用网页 Git URL 安装）；TauriTavern（TT 酒馆）仅需前端扩展 `data/default-user/extensions/agy-tavern-bridge-tt/`（搭配本机伴生节点或远端 `agy-tavern-node` 使用，也支持直接在 TT 内用独立扩展仓库 URL 安装）
 - **默认引擎**：ACP 模式（`engineMode` 缺省即 `"acp"`），安装后无需额外改接口
 
 ---
@@ -17,7 +17,7 @@
 | :--- | :--- | :--- |
 | 1 | 读取第 1 节安全红线 | **必须全部遵守，无例外** |
 | 2 | 只读探测环境（OS / Node / Git / `agy` / Docker） | 仅做只读查询 |
-| 3 | 若用户未明确说明，**先用 1 句话问清安装形态（4 选 1）** | 禁止擅自猜测 |
+| 3 | 若用户未明确说明，**先用 1 句话问清目标酒馆类型（原版 SillyTavern / TauriTavern / 纯远端节点）与安装形态** | 禁止擅自猜测 |
 | 4 | 执行对应形态的唯一安装路径 | 成功后再进入自检 |
 | 5 | 按第 4 节执行对应模式的自检清单 | 全部 `PASS` 才算完成 |
 | 6 | 按第 5 节交付结果并**完整附上《ACP 模式核心使用指南》**，随后停止 | **不要替用户登录，不打印凭据，勿省略使用指南** |
@@ -66,19 +66,28 @@ agy --version
 docker version --format '{{.Server.Version}}' 2>/dev/null
 ```
 
-### 2.2 动手前先用 1 句话问清用户需求（除非用户消息里已经说明）
+### 2.2 动手前先用 1 句话问清目标酒馆与安装形态（除非用户消息里已经说明）
 
-直接用简短清晰的问题让用户选一个：
+直接用简短清晰的问题让用户先确认**装在哪个酒馆**以及**是否安装本机 `agy`**：
 
-> 请确认一下您想怎么安装：
-> 1. **新装一套独立酒馆 + 本机 `agy`**（不影响原有酒馆；Windows 若需内嵌在 Antigravity 桌面端侧边栏请说明）
-> 2. **接入您现有的 SillyTavern 或 TauriTavern（TT 酒馆）+ 本机 `agy`**（如方便可附上酒馆路径）
-> 3. **只安装酒馆插件/扩展（免本机 `agy`，用来连接已有远端节点）**（如接现有 ST / TT 可附上路径）
-> 4. **只部署为远端运行节点 `agy-tavern-node`（不装酒馆）**（仅在这台机器上跑 `agy` 给其他酒馆连）
+> 请确认一下您要安装到哪个酒馆，以及希望哪种形态：
+>
+> **A. 原版 SillyTavern（ST 酒馆）**
+> 1. **新装一套独立 SillyTavern + 本机 `agy`**（不影响原有酒馆；Windows 若需内嵌在 Antigravity 桌面端侧边栏请说明）
+> 2. **接入您现有的 SillyTavern + 本机 `agy`**（如方便可附上酒馆路径）
+> 3. **仅安装 ST 前后端插件（免本机 `agy`，用来连接已有远端节点）**（如接现有 ST 可附上路径）
+>
+> **B. TauriTavern（TT 酒馆，支持安装版与便携单文件版）**
+> 4. **接入您现有的 TauriTavern + 本机 `agy`**（自动安装 TT 扩展并生成本机伴生启动器；如方便可附上 TT 程序或目录路径）
+> 5. **仅安装 TauriTavern 前端扩展（免本机 `agy`，用来连接已有远端节点）**（可由我装进本地 TT，或您直接在电脑/手机 TT「扩展 → 安装扩展」粘贴 `https://github.com/Stalker457/agy-tavern-bridge-tt`）
+>
+> **C. 不装酒馆，只当后端节点**
+> 6. **只部署为远端运行节点 `agy-tavern-node`**（在这台机器上跑 `agy`，生成 `agy-node://v1/...` 配对串给原版 ST 或 TauriTavern 连接）
 >
 > *(如果环境里同时有本机和 Docker，也请顺便告诉我装在本机还是 Docker；如果已有安装只需**更新**或**卸载**也可以直接说。)*
 
 拿到用户回答后，按第 3 节对应路径全自动执行。
+- 若用户选择 **TauriTavern（选项 4 或 5）** 但未给出 TT 路径，先做只读探测（Windows 检查常见安装目录与快捷方式，Linux 检查 `command -v tauri-tavern` / `/usr/bin/tauri-tavern` / `~/Applications` 等）；探测到唯一路径则直接传入 `-TtExe` / `--tt-exe`，探测不到或多于一个时停下来让用户确认路径。
 
 ---
 
@@ -165,10 +174,12 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 
 当用户明确只要**手动放入前后端插件包**，或环境为 macOS / Termux / 无 Git 编译条件时：
 
-1. 从 GitHub Releases 最新版下载对应包及校验文件：
-   - SillyTavern（Windows）：`agy-tavern-st-plugin-bundle-v0.0.8.zip` + `SHA256SUMS.txt`
-   - SillyTavern（Linux / macOS / Termux）：`agy-tavern-st-plugin-bundle-v0.0.8.tar.gz` + `SHA256SUMS.txt`
-   - TauriTavern（全平台）：`agy-tavern-tt-extension-v0.0.8.zip` + `SHA256SUMS-tt.txt`（解压 `agy-tavern-bridge-tt/` 到 TT 的 `data/default-user/extensions/` 目录即可，无需 `config.yaml` 开关）
+1. 对应获取方式：
+   - **TauriTavern 在线直装（最推荐，全平台含手机）**：直接在 TT「扩展 → 安装扩展」粘贴 `https://github.com/Stalker457/agy-tavern-bridge-tt` 安装并重启即可，无需手工解压或改 `config.yaml`。
+   - 从 GitHub Releases 最新版下载离线压缩包及校验文件：
+     - SillyTavern（Windows）：`agy-tavern-st-plugin-bundle-v0.0.8.zip` + `SHA256SUMS.txt`
+     - SillyTavern（Linux / macOS / Termux）：`agy-tavern-st-plugin-bundle-v0.0.8.tar.gz` + `SHA256SUMS.txt`
+     - TauriTavern（全平台离线包）：`agy-tavern-tt-extension-v0.0.8.zip` + `SHA256SUMS-tt.txt`（解压 `agy-tavern-bridge-tt/` 到 TT 的 `data/default-user/extensions/` 目录即可，无需 `config.yaml` 开关）
 2. 校验 SHA-256 通过后，**解压合并到用户的 SillyTavern 根目录**，确认以下两个目录落位：
    - 服务端插件：`<ST根目录>/plugins/agy-tavern-bridge/index.mjs`
    - 前端扩展：`<ST根目录>/public/scripts/extensions/third-party/agy-tavern-bridge-ui/index.js`
@@ -199,11 +210,11 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
   ```
   确认健康接口 `"ok": true` 且 `agy --version` 正常。
 
-### 4.2 纯酒馆前后端模式（免本机 `agy`：`--skip-agy` / `-SkipAgy` / `--remote-only` / 纯插件包）
+### 4.2 纯酒馆前后端 / TT 扩展模式（免本机 `agy`：`--skip-agy` / `-SkipAgy` / `--remote-only` / 纯插件包）
 
 - **不要检查或强制安装 `agy`**。
-- [ ] 确认服务端插件（`plugins/agy-tavern-bridge/index.mjs`）与前端扩展（`public/scripts/extensions/third-party/agy-tavern-bridge-ui/index.js`）均已就位（Docker 则验证 `docker-setup.sh status` 为运行中）。
-- [ ] 若酒馆已重启且 `enableServerPlugins: true`，调用 `/api/plugins/agy-tavern-bridge/health` 确认 `"ok": true`；若酒馆尚未重启或未开开关，明确告知用户重启后生效。
+- [ ] **原版 SillyTavern**：确认服务端插件（`plugins/agy-tavern-bridge/index.mjs`）与前端扩展（`public/scripts/extensions/third-party/agy-tavern-bridge-ui/index.js`）均已就位（Docker 则验证 `docker-setup.sh status` 为运行中）；若酒馆已重启且 `enableServerPlugins: true`，调用 `/api/plugins/agy-tavern-bridge/health` 确认 `"ok": true`；若尚未重启或未开开关，明确告知用户重启后生效。
+- [ ] **TauriTavern（TT 酒馆）**：确认目标 TT 扩展目录内 `agy-tavern-bridge-tt/manifest.json`、`index.js`、`style.css` 均已就位（TT 无需 `config.yaml` 开关，重启 TT 即可生效）。
 - [ ] 确认未在用户启用远端节点前篡改用户原有的酒馆自定义 API 配置。
 
 ### 4.3 远端运行节点模式（`node` / `-NodeMode` / `node-enable`）
@@ -255,6 +266,31 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 1. 在本机终端查看刚才输出的 agy-node://v1/... 配对串（或随时运行对应 --pair / -Pair / node-pair 命令重新显示）；
 2. 在你的酒馆控制台中打开「控制中心 → 账号登录 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴配对串并保存启用；
 3. 启用后可在酒馆控制台直接点击「网页登录」完成该节点的 Google 账号授权。
+```
+
+### D. TauriTavern（TT 酒馆）接入完成
+
+- **完整模式（含本机 `agy` 伴生节点）**：
+
+```text
+TauriTavern 扩展与本机伴生节点已安装完成。
+
+日常启动方式：
+- Windows：双击 TT 目录内的「启动TauriTavern(含AGY).bat」启动（并行拉起 TT 与后台本机节点，不再往桌面生成快捷方式；从系统托盘完全退出 TT 后自动清理节点）；
+- Linux：点击系统应用菜单中的「TauriTavern (AGY)」或运行插件目录内的 start-tauritavern.sh。
+
+首次使用步骤：
+通过上述伴生启动器打开 TauriTavern → 点击底部状态栏「控制台」→ 在「控制中心」点击「网页登录」，用你本人的 Google 账号完成授权即可开始对话（若未自动绑定本机节点，也可在「高级设置 → 运行节点」粘贴终端显示的 agy-node://v1/... 配对串）。
+```
+
+- **纯远端模式（`-SkipAgy` / `--skip-agy` / 独立扩展包，免本机 `agy`）**：
+
+```text
+TauriTavern 前端扩展已安装完成（未安装本机 agy，不影响你原本的 TT API 配置）。
+
+后续步骤：
+1. 照常重启 TauriTavern（无需伴生启动器）；
+2. 点击底部状态栏「控制台 → 控制中心 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴远端节点生成的 agy-node://v1/... 配对串保存并启用即可开始对话。
 ```
 
 ### 附：必发给用户的《ACP 模式核心使用指南》（请完整输出，勿省略压缩）

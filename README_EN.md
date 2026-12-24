@@ -1,4 +1,4 @@
-# Antigravity Tavern Plugin — Google Antigravity × SillyTavern ACP Bridge
+# Antigravity Tavern Plugin — Google Antigravity × SillyTavern / TauriTavern (TT) ACP Bridge
 
 [简体中文](./README.md) | **English** · [AI Install SOP](./AGENT_INSTALL.md)
 
@@ -16,6 +16,15 @@ A zero-dependency, compliant **SillyTavern & TauriTavern (TT) ACP bridge plugin*
 > - **UI Language**: The plugin control panel and UI extension are currently in Chinese (`UI currently in Chinese`). All core bridge features and cross-platform installers work normally regardless of your locale.
 > - **Known Compatibility Note**: The underlying ACP protocol does not accept third-party synthetic tool-call results. Presets or extensions that rewrite user input or World Info into API-only tool-call result blocks (such as certain community presets like 小猫之神 / 双马尾) are incompatible; use standard text-assembled presets instead.
 
+> [!IMPORTANT]
+> **Upgrading to `v0.0.8` — Important Notes for Existing Users**
+> - **Linux / Docker / WSL users (upgrade strongly recommended)**: Official `agy >= 1.6.4` renamed the Linux on-disk OAuth token file to `antigravity-oauth-token-unified`. Older plugin versions can fail with `503 AUTHENTICATION_REQUIRED` on fresh installs or re-logins while quota checks still work. `v0.0.8+` is fully compatible with `<= 1.6.2`, `1.6.4`, and future variants (Windows / macOS use OS credential stores and are unaffected).
+> - **Windows / macOS desktop default `--gemini-dir .gemini-tavern` isolation (saves ~3.6k first-turn tokens)**: Blocks global `~/.gemini/` desktop plugins, Skills, and MCP definitions from inflating tavern prompts (baseline drops from ~`6,117` to `2,511` tokens). **Changes & trade-offs to know**:
+>   1. Active sessions created under legacy `~/.gemini` will rebuild once on their first turn after upgrading (`0%` cache on that single turn, back to high cache hits from the next turn; chat history is untouched).
+>   2. Global desktop `~/.gemini/` plugins, MCPs, Skills, and global rules are no longer injected into tavern chats (use the built-in Prompt Orchestration and Read-Only Tool Prompt Library instead).
+>   3. New underlying ACP transcripts are stored under `~/.gemini-tavern/` rather than cluttering desktop `~/.gemini/` (Prompt Inspector remains backwards-compatible with both directories; Windows / macOS credentials stay in the OS credential store so no re-login is needed).
+>   4. To opt out and revert to legacy `~/.gemini`, set `AGY_TAVERN_GEMINI_DIR=.gemini` and restart your tavern/node.
+
 <table>
   <tr>
     <td align="center" width="50%">
@@ -31,28 +40,48 @@ A zero-dependency, compliant **SillyTavern & TauriTavern (TT) ACP bridge plugin*
 
 ## Key Highlights
 
-- **Official ACP Protocol (`agy acp --stdio`)**: Spawns the unmodified official `agy` harness directly — zero binary patching, zero reverse-proxy server, zero long-lived OAuth token extraction.
-- **Unmodified Official SillyTavern**: Implemented purely as a SillyTavern Server Plugin (`agy-tavern-bridge`) and UI Extension (`agy-tavern-bridge-ui`) with zero third-party runtime dependencies; natively compatible with presets, character cards, World Info, and extensions, with streaming thinking, one-click real-time interrupt, auto-chunked large-context delivery (up to 1M window ~~don't do this~~), and stateful incremental sessions with implicit prefix caching (observed 90%+ average cache hit rates from turns 2–3 onward).
-- **Prompt Orchestration & Control Panel**: Includes 3-layer prompt orchestration (`AGENTS.md` / `systemPrompt` / Tail Reminder, global or per chat) and a read-only Tool Prompt library (`.md` / `SKILL.md` / Native Skill), plus Token Usage, Call Details, Quotas, and Diagnostic Logs.
-- **Remote Nodes & WebUI Updates**: Supports self-hosted Remote ACP Nodes (`agy-tavern-node`) with strictly manual switching, plugin-only installs without local `agy`, and manual one-click WebUI updates for plugins, remote nodes, and official `agy` CLI.
+- **Dual Tavern Native Support (SillyTavern + TauriTavern)**: Both SillyTavern and TauriTavern (TT) share the exact same 1:1 status bar, 5-tab console, 3-layer prompt orchestration, tool prompt library, and `agy-node://v1/...` pairing URI. TauriTavern supports installed & portable desktop builds plus mobile/tablet clients, with a dedicated frontend extension repo ([`agy-tavern-bridge-tt`](https://github.com/Stalker457/agy-tavern-bridge-tt)) for one-click Git URL installation inside TT.
+- **Official ACP Protocol (`agy acp --stdio`)**: Spawns the unmodified official `agy` harness directly — zero binary patching, zero reverse-proxy server, zero long-lived OAuth token extraction. Windows / macOS desktop sessions default to `--gemini-dir .gemini-tavern` isolation, saving ~`3.6k` first-turn system tokens.
+- **Unmodified Official SillyTavern & TauriTavern**: Implemented purely as a SillyTavern Server Plugin (`agy-tavern-bridge`) + UI Extension (`agy-tavern-bridge-ui`), or a TauriTavern frontend extension (`agy-tavern-bridge-tt`) with zero third-party runtime dependencies; natively compatible with presets, character cards, World Info, and extensions, with streaming thinking, one-click real-time interrupt, auto-chunked large-context delivery (up to 1M window ~~don't do this~~), and stateful incremental sessions with implicit prefix caching (observed 90%+ average cache hit rates from turns 2–3 onward).
+- **Prompt Orchestration, Control Panel & Mobile Responsive UX**: Includes 3-layer prompt orchestration (`AGENTS.md` / `systemPrompt` / Tail Reminder, global or per chat), a read-only Tool Prompt library (`.md` / `SKILL.md` / Native Skill), Token Usage, Call Details, Quotas, Diagnostic Logs, and phone/tablet responsive layouts with foreground auto-recovery.
+- **Remote Nodes & WebUI Updates**: Supports self-hosted Remote ACP Nodes (`agy-tavern-node`) serving both ST and multiple isolated TT clients simultaneously with strictly manual switching, plugin-only installs without local `agy`, and manual one-click WebUI updates for plugins, remote nodes, and official `agy` CLI.
 - **Strict Security & Interaction Gate**: `/v1/*` is loopback-locked (`127.0.0.1` / `::1`) with a fail-closed `bridgeSecret`; write/edit/shell/external tools are physically disabled across two layers (only allowing workspace-scoped `read_file` when Tool Prompts are enabled); silent background extension API calls are automatically blocked (`HumanIntentGate`).
-- **Cross-Platform Deployment**: Supports one-command installers for Windows, Linux / WSL2, and Docker / NAS (covering both SillyTavern and TauriTavern installed/portable builds), plus prebuilt plugin bundles for clean ST & TT installs (see [Feature Reference](#feature-reference-collapsed-by-module) below and [Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases) for changelogs).
+- **Cross-Platform Deployment**: Supports AI-assisted installation, one-command installers for Windows, Linux / WSL2, and Docker / NAS (no Desktop shortcut clutter), plus prebuilt bundles for clean ST & TT installs (see [Feature Reference](#feature-reference-collapsed-by-module) below and [Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases) for changelogs).
 
 ---
 
 ## Quick Start
 
-### Option 1: Send One Line to an AI Coding Assistant (Recommended)
+### Option 1: Send One Line to an AI Coding Assistant (Recommended — Works for Both ST & TT)
 
-Send this single line to Antigravity or any AI coding assistant — all install steps, mode questions (fresh SillyTavern / existing SillyTavern / plugin-only without local `agy` / remote node only), health checks, and safety boundaries are documented in [`AGENT_INSTALL.md`](./AGENT_INSTALL.md):
+Send this single line to Antigravity or any AI coding assistant — all install steps, safety boundaries, and health checks are documented in [`AGENT_INSTALL.md`](./AGENT_INSTALL.md). The assistant will ask **whether you are installing for SillyTavern or TauriTavern (TT)** and whether you want local `agy`, remote-only client mode, or a standalone Remote ACP Node:
 
 ```text
-Please install this SillyTavern plugin for me: https://github.com/Stalker457/antigravity-tavern-plugin
+Please install this SillyTavern / TauriTavern plugin for me: https://github.com/Stalker457/antigravity-tavern-plugin
 ```
 
-### Option 2: Manual Installation (Expand Your Environment)
+### Option 2: Manual Installation (Expand Your Tavern & Environment)
 
-> Expand the section that matches your setup below. None of the installers require a manual `git clone`.
+> Expand the section that matches your setup below. None of the installers require a manual `git clone`, and installers no longer drop shortcuts onto your Desktop (launchers stay inside the tavern or plugin directory).
+
+<details>
+<summary><strong>TauriTavern (TT) Installation & Usage Guide (Windows / Linux / Mobile / Tablet)</strong></summary>
+
+TauriTavern runs as a native desktop/mobile client without a SillyTavern server-plugin directory, so this bridge works via the **TT frontend extension (`agy-tavern-bridge-tt`) + a local companion node or any Remote ACP Node (`agy-tavern-node`)**, providing the exact same console and status bar as SillyTavern.
+
+- **Path A — Local All-in-One (Desktop with local `agy`, Windows / Linux)**:
+  1. Run the Windows or Linux one-command installer below and pick **`2` (Attach Existing Tavern) → `2` (TauriTavern)** (auto-discovers installed and portable TT builds; Windows also supports pressing `B` for a native file picker).
+  2. Launch TT using the generated companion launcher: **`启动TauriTavern(含AGY).bat`** inside your TT directory on Windows (starts TT and the detached background node in parallel; exits the node when TT fully quits from the tray) or **`TauriTavern (AGY)`** in your Linux application menu (`start-tauritavern.sh`).
+  3. Open **Control Center → Web Login** in TT to sign in with your Google account and start chatting.
+- **Path B — Remote-Only TT Client (Phone / Tablet / Desktop without local `agy`, Easiest)**:
+  1. **Install the TT frontend extension** using any of the 3 options:
+     - **Direct Git URL Install (Recommended, works on Mobile & Desktop)**: In TauriTavern open **Extensions → Install Extension**, paste `https://github.com/Stalker457/agy-tavern-bridge-tt`, install, and restart TT;
+     - **Installer remote-only mode**: Run the Windows/Linux installer (`2 → 2`) with `-SkipAgy` / `--skip-agy`;
+     - **Offline ZIP**: Download `agy-tavern-tt-extension-v0.0.8.zip` from Releases and extract `agy-tavern-bridge-tt/` into TT's `data/default-user/extensions/` directory.
+  2. **Pair with a node**: Start TT normally → **Control Center → Advanced Settings → Running Nodes → Add Remote Node** → paste any `agy-node://v1/...` pairing URI (shared seamlessly with SillyTavern nodes) and save & enable.
+- **External API Coexistence & Updates**: Switching to another custom API in TT automatically collapses the status bar out of the way (with one-click switch back to ACP), and removing all nodes restores your original TT API settings losslessly while preserving local IndexedDB usage history.
+
+</details>
 
 <details>
 <summary><strong>Windows One-Command Installer</strong></summary>
@@ -104,7 +133,7 @@ Detects running SillyTavern containers and overlays the bridge cleanly under `<s
    - **Other platforms**: Set `enableServerPlugins: true` in `config.yaml` (or `SILLYTAVERN_ENABLESERVERPLUGINS=true` in Docker) and restart SillyTavern.
 4. **Future updates**: Bare-metal installs can update directly with one click from **Control Center → Advanced Settings → Running Nodes**, then restart SillyTavern.
 
-> **TauriTavern (TT) Prebuilt Extension**: Download `agy-tavern-tt-extension-v0.0.8.zip` (with `SHA256SUMS-tt.txt`) from Releases and extract `agy-tavern-bridge-tt/` into TT's `data/default-user/extensions/` directory (standard `%APPDATA%\com.tauritavern.client\data\default-user\extensions\` on Windows, `~/.local/share/com.tauritavern.client/data/default-user/extensions/` on Linux, or `<TT-dir>/data/default-user/extensions/` for portable builds), restart TT, and pair with a local companion node or any Remote ACP Node via `agy-node://v1/...`.
+> **TauriTavern (TT) Frontend Extension**: On any platform (including mobile), the easiest way is pasting `https://github.com/Stalker457/agy-tavern-bridge-tt` directly into TT's **Extensions → Install Extension**. For offline installs, download `agy-tavern-tt-extension-v0.0.8.zip` (with `SHA256SUMS-tt.txt`) from Releases and extract `agy-tavern-bridge-tt/` into TT's `data/default-user/extensions/` directory (standard `%APPDATA%\com.tauritavern.client\data\default-user\extensions\` on Windows, `~/.local/share/com.tauritavern.client/data/default-user/extensions/` on Linux, or `<TT-dir>/data/default-user/extensions/` for portable builds), restart TT, and pair via `agy-node://v1/...`.
 
 </details>
 
@@ -112,8 +141,9 @@ Detects running SillyTavern containers and overlays the bridge cleanly under `<s
 
 ## First-Time Setup (1 Step)
 
-- **Full install (local / container `agy`)**: Open the SillyTavern URL → **Control Center** (`控制中心`) → click **Web Login** (`网页登录`) and sign in once with your **own Google account**. Once authorized, the API indicator turns green automatically.
-- **Plugin-only install (no local `agy`, remote node)**: Restart SillyTavern → open **Control Center → Account Login → Advanced Settings → Running Nodes → Add Remote Node**, paste the `agy-node://v1/...` pairing URI, and save & enable.
+- **SillyTavern full install (local / container `agy`)**: Open the SillyTavern URL → **Control Center** (`控制中心`) → click **Web Login** (`网页登录`) and sign in once with your **own Google account**. Once authorized, the API indicator turns green automatically.
+- **TauriTavern full install (local companion node)**: Launch via `启动TauriTavern(含AGY).bat` (Windows) or `TauriTavern (AGY)` in your Linux app menu → open **Control Center → Web Login** and sign in once.
+- **Plugin / TT extension only (no local `agy`, remote node)**: Restart SillyTavern or TauriTavern → open **Control Center → Account Login → Advanced Settings → Running Nodes → Add Remote Node**, paste the `agy-node://v1/...` pairing URI, and save & enable.
 
 > [!TIP]
 > On Windows / macOS, `agy` CLI sessions default to isolated `--app-data-dir antigravity-tavern-acp` and `--gemini-dir .gemini-tavern` (saving ~3.6k first-turn system tokens by blocking desktop plugins/MCP). On Linux / Docker / WSL, sessions align automatically with official `antigravity-cli` (compatible with both `agy <= 1.6.2` and `agy >= 1.6.4` `antigravity-oauth-token-unified` tokens); Linux users who also want global plugin/MCP isolation can set `AGY_TAVERN_GEMINI_DIR=.gemini-tavern` (desktop with keyring) or run the service with a clean dedicated `HOME` (headless/Docker).
@@ -235,6 +265,16 @@ For security, standalone installs bind strictly to **localhost (`127.0.0.1`)** b
 - **Three Progressive Modes**: Standard `.md` (lowest overhead, per-chat isolated), `SKILL.md` (YAML Frontmatter for stronger adherence), and Native Skill (`.agents/skills/` inside the isolated plugin workspace, preserving the `24,000 B` `AGENTS.md` budget).
 - **Read Policy Toggle**: Switch between **Mandatory Read** (default: read once per session, never re-read) and **On-Demand Read**.
 - **Read-Only Import & Silent Macro Expansion**: Import directly from the active SillyTavern preset, upload preset JSON, or create custom entries without ever modifying original presets; SillyTavern macros (`{{char}}`, `{{user}}`, etc.) are expanded in memory and synced incrementally by hash before sending.
+
+</details>
+
+<details>
+<summary><strong>TauriTavern (TT) Architecture & Multi-Device Features</strong></summary>
+
+- **Unified Pairing URI**: A single `remote-node` instance serves both SillyTavern and multiple TauriTavern clients simultaneously via the exact same `agy-node://v1/...` pairing URI.
+- **Per-Client Physical Isolation**: Each TT client generates a unique `ttClientId` and dedicated `uiToken`, isolating workspaces, ledgers, and session ownership per device.
+- **Local IndexedDB Ledger & Lossless Coexistence**: Usage details sync incrementally into TT's local `IndexedDB` (preserved even if you delete nodes); switching to an external API auto-collapses the status bar with one-click recovery, and deleting all nodes losslessly restores original TT API settings.
+- **Mobile & Linux WebKitGTK Polish**: Responsive breakpoints (`340px–1080px`), automatic single-shot reconnect on foreground resume (`visibilitychange`/`focus`/`online`), and a custom upward-anchored dark model selector on Linux WebKitGTK.
 
 </details>
 

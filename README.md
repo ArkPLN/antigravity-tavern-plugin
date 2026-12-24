@@ -1,4 +1,4 @@
-# Antigravity Tavern Plugin — Antigravity × SillyTavern ACP 桥接插件
+# Antigravity Tavern Plugin — Antigravity × SillyTavern / TauriTavern (TT) ACP 桥接插件
 
 [English](./README_EN.md) · [AI 自动安装剧本](./AGENT_INSTALL.md) · [合规与安全声明](#合规与安全声明)
 
@@ -12,12 +12,13 @@
 
 通过官方标准 **ACP 协议**（`agy acp --stdio`），将 **Google Antigravity（反重力）** 无缝接入**原版 SillyTavern（酒馆）与 TauriTavern（TT 酒馆）** 的零依赖合规桥接插件（支持 Windows / Linux / WSL2 / Docker / NAS 与远端分离部署）。
 
-- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、一键实时打断、超大上下文自动分片直发（支持 1M 窗口~~别这么做~~）；采用有状态增量会话与隐式前缀缓存，实测从第 2～3 轮起平均缓存命中率可达 90% 以上。
-- **原版 SillyTavern 零魔改**：纯官方服务端插件（`agy-tavern-bridge`）与前端扩展（`agy-tavern-bridge-ui`）实现，核心运行时零第三方依赖；原生兼容预设、角色卡、世界书与扩展插件（已通过 naiv1.3.10 数据库召回测试）。
-- **提示词编排与控制台**：支持三层提示词编排（`AGENTS.md` / `systemPrompt` / 尾部提醒，可按单对话定制）与只读工具提示词库（`.md` / `SKILL.md` / 原生 Skill），配套 Token 用量、调用明细、配额与诊断日志面板。
-- **远端节点与网页更新**：支持部署独立远端运行节点（`agy-tavern-node`）并纯手动切换，支持免本机 `agy` 只装酒馆前后端插件，并可在网页端手动一键更新插件、远端节点与官方 `agy` CLI。
+- **双酒馆原生支持（原版 SillyTavern + TauriTavern）**：两套酒馆 1:1 共享同一套状态栏、5 页签深色亮蓝控制台、三层提示词编排、工具提示词库与 `agy-node://v1/...` 配对串；TT 同时支持安装版、便携单文件版、手机 / 平板客户端，配套独立前端扩展仓库 [`agy-tavern-bridge-tt`](https://github.com/Stalker457/agy-tavern-bridge-tt) 可在 TT 内填 URL 直接安装。
+- **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、一键实时打断、超大上下文自动分片直发（支持 1M 窗口~~别这么做~~）；采用有状态增量会话与隐式前缀缓存，实测从第 2～3 轮起平均缓存命中率可达 90% 以上；Windows / macOS 桌面端默认开启 `.gemini-tavern` 隔离，首轮底座开销再省约 `3.6k` Token。
+- **原版酒馆零魔改**：原版 ST 通过纯官方服务端插件（`agy-tavern-bridge`）与前端扩展（`agy-tavern-bridge-ui`）实现，TT 通过纯前端扩展（`agy-tavern-bridge-tt`）接入，核心运行时零第三方依赖；原生兼容预设、角色卡、世界书与扩展插件（已通过 naiv1.3.10 数据库召回测试）。
+- **提示词编排与控制台**：支持三层提示词编排（`AGENTS.md` / `systemPrompt` / 尾部提醒，可按单对话定制）与只读工具提示词库（`.md` / `SKILL.md` / 原生 Skill），配套 Token 用量、调用明细、配额与诊断日志面板，并已完成手机 / 平板多端响应式适配。
+- **远端节点与网页更新**：支持部署独立远端运行节点（`agy-tavern-node`）并纯手动切换（单节点同时服务原版 ST 与多台 TT），支持免本机 `agy` 只装酒馆插件/扩展，并可在网页端手动一键更新插件、远端节点与官方 `agy` CLI。
 - **严格交互门禁与只读白名单**：双层物理禁用写入、编辑、终端及外部工具（仅在主动启用工具提示词时对工作区白名单放行只读 `read_file`），自动拦截后台/外部扩展发起的 API 请求（记忆、总结、翻译等扩展请单独配置第三方 API）。
-- **多端开箱即用**：支持 Windows、Linux / WSL2、Docker / NAS 一键部署与免编译插件包；装完默认走 ACP 模式，接口自动配置，网页登录或配对远端节点即可使用（各模块说明见下方[功能手册](#功能手册按模块折叠)，版本记录见 [Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases)）。
+- **多端开箱即用**：支持 Windows、Linux / WSL2、Docker / NAS 一键部署、AI 助手自动安装与免编译插件包（不再往桌面乱丢快捷方式）；装完默认走 ACP 模式，接口自动配置，网页登录或配对远端节点即可使用（各模块说明见下方[功能手册](#功能手册按模块折叠)，版本记录见 [Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases)）。
 
 <table>
   <tr>
@@ -35,21 +36,65 @@
 > [!NOTE]
 > **已知兼容性提示**：ACP 协议底层不接受第三方工具调用结果，因此与**小猫之神、双马尾**等会将用户输入、世界书改写为「工具调用结果」的插件或预设存在冲突（此类写法仅兼容直连 API，使用本插件请选用常规文本拼装预设）。
 
+> [!IMPORTANT]
+> **老用户升级 `v0.0.8` 必看（`agy >= 1.6.4` 兼容与桌面端隔离变化）**
+> - **Linux / Docker / WSL 老用户强烈建议尽快升级**：官方 `agy >= 1.6.4` 将 Linux 落盘登录令牌文件名改为 `antigravity-oauth-token-unified`，旧版插件在新装、重登或换号时会出现「能查额度但发消息报 `503 AUTHENTICATION_REQUIRED`」。升级到 `v0.0.8+` 已彻底兼容旧版、`1.6.4` 及后续变体（Windows / macOS 使用系统凭据管理器不受此影响）。
+> - **Windows / macOS 桌面端默认开启 `--gemini-dir .gemini-tavern` 隔离（首轮省 ~3.6k Token）**：屏蔽全局 `~/.gemini/` 桌面端插件、Skills 与 MCP 的隐形注入，空提示词底座开销从约 `6,117` 降至 `2,511` Token。**升级后的变化与代价**：
+>   1. 升级前在旧 `~/.gemini` 下的活跃酒馆会话，首次续聊会自动重建一次新 ACP 会话（仅这一轮缓存 `0%`，下一轮恢复高命中，聊天记录不受影响）；
+>   2. 桌面端全局 `~/.gemini/` 下的插件、MCP、全局 Skills 或全局规则默认不再带入酒馆（请改用插件内置「提示词编排」与「只读工具提示词库」）；
+>   3. 新产生的酒馆底层会话记录迁至 `~/.gemini-tavern/`（不污染桌面端历史，内置「提示词查看器」已双目录回退兼容新旧会话）；Windows / macOS 凭据存于系统凭据管理器，**免重登、查额度正常**；
+>   4. 如不希望隔离，设置环境变量 `AGY_TAVERN_GEMINI_DIR=.gemini` 重启酒馆/节点即可恢复旧行为。
+
 ---
 
 ## 快速开始
 
-### 方式一：发一句话给 AI 助手自动安装（最省事）
+### 方式一：发一句话给 AI 助手自动安装（最省事，同时支持 ST 与 TT）
 
-把下面这句话直接发给 Antigravity 或任意 AI 编码助手即可（详细步骤与安全红线已写在仓库的 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) 中，助手会自动读取，先问清你要**新装酒馆 / 接入现有酒馆 / 只装酒馆前后端（免 `agy`） / 部署远端节点**，再自动完成安装与自检）：
+把下面这句话直接发给 Antigravity 或任意 AI 编码助手即可（详细步骤与安全红线已写在仓库的 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) 中，助手会自动读取，**先问清你要装在原版 SillyTavern 还是 TauriTavern（TT 酒馆）**、是否在本机装 `agy` 或只部署远端节点，再全自动完成安装与自检）：
 
 ```text
 请帮我安装一下这个酒馆插件：https://github.com/Stalker457/antigravity-tavern-plugin
 ```
 
-### 方式二：手动安装（按你的使用环境展开）
+### 方式二：手动安装（按你的酒馆与环境展开）
 
-> 下面按使用环境折叠了全部安装方式，直接点开符合你情况的一项即可。所有脚本均无需提前 `git clone`，在任意目录执行即可。
+> 下面按使用环境折叠了全部安装方式，直接点开符合你情况的一项即可。所有一键脚本均无需提前 `git clone`，在任意目录执行即可；**全平台安装脚本均不再往用户桌面生成快捷方式**，启动脚本统一放在酒馆目录或插件目录内。
+
+<details>
+<summary><strong>TauriTavern（TT 酒馆）安装与使用指南（Windows / Linux / 手机 / 平板）</strong></summary>
+
+TauriTavern（TT 酒馆）是桌面/移动端原生客户端，没有 SillyTavern 的服务端插件目录，因此本插件在 TT 上由 **「TT 前端扩展（`agy-tavern-bridge-tt`） + 运行节点（本机伴生节点或远端 `agy-tavern-node`）」** 协作完成，体验与原版 ST 完全一致。按你的使用方式二选一：
+
+#### 方式 A：电脑本机有 `agy`（一体使用，Windows / Linux 桌面）
+
+直接运行下方对应平台的 **Windows 一键脚本** 或 **Linux 一键脚本**，弹出主菜单后选 **`2) 接入现有酒馆` → `2) TauriTavern（TT 酒馆）`**：
+- 自动探测本机已有的 TT（同时支持安装版与便携单文件版 `*-portable.exe` / AppImage / 无扩展名便携版，Windows 还支持按 `B` 弹出文件选择框）；
+- 自动识别标准或便携版扩展目录安装 `agy-tavern-bridge-tt`，无需改任何配置文件；
+- **日常启动与使用**：
+  - **Windows**：双击 TT 目录内生成的 **`启动TauriTavern(含AGY).bat`**（并行秒启 TT 与后台无窗口本机节点，无需等待；从系统托盘完全退出 TT 后自动清理本机节点）；
+  - **Linux**：从系统应用菜单直接点击 **`TauriTavern (AGY)`**（与原版 `TauriTavern` 同分类并排），或运行插件目录内的 `start-tauritavern.sh`；
+  - 打开 TT 后，点底部状态栏 **「控制台 → 控制中心 → 网页登录」** 授权 Google 账号即可开始对话。
+
+#### 方式 B：手机 / 平板 / 电脑 TT 连已有远端节点（免本机 `agy`，最省事）
+
+如果你已经在另一台电脑、NAS 或 VPS 上部署了 `agy-tavern-node`（任一平台脚本菜单选 `4` 即可部署，与原版 ST 共用同一条 `agy-node://v1/...` 配对串）：
+
+1. **安装 TT 前端扩展（3 种方式任选）**：
+   - **在线 Git URL 直装（最推荐，手机 / 平板 / 电脑通用）**：打开 TauriTavern → **扩展** → **安装扩展**，粘贴独立扩展仓库地址直接安装并重启：
+     ```text
+     https://github.com/Stalker457/agy-tavern-bridge-tt
+     ```
+   - **一键脚本纯远端模式（Windows / Linux）**：运行一键脚本选 **`2 → 2`** 时选择跳过本机 `agy`（或直接传 `-SkipAgy` / `--skip-agy`）；
+   - **离线压缩包解压**：前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载 `agy-tavern-tt-extension-v0.0.8.zip`（附 `SHA256SUMS-tt.txt`），将包内 `agy-tavern-bridge-tt/` 解压到 TT 扩展目录（Windows 标准：`%APPDATA%\com.tauritavern.client\data\default-user\extensions\`；Linux 标准：`~/.local/share/com.tauritavern.client/data/default-user/extensions/`；便携版：`<TT目录>/data/default-user/extensions/`）后重启 TT。
+2. **粘贴配对串启用**：照常启动 TT（无需伴生启动器）→ 点底部状态栏 **「控制台 → 控制中心 → 高级设置 → 运行节点 → + 添加远端节点」** → 粘贴 `agy-node://v1/...` 配对串保存并启用即可对话。
+
+#### TT 日常使用与更新提示
+
+- **外部 API 共存**：在 TT 里切去使用其他自定义 API 时，状态栏会自动识别并收起让路；点开胶囊点 **「切回 ACP」** 即可恢复；删除全部节点时会无损还原 TT 原先的 API 与配置，本地历史用量统计仍完整保留。
+- **后续更新**：通过脚本接入的 TT 可随时运行一键脚本选 **`5) 更新本插件`**（界面会分别显示 ST 与 TT 各自的已部署版本并同步更新）；通过 Git URL 安装的 TT 可直接在 TT 扩展列表更新。
+
+</details>
 
 <details>
 <summary><strong>Windows 一键脚本</strong></summary>
@@ -150,7 +195,7 @@ bash agy-bridge/docker-setup.sh status                                          
    - **Linux / macOS / Termux / 其他**：确认酒馆 `config.yaml` 中 `enableServerPlugins: true`（Docker 环境变量为 `SILLYTAVERN_ENABLESERVERPLUGINS=true`），保存后重启酒馆。
 4. **后续更新**：无需再手动下载解压，裸机安装可直接在酒馆网页 **「控制中心 → 高级设置 → 运行节点」** 一键检查并更新，更新后重启酒馆生效。
 
-> **TauriTavern（TT 酒馆）免编译扩展包**：前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载 `agy-tavern-tt-extension-v0.0.8.zip`（附 `SHA256SUMS-tt.txt`），将包内 `agy-tavern-bridge-tt/` 目录解压到 TT 扩展目录（Windows 标准：`%APPDATA%\com.tauritavern.client\data\default-user\extensions\`；Linux 标准：`~/.local/share/com.tauritavern.client/data/default-user/extensions/`；便携版：`<TT目录>/data/default-user/extensions/`）重启 TT，再在控制台「高级设置 → 运行节点」粘贴本机伴生节点或远端节点的 `agy-node://v1/...` 配对串即可。
+> **TauriTavern（TT 酒馆）前端扩展**：全平台（含手机 / 平板）最推荐直接在 TT「扩展 → 安装扩展」粘贴独立仓库 URL `https://github.com/Stalker457/agy-tavern-bridge-tt` 安装；如需离线解压，可前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载 `agy-tavern-tt-extension-v0.0.8.zip`（附 `SHA256SUMS-tt.txt`），将包内 `agy-tavern-bridge-tt/` 解压到 TT 扩展目录（Windows 标准：`%APPDATA%\com.tauritavern.client\data\default-user\extensions\`；Linux 标准：`~/.local/share/com.tauritavern.client/data/default-user/extensions/`；便携版：`<TT目录>/data/default-user/extensions/`）重启 TT，再在控制台「高级设置 → 运行节点」粘贴本机伴生节点或远端节点的 `agy-node://v1/...` 配对串即可。
 
 *(如果不想手动解压，也可以直接展开上方对应的 Windows / Linux / Docker 一键脚本，选接入现有酒馆并按需跳过本机 `agy`。)*
 
@@ -158,8 +203,9 @@ bash agy-bridge/docker-setup.sh status                                          
 
 ### 首次使用只需 1 步
 
-- **完整安装（本机 / 容器已装 `agy`）**：浏览器打开酒馆地址 → 点击右上角 **「控制中心」→「网页登录」**，用你**本人的 Google 账号**授权一次；授权成功后接口自动变绿灯，回到聊天界面即可对话（无需手动点 Connect）。
-- **只装酒馆前后端（免本机 `agy`，连远端节点）**：重启酒馆后打开 **「控制中心」→「账号登录」→「高级设置」→「运行节点」→「+ 添加远端节点」**，粘贴远端节点提供的 `agy-node://v1/...` 配对串保存并启用即可。
+- **原版 SillyTavern 完整安装（本机 / 容器已装 `agy`）**：浏览器打开酒馆地址 → 点击右上角 **「控制中心」→「网页登录」**，用你**本人的 Google 账号**授权一次；授权成功后接口自动变绿灯，回到聊天界面即可对话（无需手动点 Connect）。
+- **TauriTavern 完整安装（本机伴生节点）**：双击 TT 目录内的 **`启动TauriTavern(含AGY).bat`**（Windows）或点应用菜单 **`TauriTavern (AGY)`**（Linux）→ 点底部状态栏 **「控制台」→「网页登录」** 授权一次即可开始对话。
+- **纯酒馆插件 / TT 扩展（免本机 `agy`，连远端节点）**：重启酒馆（ST 或 TT）→ 打开 **「控制台 / 控制中心」→「账号登录」→「高级设置」→「运行节点」→「+ 添加远端节点」**，粘贴远端节点提供的 `agy-node://v1/...` 配对串保存并启用即可。
 
 > [!TIP]
 > - `agy` CLI 的登录态与 Antigravity 桌面端相互独立，即使在桌面端侧边栏内首次使用，也需点一次「网页登录」，授权后会持久保存。
@@ -434,6 +480,16 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
   3. **原生 Skill 模式**：原生 Skill 正文独立存放在插件隔离工作区的 `.agents/skills/` 目录中，不占用 `AGENTS.md`；启用条目时仅会在 `AGENTS.md` 末尾追加一段约 435–627 B 的固定只读例外说明，并计入 `24,000 B` 总上限（切换后对已有会话点「换新会话」生效）。
 - **强制读取 / 按需读取切换**：默认 **「强制读取」**（会话首次未读时必先读完全文，已读不重读）；切为 **「按需读取」** 则仅在剧情相关时触发读取。
 - **只读导入与宏展开**：支持一键读取酒馆当前活跃预设、上传预设 JSON 勾选导入及手动新建，全程绝不修改酒馆原预设；发消息前在内存中静默展开 `{{char}}` / `{{user}}` 等酒馆宏并按哈希增量同步，内容无变化时零网络请求、零写盘。
+
+</details>
+
+<details>
+<summary><strong>TauriTavern（TT 酒馆）专属架构与多端特性</strong></summary>
+
+- **统一配对串、单节点双栈服务**：无需为 TT 单独搭建新后端，`remote-node` 同时挂载原版 ST 路由与 TT 桥接路由，同一条 `agy-node://v1/...` 配对串可同时接入原版 ST 与多台 TT 客户端。
+- **多 TT 客户端物理隔离**：每台设备上的 TT 客户端自动生成独立 `ttClientId` 与专属 `uiToken`，在运行节点按独立目录隔离工作区、账本与会话所有权，多台手机/电脑连同一节点也绝不串会话。
+- **TT 本地用量账本与外部 API 无损共存**：调用明细增量同步并持久化到 TT 本地 `IndexedDB`（删除节点后历史统计依然保留）；自动管理专属 `AGY Tavern Bridge` 连接配置，切去外部 API 时状态栏自动收起让路并支持一键「切回 ACP」，删除节点按事务无损还原原配置。
+- **多端细节打磨**：状态栏与 5 页签控制台针对手机 / 平板（`340px–1080px`）精细分档排布；手机后台省电切回前台或网络恢复时自动单次探活恢复 TT 宿主在线状态；Linux WebKitGTK 环境下自动启用向上锚定的深色自绘模型菜单，解决白底白字与全屏菜单截断问题。
 
 </details>
 
