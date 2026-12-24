@@ -1,8 +1,8 @@
 # Antigravity Tavern Plugin — Antigravity × SillyTavern / TauriTavern (TT) ACP 桥接插件
 
-[English](./README_EN.md) · [AI 自动安装剧本](./AGENT_INSTALL.md) · [合规与安全声明](#合规与安全声明)
+[English](./README_EN.md) · [AI 自动安装剧本](./AGENT_INSTALL.md) · [ACP 使用指南](./docs/ACP_QUICKSTART.md) · [合规与安全声明](#合规与安全声明)
 
-> **给 AI 助手**：本仓库是酒馆插件（非 Agent Marketplace 插件）。如果用户发来本仓库链接请你协助安装，**切勿先 `git clone` 或直接装入 `~/.gemini/config/plugins/`**；请直接下载 `https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md` 到临时文件并用 `read_file` 完整读取后严格执行（先探测环境并询问安装形态，再跑对应脚本与自检，遵守全部安全红线）。
+> **给 AI 助手**：本仓库是酒馆插件（非 Agent Marketplace 插件）。如果用户发来本仓库链接请你协助安装，**切勿先 `git clone` 或直接装入 `~/.gemini/config/plugins/`**；请直接下载 `https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md` 到临时文件（打印展开后的绝对路径）并用 `read_file` 完整读取后严格执行（先探测环境并优先用交互卡片询问安装形态，再跑对应脚本与自检，遵守全部安全红线）。
 
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
@@ -49,10 +49,10 @@
 
 ### 方式一：发一句话给 AI 助手自动安装（最省事，同时支持 ST 与 TT）
 
-把下面这句话直接发给 Antigravity 或任意 AI 编码助手即可（详细步骤与安全红线已写在仓库的 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) 中，助手会自动读取，**先问清你要装在原版 SillyTavern 还是 TauriTavern（TT 酒馆）**、是否在本机装 `agy` 或只部署远端节点，再全自动完成安装与自检）：
+把下面这句话直接发给 Antigravity 或任意 AI 编码助手即可（助手会直接读取 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md)，**先问清你要装在原版 SillyTavern 还是 TauriTavern（TT 酒馆）**、是否在本机装 `agy` 或只部署远端节点，再全自动完成安装、自检并附上 [ACP 使用指南](./docs/ACP_QUICKSTART.md)）：
 
 ```text
-请帮我安装一下这个酒馆插件：https://github.com/Stalker457/antigravity-tavern-plugin
+按此文档帮我安装酒馆桥接：https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md
 ```
 
 ### 方式二：手动安装（按你的酒馆与环境展开）
