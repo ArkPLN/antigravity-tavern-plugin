@@ -3385,7 +3385,7 @@ function Write-NodeLaunchers {
     'if errorlevel 1 pause'
   )
   $stop = $common + @(
-    'powershell.exe -NoProfile -File ".\scripts\setup-windows.ps1" -NodeStop -InstallDir "%CD%" -NonInteractive'
+    'powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\setup-windows.ps1" -NodeStop -InstallDir "%CD%" -NonInteractive'
     'if errorlevel 1 pause'
   )
   $pairDataArg = ''
@@ -3786,6 +3786,9 @@ function Parse-SetupArgs {
     NodeName = ''
     PublicEndpoint = ''
   }
+  $explicitNodeMode = $false
+  $actionUpdate = $false
+  $actionUninstall = $false
   $i = 0
   while ($i -lt $RawArgs.Count) {
     $tok = [string]$RawArgs[$i]
@@ -3798,13 +3801,13 @@ function Parse-SetupArgs {
         $opts.ClientMode = $requested
         $i++
       }
-      '^(-Update|--update)$' { $opts.Mode = 'update'; $i++ }
-      '^(-Uninstall|--uninstall)$' { $opts.Mode = 'uninstall'; $i++ }
-      '^(-NodeMode|--node-mode)$' { $opts.Mode = 'node'; $i++ }
-      '^(-Pair|--pair)$' { $opts.Mode = 'node'; $opts.Pair = $true; $i++ }
+      '^(-Update|--update)$' { $actionUpdate = $true; $opts.Mode = 'update'; $i++ }
+      '^(-Uninstall|--uninstall)$' { $actionUninstall = $true; $opts.Mode = 'uninstall'; $i++ }
+      '^(-NodeMode|--node-mode)$' { $explicitNodeMode = $true; $opts.Mode = 'node'; $i++ }
+      '^(-Pair|--pair)$' { $explicitNodeMode = $true; $opts.Mode = 'node'; $opts.Pair = $true; $i++ }
       '^-NodeStop$' { $opts.Mode = 'node-stop'; $i++ }
-      '^(-NodeUpdate|--node-update)$' { $opts.Mode = 'node-update'; $i++ }
-      '^(-NodeUninstall|--node-uninstall)$' { $opts.Mode = 'node-uninstall'; $i++ }
+      '^(-NodeUpdate|--node-update)$' { $explicitNodeMode = $true; $actionUpdate = $true; $opts.Mode = 'node-update'; $i++ }
+      '^(-NodeUninstall|--node-uninstall)$' { $explicitNodeMode = $true; $actionUninstall = $true; $opts.Mode = 'node-uninstall'; $i++ }
       '^(-RepoUrl|--repo)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
         $opts.RepoUrl = [string]$RawArgs[$i + 1]; $i += 2
@@ -3815,7 +3818,14 @@ function Parse-SetupArgs {
       }
       '^(-Mode|--mode)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
-        $opts.Mode = [string]$RawArgs[$i + 1]; $i += 2
+        $modeVal = [string]$RawArgs[$i + 1]
+        $modeNorm = $modeVal.Trim().ToLowerInvariant()
+        if ($modeNorm -eq 'node') { $explicitNodeMode = $true }
+        elseif ($modeNorm -eq 'update') { $actionUpdate = $true }
+        elseif ($modeNorm -eq 'uninstall') { $actionUninstall = $true }
+        elseif ($modeNorm -eq 'node-update') { $explicitNodeMode = $true; $actionUpdate = $true }
+        elseif ($modeNorm -eq 'node-uninstall') { $explicitNodeMode = $true; $actionUninstall = $true }
+        $opts.Mode = $modeVal; $i += 2
       }
       '^(-StRoot|--st-root)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
@@ -3863,6 +3873,14 @@ function Parse-SetupArgs {
       }
       default { $i++ }
     }
+  }
+  if ($actionUpdate -and $actionUninstall) {
+    throw 'Cannot combine -Update and -Uninstall.'
+  }
+  if ($explicitNodeMode) {
+    if ($actionUpdate) { $opts.Mode = 'node-update' }
+    elseif ($actionUninstall) { $opts.Mode = 'node-uninstall' }
+    elseif ($opts.Pair) { $opts.Mode = 'node' }
   }
   return $opts
 }
@@ -4101,7 +4119,7 @@ function Invoke-AgyTavernSetup {
     }
     Write-Host $script:M.node_start_bat_hint
     $quotedDir = "'" + $InstallDir.Replace("'", "''") + "'"
-    $setup = "powershell.exe -File '" + (Join-Path $InstallDir 'scripts\setup-windows.ps1').Replace("'", "''") + "'"
+    $setup = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File '" + (Join-Path $InstallDir 'scripts\setup-windows.ps1').Replace("'", "''") + "'"
     Write-Host (Format-Msg $script:M.node_commands @($setup, " -InstallDir $quotedDir"))
     Write-Host (Format-Msg $script:M.node_boot_hint @((Get-NodeStartupPath)))
     return

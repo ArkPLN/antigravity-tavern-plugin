@@ -2,7 +2,7 @@
 
 [简体中文](./README.md) | **English** · [AI Install SOP](./AGENT_INSTALL.md)
 
-> **For AI Agents**: When a user asks you to install this repository, read and follow [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) directly (detect the environment, ask which install mode the user wants, run the matching installer, verify health checks, and obey all safety boundaries).
+> **For AI Agents**: This repository is a tavern plugin (not an Agent Marketplace plugin). When a user asks you to install it, fetch and strictly follow [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) (raw URL: `https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md` — detect the environment, ask which tavern & install mode the user wants, run the matching installer, verify health checks, and obey all safety boundaries).
 
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
@@ -55,7 +55,7 @@ A zero-dependency, compliant **SillyTavern & TauriTavern (TT) ACP bridge plugin*
 Send this single line to Antigravity or any AI coding assistant — all install steps, safety boundaries, and health checks are documented in [`AGENT_INSTALL.md`](./AGENT_INSTALL.md). The assistant will ask **whether you are installing for SillyTavern or TauriTavern (TT)** and whether you want local `agy`, remote-only client mode, or a standalone Remote ACP Node:
 
 ```text
-Please install this SillyTavern / TauriTavern plugin for me: https://github.com/Stalker457/antigravity-tavern-plugin
+Please fetch and strictly follow AGENT_INSTALL.md in this repository to install the SillyTavern / TauriTavern plugin for me: https://github.com/Stalker457/antigravity-tavern-plugin
 ```
 
 ### Option 2: Manual Installation (Expand Your Tavern & Environment)

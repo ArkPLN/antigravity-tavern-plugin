@@ -9,6 +9,10 @@
 - **插件构成**：原版 SillyTavern 为服务端插件 `plugins/agy-tavern-bridge/` + 前端扩展 `public/scripts/extensions/third-party/agy-tavern-bridge-ui/`（两者缺一不可，不能只用网页 Git URL 安装）；TauriTavern（TT 酒馆）仅需前端扩展 `data/default-user/extensions/agy-tavern-bridge-tt/`（搭配本机伴生节点或远端 `agy-tavern-node` 使用，也支持直接在 TT 内用独立扩展仓库 URL 安装）
 - **默认引擎**：ACP 模式（`engineMode` 缺省即 `"acp"`），安装后无需额外改接口
 
+> **给 Antigravity 等内置插件商店的 AI Agent 的特别消歧**：
+> - 本仓库是**酒馆（SillyTavern / TauriTavern）插件**，**不是** Agent Marketplace 商店插件；**切勿**因为 `search_marketplace` 搜不到而拒绝安装或引导用户去商店搜索。
+> - 虽然本仓库根目录包含可选的 `plugin.json`（仅用于 Windows `-Mode desktop` 侧边栏内嵌形态），但**严禁**跳过第 2 节直接把仓库安装到 `~/.gemini/config/plugins/`；务必先探测环境并按 2.2 节问清用户目标酒馆与安装形态。
+
 ---
 
 ## 0. 执行摘要
@@ -86,35 +90,39 @@ docker version --format '{{.Server.Version}}' 2>/dev/null
 >
 > *(如果环境里同时有本机和 Docker，也请顺便告诉我装在本机还是 Docker；如果已有安装只需**更新**或**卸载**也可以直接说。)*
 
-拿到用户回答后，按第 3 节对应路径全自动执行。
-- 若用户选择 **TauriTavern（选项 4 或 5）** 但未给出 TT 路径，先做只读探测（Windows 检查常见安装目录与快捷方式，Linux 检查 `command -v tauri-tavern` / `/usr/bin/tauri-tavern` / `~/Applications` 等）；探测到唯一路径则直接传入 `-TtExe` / `--tt-exe`，探测不到或多于一个时停下来让用户确认路径。
+拿到用户回答后，按第 3 节**相同编号（`1 / 1b / 2 / 3 / 4 / 5 / 6`）**对应路径全自动执行。
+- 若用户选择**接入现有 SillyTavern（选项 2 或 3）**但未给出路径，先做只读探测（Windows 检查常见安装目录及桌面/开始菜单快捷方式指向，Linux 检查 `~/SillyTavern`、`~/sillytavern`、`/opt/SillyTavern` 等含 `server.js` 与 `public/` 的目录）；虽然脚本非交互模式下也支持在**唯一命中**时自动选择（0 或多个时报错），提前探测并显式传入 `-StRoot` / `--st-root` 更稳妥；探测不到或多于一个时停下来让用户确认路径。
+- 若用户选择 **TauriTavern（选项 4 或 5）**但未给出 TT 路径，先做只读探测（Windows 检查常见安装目录与快捷方式，Linux 检查 `command -v tauri-tavern` / `/usr/bin/tauri-tavern` / `~/Applications` 等）；探测到唯一路径则直接传入 `-TtExe` / `--tt-exe`，探测不到或多于一个时停下来让用户确认路径。
 
 ---
 
 ## 3. 按环境与形态执行安装
 
+> **网络超时 / 代理兜底**：如果下载 `raw.githubusercontent.com` 失败或超时，**严禁自行寻找未知第三方镜像或改写下载源**；请直接停下来向用户询问本机代理地址（如 `http://127.0.0.1:7890`），再通过该代理下载脚本并透传给安装脚本的 `-Proxy` / `--proxy` 参数。
+
 ### 3.1 Windows（PowerShell）
 
 **注意事项**：
 - PowerShell 5.1 默认 `Restricted` 策略会拦 `.ps1` 文件，执行本地脚本统一加 `-ExecutionPolicy Bypass`；
-- 裸机缺 Node.js / Git / `agy` 时不需要提前手工安装，脚本会自动补装（选择 `-SkipAgy` 时会跳过 `agy`）。
+- 裸机缺 Node.js / Git / `agy` 时不需要提前手工安装，脚本会自动补装（选择 `-SkipAgy` 时会跳过 `agy`）；
+- **避免跨会话丢变量**：不要用临时变量 `$s` 跨多次命令调用，下载与执行统一使用字面路径 `"$env:TEMP\agy-setup-windows.ps1"`（执行完后可用 `Remove-Item "$env:TEMP\agy-setup-windows.ps1" -Force` 清理）。
 
-先将脚本下载到临时文件，再按用户所选形态执行**对应的一条命令**：
+先将脚本下载到临时文件，再按 **2.2 节用户所选编号**执行对应命令：
 
 ```powershell
-$s = "$env:TEMP\agy-setup-windows.ps1"
-Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1" -OutFile $s
+Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-windows.ps1" -OutFile "$env:TEMP\agy-setup-windows.ps1"
 ```
 
-| 用户选择的形态 | 执行命令 |
+| 对应 2.2 节选项 | 执行命令 |
 | :--- | :--- |
-| 1. 新装独立酒馆 + 本机 `agy` | `powershell -ExecutionPolicy Bypass -File $s -Mode cli -NonInteractive` |
-| 1b. 注册为 Antigravity 桌面端内置插件 | `powershell -ExecutionPolicy Bypass -File $s -Mode desktop -NonInteractive` |
-| 2. 接入现有 ST + 本机 `agy` | `powershell -ExecutionPolicy Bypass -File $s -Mode external -StRoot "<酒馆路径>" -NonInteractive` |
-| 2b. 接入现有 TauriTavern + 本机 `agy` | `powershell -ExecutionPolicy Bypass -File $s -Mode tauritavern -TtExe "<TT路径>" -NonInteractive`（自动识别标准/便携版扩展目录并在 TT 目录内生成 `启动TauriTavern(含AGY).bat`，可用 `-Mode tt`，支持 `-TtDataDir` 显式覆写） |
-| 3. 只装酒馆插件（免本机 `agy`） | 接现有 ST：`powershell -ExecutionPolicy Bypass -File $s -Mode external -StRoot "<酒馆路径>" -SkipAgy -NonInteractive`<br>接现有 TT：`powershell -ExecutionPolicy Bypass -File $s -Mode tauritavern -TtExe "<TT路径>" -SkipAgy -NonInteractive`<br>新装纯 ST：`powershell -ExecutionPolicy Bypass -File $s -Mode cli -SkipAgy -NonInteractive` |
-| 4. 只部署为远端运行节点（不装酒馆） | `powershell -ExecutionPolicy Bypass -File $s -NodeMode -NonInteractive`（可按需加 `-NodeNetMode vpn\|lan\|public\|proxy`、`-NodePort <端口>`） |
-| 更新 / 卸载 | 更新：`-Update -NonInteractive`（自动继承 `-SkipAgy` 偏好，恢复本机 `agy` 加 `-WithAgy`）<br>卸载：`-Uninstall -NonInteractive` |
+| **1.** 新装独立 ST + 本机 `agy` | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -Mode cli -NonInteractive` |
+| **1b.** 注册为 Antigravity 桌面端内置插件 | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -Mode desktop -NonInteractive` |
+| **2.** 接入现有 ST + 本机 `agy` | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -Mode external -StRoot "<酒馆路径>" -NonInteractive` |
+| **3.** 仅安装 ST 前后端插件（免本机 `agy`） | 接现有 ST：`powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -Mode external -StRoot "<酒馆路径>" -SkipAgy -NonInteractive`<br>新装纯 ST：`powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -Mode cli -SkipAgy -NonInteractive` |
+| **4.** 接入现有 TauriTavern + 本机 `agy` | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -Mode tauritavern -TtExe "<TT路径>" -NonInteractive`（自动识别标准/便携版扩展目录并在 TT 目录内生成 `启动TauriTavern(含AGY).bat` 与 `查看AGY配对串.bat`，可用 `-Mode tt`，支持 `-TtDataDir` 显式覆写） |
+| **5.** 仅安装 TauriTavern 前端扩展（免本机 `agy`） | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -Mode tauritavern -TtExe "<TT路径>" -SkipAgy -NonInteractive`（若用户仅需扩展或无本地路径，也可直接引导在 TT「扩展 → 安装扩展」填 `https://github.com/Stalker457/agy-tavern-bridge-tt`） |
+| **6.** 只部署为远端运行节点 `agy-tavern-node` | `powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-setup-windows.ps1" -NodeMode -NonInteractive`（可按需加 `-NodeNetMode vpn\|lan\|public\|proxy`、`-NodePort <端口>`） |
+| **更新 / 卸载** | **酒馆插件**：更新 `-Update -NonInteractive`（自动继承 `-SkipAgy`，恢复本机 `agy` 加 `-WithAgy`）· 卸载 `-Uninstall -NonInteractive`<br>**远端节点**：更新 `-NodeUpdate -NonInteractive`（也兼容 `-NodeMode -Update`）· 卸载 `-NodeUninstall -NonInteractive`（也兼容 `-NodeMode -Uninstall`） |
 
 > 可选参数：`-Port <端口>`（新装时指定端口，省略则随机分配 `10001–59999`）、`-Proxy http://<host>:<port>`。
 > 接入现有 SillyTavern（`-Mode external -NonInteractive`）时，脚本**不会擅自改写 `config.yaml`**；如检查发现 `enableServerPlugins` 未设为 `true`，须先询问用户确认，再备份为 `config.yaml.agy-bak` 并开启，然后重启该酒馆生效（或提示用户双击酒馆目录中的 `enable-agy-plugin.bat`）。
@@ -123,21 +131,21 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalk
 
 ### 3.2 Linux / WSL2 / 服务器
 
-先用 `mktemp` 下载临时脚本（避免写死 `/tmp/` 撞权限），再执行**对应的一条命令**：
+> **跨会话提醒**：以下 `mktemp` 下载、执行与 `rm -f` **必须放在同一条 shell 命令（同一会话）中**，否则 `$s` 变量会丢失：
+> ```bash
+> s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o "$s" && bash "$s" <下表参数>; rm -f "$s"
+> ```
+> 若当前 Agent 工具禁止使用 `&&`/`;` 串联命令，改用用户家目录固定临时路径 `"$HOME/.agy-setup-tmp.sh"`（避免在共享 `/tmp` 写死固定文件名）分步 `curl -fsSL ... -o "$HOME/.agy-setup-tmp.sh"` → `bash "$HOME/.agy-setup-tmp.sh" <下表参数>` → `rm -f "$HOME/.agy-setup-tmp.sh"`。
 
-```bash
-s=$(mktemp /tmp/agy-setup.XXXXXX.sh)
-curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh -o "$s"
-```
-
-| 用户选择的形态 | 执行命令（跑完后 `rm -f "$s"`） |
+| 对应 2.2 节选项 | 传给 `setup-linux.sh` 的参数 |
 | :--- | :--- |
-| 1. 新装独立酒馆 + 本机 `agy`（systemd 后台，推荐） | `bash "$s" --mode systemd --non-interactive`（无 systemd 自动降级前台脚本；或用 `--mode headless`） |
-| 2. 接入现有 ST + 本机 `agy` | `bash "$s" --mode external --st-root "<酒馆路径>" --non-interactive` |
-| 2b. 接入现有 TauriTavern + 本机 `agy` | `bash "$s" --mode tauritavern --tt-exe "<TT路径>" --non-interactive`（自动识别标准/便携版扩展目录并生成 `start-tauritavern.sh` 与应用菜单项 `TauriTavern (AGY)`，可用 `--mode tt`，支持 `--tt-data-dir`） |
-| 3. 只装酒馆插件（免本机 `agy`） | 接现有 ST：`bash "$s" --mode external --st-root "<酒馆路径>" --skip-agy --non-interactive`<br>接现有 TT：`bash "$s" --mode tauritavern --tt-exe "<TT路径>" --skip-agy --non-interactive`<br>新装纯 ST：`bash "$s" --mode systemd --skip-agy --non-interactive` |
-| 4. 只部署为远端运行节点（不装酒馆） | `bash "$s" --mode node --non-interactive`（可按需加 `--node-net-mode vpn\|lan\|public\|proxy`、`--port <端口>`） |
-| 启停 / 更新 / 卸载 | 启停：`--toggle` · 更新：`--update --non-interactive`（自动继承 `--skip-agy`，恢复加 `--with-agy`）· 卸载：`--uninstall --non-interactive` |
+| **1.** 新装独立 ST + 本机 `agy`（systemd 后台，推荐） | `--mode systemd --non-interactive`（无 systemd 自动降级前台脚本；或显式用 `--mode headless --non-interactive`） |
+| **2.** 接入现有 ST + 本机 `agy` | `--mode external --st-root "<酒馆路径>" --non-interactive` |
+| **3.** 仅安装 ST 前后端插件（免本机 `agy`） | 接现有 ST：`--mode external --st-root "<酒馆路径>" --skip-agy --non-interactive`<br>新装纯 ST：`--mode systemd --skip-agy --non-interactive` |
+| **4.** 接入现有 TauriTavern + 本机 `agy` | `--mode tauritavern --tt-exe "<TT路径>" --non-interactive`（自动识别标准/便携版扩展目录并生成 `start-tauritavern.sh`、`show-agy-pair.sh` 与应用菜单项 `TauriTavern (AGY)`，可用 `--mode tt`，支持 `--tt-data-dir`） |
+| **5.** 仅安装 TauriTavern 前端扩展（免本机 `agy`） | `--mode tauritavern --tt-exe "<TT路径>" --skip-agy --non-interactive`（或直接引导在 TT「扩展 → 安装扩展」填 `https://github.com/Stalker457/agy-tavern-bridge-tt`） |
+| **6.** 只部署为远端运行节点 `agy-tavern-node` | `--mode node --non-interactive`（可按需加 `--node-net-mode vpn\|lan\|public\|proxy`、`--port <端口>`） |
+| **启停 / 更新 / 卸载** | **酒馆插件**：启停 `--toggle` · 更新 `--update --non-interactive`（自动继承 `--skip-agy`，恢复加 `--with-agy`）· 卸载 `--uninstall --non-interactive`<br>**远端节点**：更新 `--mode node --update --non-interactive` · 卸载 `--mode node --uninstall --non-interactive` |
 
 **注意事项**：
 - 装完 `agy` 后若当前 shell 找不到命令，在同一 shell 内执行 `export PATH="$HOME/.local/bin:$HOME/.agy/bin:$PATH"` 再自检，不要擅自改用户的 `.bashrc` / `.profile`；
@@ -148,20 +156,20 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 
 ### 3.3 Docker / NAS
 
-先用 `mktemp` 下载脚本：
+> **跨会话提醒**：与 Linux 一致，下载、执行与清理**必须在同一条命令（同一会话）中完成**，否则 `$s` 会丢失：
+> ```bash
+> s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" <下表参数>; rm -f "$s"
+> ```
+> 若工具禁止 `&&`/`;` 串联，改用 `"$HOME/.agy-docker-tmp.sh"` 分步下载、执行后再 `rm -f "$HOME/.agy-docker-tmp.sh"`。
 
-```bash
-s=$(mktemp /tmp/agy-docker.XXXXXX.sh)
-curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s"
-```
-
-| 用户选择的形态 | 执行命令（跑完后 `rm -f "$s"`） |
+| 对应 2.2 节选项 | 传给 `docker-setup.sh` 的参数 |
 | :--- | :--- |
-| 1. 已有酒馆容器叠加完整模式（含容器内 `agy`） | `bash "$s" enable --non-interactive` |
-| 1b. 全新裸机从零拉起官方酒馆 + 完整模式 | `bash "$s" enable --init-st --non-interactive`（指定端口加 `--st-port <端口>`） |
-| 3. 已有酒馆容器只装前后端插件（免 `agy`，不重建镜像） | `bash "$s" enable --remote-only --non-interactive`（离线包可加 `--bundle-file <tar.gz>` 或 `--bundle-dir <目录>`） |
-| 4. 独立部署远端运行节点容器（不碰酒馆容器） | `bash "$s" node-enable --non-interactive`（可加 `--node-port <端口>`、`--node-net-mode ...`） |
-| 更新 / 状态 / 卸载 | 更新：`bash agy-bridge/docker-setup.sh update` · 状态：`status` · 卸载：`uninstall`（节点运维用 `~/.agy-tavern-node-docker/docker-setup.sh node-update\|node-pair\|node-uninstall`） |
+| **1.** 全新裸机从零拉起官方 ST 容器 + 本机（容器内）`agy` | `enable --init-st --non-interactive`（指定端口加 `--st-port <端口>`） |
+| **2.** 已有 ST 容器叠加完整模式（含容器内 `agy`） | `enable --non-interactive` |
+| **3.** 已有 ST 容器仅装前后端插件（免 `agy`，不重建镜像） | `enable --remote-only --non-interactive`（离线包可加 `--bundle-file <tar.gz>` 或 `--bundle-dir <目录>`） |
+| **4 / 5.** TauriTavern（TT 酒馆） | TT 为本地桌面/移动端原生客户端，不在 Docker 容器内运行；请在桌面端改走 **3.1 Windows / 3.2 Linux**，或直接在 TT 内粘贴 `https://github.com/Stalker457/agy-tavern-bridge-tt` 安装扩展，并在 Docker 中执行下方 **6.** 部署远端节点供 TT 连接 |
+| **6.** 独立部署远端运行节点容器（不碰酒馆容器） | `node-enable --non-interactive`（可加 `--node-port <端口>`、`--node-net-mode ...`） |
+| **更新 / 状态 / 卸载** | 酒馆容器：`bash agy-bridge/docker-setup.sh update\|status\|uninstall`<br>节点容器：`bash ~/.agy-tavern-node-docker/docker-setup.sh node-update\|node-pair\|node-uninstall` |
 
 **关键说明**：
 - 脚本不修改用户既有 `docker-compose.yml` 与 `config/config.yaml`，新增文件统一在 `<ST目录>/agy-bridge/`；
@@ -196,7 +204,8 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 
 - **Windows `-Mode desktop`**：`agy plugin validate "$HOME\.gemini\config\plugins\antigravity-tavern-plugin"` 退出码 `0` + 确认插件安装目录内已生成启动脚本与访问地址。
 - **Windows `-Mode cli`**：`agy --version` 正常输出 + `Test-Path "$HOME\antigravity-tavern-plugin\启动酒馆.bat"` 为真 + 已打印访问地址。
-- **TauriTavern（Windows / Linux）**：确认目标 TT 扩展目录内已存在 `agy-tavern-bridge-tt/manifest.json` 与 `index.js`；完整模式同时确认伴生启动器与配对查看脚本已生成（Windows `<TT目录>\启动TauriTavern(含AGY).bat` 与 `查看AGY配对串.bat`，Linux `<插件目录>/start-tauritavern.sh`、`show-agy-pair.sh` 及默认路径 `~/.local/share/applications/agy-tauritavern.desktop`）。
+- **Windows `-Mode external`（含本机 `agy`）**：`agy --version` 正常输出 + 确认 `<ST根目录>\plugins\agy-tavern-bridge\index.mjs` 与 `<ST根目录>\public\scripts\extensions\third-party\agy-tavern-bridge-ui\index.js` 已落位 + 检查 `config.yaml` 中 `enableServerPlugins: true` 状态（未开启则按 M2 征得用户同意后再改）；若酒馆已启动，再探 `http://127.0.0.1:<st-port>/api/plugins/agy-tavern-bridge/health` 确认 `"ok": true`。
+- **TauriTavern（Windows / Linux）**：确认目标 TT 扩展目录内已存在 `agy-tavern-bridge-tt/manifest.json` 与 `index.js`；完整模式同时确认伴生启动器与配对查看脚本已生成（Windows `<TT目录>\启动TauriTavern(含AGY).bat` 与 `查看AGY配对串.bat`——若 `<TT目录>` 只读，如 `C:\Program Files\` 下无管理员权限，脚本会自动回退仅保存在 `$HOME\antigravity-tavern-plugin\`，此时核验该目录即可；Linux `<插件目录>/start-tauritavern.sh`、`show-agy-pair.sh` 及默认路径 `~/.local/share/applications/agy-tauritavern.desktop`）。
 - **Linux（`systemd` / `headless` / `external`）**：
   ```bash
   curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<st-port>/
@@ -242,6 +251,13 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 
 访问地址：<脚本打印的酒馆地址>
 
+启动方式（按实际安装形态仅保留对应一行）：
+- Windows 独立安装（-Mode cli）：先双击 %USERPROFILE%\antigravity-tavern-plugin\启动酒馆.bat 启动服务（保持黑框开启），再用浏览器打开上方地址；
+- Windows 桌面内置插件（-Mode desktop）：在 Antigravity 桌面端开启 [Antigravity Tavern](customization://antigravity-tavern-plugin)（如未显示请刷新或重启桌面端）进入侧边栏，或双击 %USERPROFILE%\antigravity-tavern-plugin\启动酒馆-浏览器模式.bat 在浏览器打开；
+- Linux 前台模式（--mode headless）：先运行 ~/antigravity-tavern-plugin/start-tavern.sh 启动服务，再访问上方地址；
+- Linux 后台模式（--mode systemd） / Docker：服务已在后台常驻运行，可直接打开上方地址；
+- 接入已有 SillyTavern（external）：按你原有方式启动或重启 SillyTavern 后访问上方地址。
+
 首次使用步骤：
 打开酒馆 → 点击右上角「控制中心」→ 点击「网页登录」→ 用你本人的 Google 账号完成授权即可开始对话（接口会自动配置并连接）。
 ```
@@ -268,7 +284,8 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
    - Linux / WSL2：bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh --mode node --pair
    - Docker / NAS：bash ~/.agy-tavern-node-docker/docker-setup.sh node-pair
 2. 在你的酒馆（原版 SillyTavern 或 TauriTavern）控制台中打开「控制中心 → 账号登录 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴配对串并保存启用；
-3. 启用后可在酒馆控制台直接点击「网页登录」完成该节点的 Google 账号授权。
+3. 启用后可在酒馆控制台直接点击「网页登录」完成该节点的 Google 账号授权；
+4. （仅 Windows 提醒）非交互安装默认未自动放行 Windows 防火墙；若走局域网/公网组网且其他设备连不上，请手动放行对应 TCP 端口（默认 18767）。
 ```
 
 ### D. TauriTavern（TT 酒馆）接入完成
@@ -303,7 +320,7 @@ TauriTavern 前端扩展已安装完成（未安装本机 agy，不影响你原�
 
 ### 附：必发给用户的《ACP 模式核心使用指南》（请完整输出，勿省略压缩）
 
-> **给 AI Agent 的强制要求**：本插件基于 **ACP 有状态增量会话** 运行，使用习惯与传统直连 API 酒馆差异较大。完成上述 A / B / C 任一交付步骤后，**请务必将下方 6 条使用指南完整输出给用户阅读**（保留结构、路径与关键数值，不要浓缩成一两句敷衍带过），再结束本次安装对话。
+> **给 AI Agent 的强制要求**：本插件基于 **ACP 有状态增量会话** 运行，使用习惯与传统直连 API 酒馆差异较大。完成上述 A / B / C / D 任一交付步骤后，**请务必将下方 6 条使用指南完整输出给用户阅读**（保留结构、路径与关键数值，不要浓缩成一两句敷衍带过），再结束本次安装对话。
 
 ```markdown
 ---
@@ -318,7 +335,7 @@ TauriTavern 前端扩展已安装完成（未安装本机 agy，不影响你原�
      - **`carbon`（高配进阶）**：额度充裕时可选，上限更高（预计缓存保活也偏长）；
      - **`helium`（现阶段不推荐）**：虽然速度快、文风尚可、账面价格便宜，但前缀缓存保活过短（实测仅约 **2～5 分钟**，最短 **2 分钟**即可能失效，超过 2 分钟便不再安全），正常阅读节奏下极易反复冷启动重算，反而消耗大量额度——**除非阅读与回复非常快，否则不建议在 ACP 酒馆中使用**。
    - **日常推理强度选 `medium`**：面对酒馆的大预设与长上下文更稳。**不推荐默认用 `low`**——酒馆大预设一次性输入后，跑 **2～3 轮**容易失去注意力或漏设定（仅在预设很精简、追求极限吐字速度时考虑 `low`）。`high` 仅在关键复杂推理节点按需临时切换。
-   - **倍率与额度参考**：以 Pro 订阅为例（周额度约 **$120**，5 小时窗口约 **$30**），相对倍率约为 **`hydrogen` / `helium` = 1x，`neon` = 2x，`carbon` = 8x**（注意：`helium` 因缓存过短易反复失效，实际长对话耗额往往明显高于账面倍率）。
+   - **倍率与额度参考**：以 Pro 订阅为例（周额度约 **120 美元**，5 小时窗口约 **30 美元**），相对倍率约为 **`hydrogen` / `helium` = 1x，`neon` = 2x，`carbon` = 8x**（注意：`helium` 因缓存过短易反复失效，实际长对话耗额往往明显高于账面倍率）。
 
 2. **如何保住前缀缓存（哪些操作会导致缓存归零）**
    - 以下情况会让当轮缓存归零（下一轮起自动恢复高命中，不会丢剧情）：
