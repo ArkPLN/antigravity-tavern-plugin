@@ -2,7 +2,7 @@
 
 [English](./README_EN.md) · [AI 自动安装剧本](./AGENT_INSTALL.md) · [合规与安全声明](#合规与安全声明)
 
-> **给 AI 助手**：本仓库是酒馆插件（非 Agent Marketplace 插件）。如果用户发来本仓库链接请你协助安装，请直接拉取并严格执行 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md)（原始直链：`https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md`；先探测环境并询问用户安装形态，再执行对应命令与自检，遵守全部安全红线）。
+> **给 AI 助手**：本仓库是酒馆插件（非 Agent Marketplace 插件）。如果用户发来本仓库链接请你协助安装，**切勿先 `git clone` 或直接装入 `~/.gemini/config/plugins/`**；请直接下载 `https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/AGENT_INSTALL.md` 到临时文件并用 `read_file` 完整读取后严格执行（先探测环境并询问安装形态，再跑对应脚本与自检，遵守全部安全红线）。
 
 [![Release](https://img.shields.io/github/v/release/Stalker457/antigravity-tavern-plugin?color=2563eb)](https://github.com/Stalker457/antigravity-tavern-plugin/releases)
 [![CI](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/Stalker457/antigravity-tavern-plugin/actions/workflows/ci.yml)
@@ -52,7 +52,7 @@
 把下面这句话直接发给 Antigravity 或任意 AI 编码助手即可（详细步骤与安全红线已写在仓库的 [`AGENT_INSTALL.md`](./AGENT_INSTALL.md) 中，助手会自动读取，**先问清你要装在原版 SillyTavern 还是 TauriTavern（TT 酒馆）**、是否在本机装 `agy` 或只部署远端节点，再全自动完成安装与自检）：
 
 ```text
-请直接下载并严格按照这个仓库里的 AGENT_INSTALL.md 帮我安装酒馆插件：https://github.com/Stalker457/antigravity-tavern-plugin
+请帮我安装一下这个酒馆插件：https://github.com/Stalker457/antigravity-tavern-plugin
 ```
 
 ### 方式二：手动安装（按你的酒馆与环境展开）

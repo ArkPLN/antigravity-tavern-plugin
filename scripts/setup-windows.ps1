@@ -4033,6 +4033,12 @@ function Invoke-AgyTavernSetup {
   if ($selectedMode -eq 'node-update') {
     Ensure-NodeJs
     Ensure-Git
+    if (-not $ExplicitInstallDir -and -not (Test-Path -LiteralPath (Join-Path $resolvedNodeRepo '.git'))) {
+      $detectedNodeRepo = Resolve-UpdateRepoDir -ExplicitInstallDir '' -DefaultInstallDir $DefaultInstallDir
+      if ($detectedNodeRepo -and (Test-Path -LiteralPath (Join-Path $detectedNodeRepo '.git'))) {
+        $resolvedNodeRepo = $detectedNodeRepo
+      }
+    }
     Update-RemoteNode -RepoDir $resolvedNodeRepo
     return
   }
