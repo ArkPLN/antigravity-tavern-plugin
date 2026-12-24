@@ -3371,7 +3371,7 @@ function Get-NodeDesktopDir {
 }
 
 function Write-NodeLaunchers {
-  param([string]$RepoDir, [string]$CommandLine)
+  param([string]$RepoDir, [string]$CommandLine, [string]$NodeDataDir = '')
   $common = @(
     '@echo off'
     'chcp 65001 >nul'
@@ -3388,9 +3388,19 @@ function Write-NodeLaunchers {
     'powershell.exe -NoProfile -File ".\scripts\setup-windows.ps1" -NodeStop -InstallDir "%CD%" -NonInteractive'
     'if errorlevel 1 pause'
   )
+  $pairDataArg = ''
+  if ($NodeDataDir) {
+    $pairDataArg = (' -NodeDataDir "{0}"' -f $NodeDataDir.Replace('%', '%%'))
+  }
+  $pair = $common + @(
+    'set "PATH=%LOCALAPPDATA%\agy\bin;%ProgramFiles%\nodejs;%ProgramFiles%\Git\cmd;%PATH%"'
+    ('powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\setup-windows.ps1" -Pair -InstallDir "%CD%"' + $pairDataArg)
+    'if errorlevel 1 pause'
+  )
   if ($RepoDir -and (Test-Path -LiteralPath $RepoDir -PathType Container)) {
     [void](Write-ManagedLauncher (Join-Path $RepoDir $script:M.bat_name_node) $launch)
     [void](Write-ManagedLauncher (Join-Path $RepoDir $script:M.bat_stop_node) $stop)
+    [void](Write-ManagedLauncher (Join-Path $RepoDir $script:M.tt_pair_bat_name) $pair)
   }
 }
 
@@ -3411,7 +3421,7 @@ function Start-RemoteNode {
   if ($env:AGY_REMOTE_NODE_DATA_DIR) { [IO.File]::WriteAllText($marker, $nodeDataPath) }
   $arguments += ' --data-dir "{0}"' -f $nodeDataPath.TrimEnd('\')
   $commandLine = '"{0}" {1}' -f $nodeExe, $arguments
-  Write-NodeLaunchers -RepoDir $RepoDir -CommandLine $commandLine
+  Write-NodeLaunchers -RepoDir $RepoDir -CommandLine $commandLine -NodeDataDir $nodeDataPath
   Set-NodeStartup -CommandLine $commandLine -RepoDir $RepoDir -Interactive $Interactive
   $errFile = Join-Path ([System.IO.Path]::GetTempPath()) ('agy-node-stderr-' + [Guid]::NewGuid().ToString('N') + '.log')
   $child = Start-Process -FilePath $nodeExe -ArgumentList $arguments -WorkingDirectory $RepoDir -WindowStyle Minimized -RedirectStandardError $errFile -PassThru
@@ -4023,7 +4033,11 @@ function Invoke-AgyTavernSetup {
     }
     foreach ($dir in @($InstallDir, (Get-NodeDesktopDir))) {
       if (-not $dir) { continue }
-      foreach ($name in @($script:M.bat_name_node, $script:M.bat_stop_node)) {
+      $removeNames = @($script:M.bat_name_node, $script:M.bat_stop_node)
+      if (-not (Test-Path -LiteralPath (Join-Path $dir $script:M.tt_bat_name) -PathType Leaf)) {
+        $removeNames += $script:M.tt_pair_bat_name
+      }
+      foreach ($name in $removeNames) {
         $p = Join-Path $dir $name
         [void](Remove-ManagedLauncher $p)
       }

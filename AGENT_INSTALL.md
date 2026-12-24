@@ -263,8 +263,8 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 远端运行节点已部署并启动。
 
 后续步骤：
-1. 出于安全红线，自动安装阶段不向日志打印密钥；请在你本机自己的终端里运行对应命令查看并复制 agy-node://v1/... 配对串：
-   - Windows（PowerShell）：powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1" -Pair
+1. 出于安全红线，自动安装阶段不向日志打印密钥；请在你本机获取并复制 agy-node://v1/... 配对串：
+   - Windows：直接双击插件目录（默认 %USERPROFILE%\antigravity-tavern-plugin\）内的「查看AGY配对串.bat」（自动复制到剪贴板），或在 PowerShell 运行 powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1" -Pair
    - Linux / WSL2：bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh --mode node --pair
    - Docker / NAS：bash ~/.agy-tavern-node-docker/docker-setup.sh node-pair
 2. 在你的酒馆（原版 SillyTavern 或 TauriTavern）控制台中打开「控制中心 → 账号登录 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴配对串并保存启用；

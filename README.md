@@ -526,7 +526,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
   bash scripts/setup-linux.sh --mode node --update     # 原地更新并重启服务
   bash scripts/setup-linux.sh --mode node --uninstall  # 卸载节点并保留数据
   ```
-- **Windows（PowerShell）**：主菜单选 `4`，或使用 `-NodeMode` / `-Pair` / `-NodeUpdate` / `-NodeUninstall`；安装后自动后台启动，可用插件安装目录内的 `停止远端节点.bat` 和 `启动远端节点.bat` 管理节点。
+- **Windows（PowerShell）**：主菜单选 `4`，或使用 `-NodeMode` / `-Pair` / `-NodeUpdate` / `-NodeUninstall`；安装后自动后台启动，可用插件安装目录内的 `启动远端节点.bat`、`停止远端节点.bat` 和 `查看AGY配对串.bat` 管理节点与随时查看复制配对串。
 - **Docker / NAS（独立 `agy-tavern-node` 容器，不碰已有酒馆容器）**：
   ```bash
   s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" node-enable; rm -f "$s"
