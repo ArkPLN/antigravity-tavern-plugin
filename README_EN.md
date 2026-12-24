@@ -17,13 +17,11 @@ A zero-dependency, compliant **SillyTavern & TauriTavern (TT) ACP bridge plugin*
 > - **Known Compatibility Note**: The underlying ACP protocol does not accept third-party synthetic tool-call results. Presets or extensions that rewrite user input or World Info into API-only tool-call result blocks (such as certain community presets like 小猫之神 / 双马尾) are incompatible; use standard text-assembled presets instead.
 
 > [!IMPORTANT]
-> **Upgrading to `v0.0.8` — Important Notes for Existing Users**
-> - **Linux / Docker / WSL users (upgrade strongly recommended)**: Official `agy >= 1.6.4` renamed the Linux on-disk OAuth token file to `antigravity-oauth-token-unified`. Older plugin versions can fail with `503 AUTHENTICATION_REQUIRED` on fresh installs or re-logins while quota checks still work. `v0.0.8+` is fully compatible with `<= 1.6.2`, `1.6.4`, and future variants (Windows / macOS use OS credential stores and are unaffected).
-> - **Windows / macOS desktop default `--gemini-dir .gemini-tavern` isolation (saves ~3.6k first-turn tokens)**: Blocks global `~/.gemini/` desktop plugins, Skills, and MCP definitions from inflating tavern prompts (baseline drops from ~`6,117` to `2,511` tokens). **Changes & trade-offs to know**:
->   1. Active sessions created under legacy `~/.gemini` will rebuild once on their first turn after upgrading (`0%` cache on that single turn, back to high cache hits from the next turn; chat history is untouched).
->   2. Global desktop `~/.gemini/` plugins, MCPs, Skills, and global rules are no longer injected into tavern chats (use the built-in Prompt Orchestration and Read-Only Tool Prompt Library instead).
->   3. New underlying ACP transcripts are stored under `~/.gemini-tavern/` rather than cluttering desktop `~/.gemini/` (Prompt Inspector remains backwards-compatible with both directories; Windows / macOS credentials stay in the OS credential store so no re-login is needed).
->   4. To opt out and revert to legacy `~/.gemini`, set `AGY_TAVERN_GEMINI_DIR=.gemini` and restart your tavern/node.
+> **Upgrading to `v0.0.8` — Quick Notes for Existing Users**
+> - **Linux / Docker / WSL users (upgrade strongly recommended)**: Official `agy 1.6.4+` breaks older plugin versions with `503` errors when sending messages (even though quota checks still work). Upgrading fixes this permanently.
+> - **Windows / macOS desktop isolation enabled by default**:
+>   - **Why**: Stops Antigravity Desktop plugins, Skills, and MCP tools from leaking into tavern chats, saving roughly **3.6k tokens** on every new session.
+>   - **What changes**: Existing active chats will **resync once on your first reply after upgrading** (`0%` cache for that single turn, normal high cache hit rate from the next turn; no chat history is lost). Global desktop plugins/rules no longer apply inside the tavern; no re-login is needed (to opt out, set `AGY_TAVERN_GEMINI_DIR=.gemini`).
 
 <table>
   <tr>
