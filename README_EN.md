@@ -70,7 +70,7 @@ TauriTavern runs as a native desktop/mobile client without a SillyTavern server-
 - **Path A — Local All-in-One (Desktop with local `agy`, Windows / Linux)**:
   1. Run the Windows or Linux one-command installer below and pick **`2` (Attach Existing Tavern) → `2` (TauriTavern)** (auto-discovers installed and portable TT builds; Windows also supports pressing `B` for a native file picker).
   2. Launch TT using the generated companion launcher: **`启动TauriTavern(含AGY).bat`** inside your TT directory on Windows (starts TT and the detached background node in parallel; exits the node when TT fully quits from the tray) or **`TauriTavern (AGY)`** in your Linux application menu (`start-tauritavern.sh`).
-  3. Open **Control Center → Web Login** in TT to sign in with your Google account and start chatting.
+  3. **First-time pairing & login (one-time)**: In TT open **Control Center → Advanced Settings → Running Nodes → Add Remote Node**, paste the local node's `agy-node://v1/...` pairing URI (re-view/copy anytime via **`查看AGY配对串.bat`** on Windows or `~/antigravity-tavern-plugin/show-agy-pair.sh` on Linux), save & enable, then click **Web Login** to sign in with your Google account.
 - **Path B — Remote-Only TT Client (Phone / Tablet / Desktop without local `agy`, Easiest)**:
   1. **Install the TT frontend extension** using any of the 3 options:
      - **Direct Git URL Install (Recommended, works on Mobile & Desktop)**: In TauriTavern open **Extensions → Install Extension**, paste `https://github.com/Stalker457/agy-tavern-bridge-tt`, install, and restart TT;
@@ -140,7 +140,7 @@ Detects running SillyTavern containers and overlays the bridge cleanly under `<s
 ## First-Time Setup (1 Step)
 
 - **SillyTavern full install (local / container `agy`)**: Open the SillyTavern URL → **Control Center** (`控制中心`) → click **Web Login** (`网页登录`) and sign in once with your **own Google account**. Once authorized, the API indicator turns green automatically.
-- **TauriTavern full install (local companion node)**: Launch via `启动TauriTavern(含AGY).bat` (Windows) or `TauriTavern (AGY)` in your Linux app menu → open **Control Center → Web Login** and sign in once.
+- **TauriTavern full install (local companion node)**: Launch via `启动TauriTavern(含AGY).bat` (Windows) or `TauriTavern (AGY)` in your Linux app menu → paste your local node's `agy-node://v1/...` pairing URI once under **Control Center → Advanced Settings → Running Nodes** (re-view via `查看AGY配对串.bat` / `show-agy-pair.sh`) → click **Web Login** once.
 - **Plugin / TT extension only (no local `agy`, remote node)**: Restart SillyTavern or TauriTavern → open **Control Center → Account Login → Advanced Settings → Running Nodes → Add Remote Node**, paste the `agy-node://v1/...` pairing URI, and save & enable.
 
 > [!TIP]

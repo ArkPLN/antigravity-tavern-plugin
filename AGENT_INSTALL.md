@@ -196,7 +196,7 @@ curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugi
 
 - **Windows `-Mode desktop`**：`agy plugin validate "$HOME\.gemini\config\plugins\antigravity-tavern-plugin"` 退出码 `0` + 确认插件安装目录内已生成启动脚本与访问地址。
 - **Windows `-Mode cli`**：`agy --version` 正常输出 + `Test-Path "$HOME\antigravity-tavern-plugin\启动酒馆.bat"` 为真 + 已打印访问地址。
-- **TauriTavern（Windows / Linux）**：确认目标 TT 扩展目录内已存在 `agy-tavern-bridge-tt/manifest.json` 与 `index.js`；完整模式同时确认伴生启动器已生成（Windows `<TT目录>\启动TauriTavern(含AGY).bat`，Linux `<插件目录>/start-tauritavern.sh` 及默认路径 `~/.local/share/applications/agy-tauritavern.desktop`）。
+- **TauriTavern（Windows / Linux）**：确认目标 TT 扩展目录内已存在 `agy-tavern-bridge-tt/manifest.json` 与 `index.js`；完整模式同时确认伴生启动器与配对查看脚本已生成（Windows `<TT目录>\启动TauriTavern(含AGY).bat` 与 `查看AGY配对串.bat`，Linux `<插件目录>/start-tauritavern.sh`、`show-agy-pair.sh` 及默认路径 `~/.local/share/applications/agy-tauritavern.desktop`）。
 - **Linux（`systemd` / `headless` / `external`）**：
   ```bash
   curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<st-port>/
@@ -279,8 +279,13 @@ TauriTavern 扩展与本机伴生节点已安装完成。
 - Windows：双击 TT 目录内的「启动TauriTavern(含AGY).bat」启动（并行拉起 TT 与后台本机节点，不再往桌面生成快捷方式；从系统托盘完全退出 TT 后自动清理节点）；
 - Linux：点击系统应用菜单中的「TauriTavern (AGY)」或运行插件目录内的 start-tauritavern.sh。
 
-首次使用步骤：
-通过上述伴生启动器打开 TauriTavern → 点击底部状态栏「控制台」→ 在「控制中心」点击「网页登录」，用你本人的 Google 账号完成授权即可开始对话（若未自动绑定本机节点，也可在「高级设置 → 运行节点」粘贴终端显示的 agy-node://v1/... 配对串）。
+首次使用步骤（仅首次需要粘贴一次配对串，之后自动记住）：
+1. 用上面的伴生启动器打开 TauriTavern（让本机节点在后台跑起来）；
+2. 获取本机节点配对串（出于安全红线，自动安装阶段不向日志打印密钥）：
+   - Windows：双击 TT 目录（或插件目录）内的「查看AGY配对串.bat」（会自动复制到剪贴板）；
+   - Linux：在终端运行 ~/antigravity-tavern-plugin/show-agy-pair.sh 复制配对串；
+3. 在 TT 中点击底部状态栏「控制台 → 控制中心 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴配对串并「保存并启用」；
+4. 启用后在「控制中心」点击「网页登录」，用你本人的 Google 账号完成授权即可开始对话。
 ```
 
 - **纯远端模式（`-SkipAgy` / `--skip-agy` / 独立扩展包，免本机 `agy`）**：
