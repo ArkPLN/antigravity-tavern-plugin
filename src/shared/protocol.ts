@@ -215,11 +215,36 @@ export interface AcpUsageOverview {
 /** 用量统计查询周期。 */
 export type AcpUsagePeriod = 'today' | '7d' | '30d' | 'all';
 
+export interface AcpLedgerChatIdentity {
+  kind: 'character' | 'group';
+  ownerId: string;
+  chatId: string;
+}
+
+export type AcpChatExistence = 'exists' | 'missing' | 'unknown';
+
+export interface AcpUsageChatOption {
+  chatRef?: string;
+  chatLabel: string;
+  count: number;
+}
+
 /** 单轮 ACP 调用脱敏账本记录（严禁含正文、提示词、密钥或令牌）。 */
 export interface AcpUsageLedgerRecord {
+  rawStTokens?: number;
+  estimatedSentTokens?: number;
+  sourceTurnNumber?: number;
+  turnStartedAt?: number;
+  chatRef?: string;
+  /** 仅服务端内部关联使用。 */
+  sessionRef?: string;
   id: number;
   /** 所属会话内的步序（按同一 ACP 会话从 1 开始计数，仅视图层下发，旧服务端缺省）。 */
   stepNumber?: number;
+  /** 所属酒馆对话内的累计序号（跨换新会话连续递增，仅视图层下发，旧服务端缺省）。 */
+  chatStepNumber?: number;
+  /** 所属酒馆对话当前保留的总记录数（仅视图层下发，旧服务端缺省）。 */
+  chatTotalCount?: number;
   ts: number;
   modelId: string;
   shortSessionId: string;
@@ -316,12 +341,23 @@ export interface OfficialQuotaSnapshot {
 
 /** `GET /ui/acp/usage` 响应体。 */
 export interface AcpUsageDashboardResponse {
+  filteredRecordCount?: number;
+  hasMore?: boolean;
+  nextCursor?: string;
+  chatOptions?: AcpUsageChatOption[];
   ok: boolean;
   period: AcpUsagePeriod;
   contextUsage: AcpContextUsage | null;
   summary: AcpUsageSummary;
   records: AcpUsageLedgerRecord[];
   totalRecordCount: number;
+  /**
+   * 经过 `nodeScope` 与当前 `period` 双重过滤后的记录总数。
+   *
+   * 与 {@link totalRecordCount}（节点筛选下的全周期总数）区分：分页模式下明细工具条
+   * 展示当前周期真实条数时必须优先使用本字段；旧服务端缺失时回落 `totalRecordCount`。
+   */
+  periodRecordCount?: number;
   quota: OfficialQuotaSnapshot;
   /**
    * 当前登录账号的**真实谷歌邮箱**（非敏感纯展示字符串，可为空串）。

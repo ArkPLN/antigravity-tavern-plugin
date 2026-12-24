@@ -1,6 +1,6 @@
 {
   "name": "antigravity-tavern-plugin",
-  "version": "0.0.7",
+  "version": "0.0.8",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -11,6 +11,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "package:st": "node scripts/package-st-bundle.mjs",
+    "package:tt": "node scripts/package-tt-extension.mjs",
     "test": "node scripts/test.mjs",
     "test:e2e": "node scripts/e2e/run-all.mjs",
     "deploy": "node scripts/install.mjs",

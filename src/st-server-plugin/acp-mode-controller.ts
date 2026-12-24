@@ -55,6 +55,7 @@ import type {
   AcpUsageOverview,
   BridgeEngineMode,
   OfficialQuotaSnapshot,
+  AcpChatExistence,
   StatusUpdatePayload,
 } from '../shared/protocol.js';
 import {
@@ -64,11 +65,15 @@ import {
   type AcpUsageDashboardResponse,
   type AcpUsageLedger,
   type AcpUsageLedgerOptions,
+  type AcpUsageNodeFilterOptions,
+  validIdentityPart,
 } from './acp-usage-ledger.js';
 import {
   AcpChatEngine,
   HumanIntentGate,
   normalizeAcpChatKey,
+  splitChatIdentity,
+  ledgerIdentity,
   type AcpBackgroundRejectPayload,
   type AcpEngineBridge,
   type AcpFallbackModels,
@@ -83,6 +88,9 @@ import {
 import {
   emptyAcpPromptsResponse,
   latestPromptModel,
+  enrichPromptsResponseWithLedger,
+  mergeRemotePromptTurns,
+  type AcpPromptFocus,
   isValidAcpSessionId,
   type AcpPromptsResponse,
 } from './acp-prompt-inspector.js';
@@ -1058,7 +1066,27 @@ export class AcpModeController {
     }
   }
 
-  /** 当前活跃聊天键（透传引擎，供 /ui/status 展示）。 */
+  /** 活跃及生成中的聊天不参与自动归档。 */
+  protectedLedgerRefs(): Set<string> {
+    const refs = new Set(this.engine.getProtectedLedgerRefs());
+    const key = this.getActiveChatKey();
+    const { characterName, chatId } = splitChatIdentity(key);
+    if (!refs.size) {
+      for (const kind of ['character', 'group'] as const) {
+        const ref = this.usageLedger.chatRefFor({ kind, ownerId: characterName, chatId });
+        if (ref) refs.add(ref);
+      }
+    }
+    const session = this.safeSnapshot(key).acpSessionId;
+    const node = this.nodeRouter?.getActiveNodeId() ?? this.nodeRegistry?.getActiveNodeId() ?? 'local';
+    if (session) {
+      for (const row of this.usageLedger.getSessionRecords(node, session)) {
+        if (row.chatRef) refs.add(row.chatRef);
+      }
+    }
+    return refs;
+  }
+
   getActiveChatKey(): string {
     try {
       return this.engine.getActiveChatKey();
@@ -1123,7 +1151,7 @@ export class AcpModeController {
    * 无论当前是安全模式还是 ACP 模式都能读：账本是持久化文件，安全模式下
    * 只是 `contextUsage` 恒为 `null`。绝不发起任何网络 / 子进程调用。
    */
-  getUsageDashboard(periodRaw: unknown, nodeScopeRaw?: string): AcpUsageDashboardResponse {
+  getUsageDashboard(periodRaw: unknown, nodeScopeRaw?: string, page?: AcpUsageNodeFilterOptions): AcpUsageDashboardResponse {
     const explicitScope = typeof nodeScopeRaw === 'string' ? nodeScopeRaw.trim() : '';
     const activeNodeId = this.nodeRegistry?.getActiveNodeId();
     const persistedScope = this.nodeRegistry?.getUsageNodeScope();
@@ -1138,7 +1166,7 @@ export class AcpModeController {
     const dashboard = this.usageLedger.getDashboard(
       periodRaw,
       this.getContextUsage(),
-      filterOptions,
+      { ...page, ...filterOptions },
     );
     if (this.nodeRouter?.isActiveRemote()) {
       return {
@@ -1413,9 +1441,9 @@ export class AcpModeController {
    *
    * 纯只读：RAM 轨迹 + `agy acp` 自己的 transcript（只读），绝不写盘、绝不写日志。
    */
-  getPrompts(query?: { sessionId?: string; chatKey?: string; nodeId?: string }): AcpPromptsResponse {
+  getPrompts(query?: AcpPromptFocus & { sessionId?: string; chatKey?: string; nodeId?: string }): AcpPromptsResponse {
     try {
-      return this.engine.handleGetPrompts(query);
+      return this.engine.handleGetPrompts(query, this.usageLedger);
     } catch {
       return emptyAcpPromptsResponse({
         engineMode: 'acp',
@@ -1426,7 +1454,7 @@ export class AcpModeController {
   }
 
   /** Pin the read to one node even if the active node changes during fetch. */
-  async getPromptsAsync(query?: {
+  async getPromptsAsync(query?: AcpPromptFocus & {
     sessionId?: string;
     chatKey?: string;
     nodeId?: string;
@@ -1445,17 +1473,14 @@ export class AcpModeController {
       const resolved = remote.sessionId === target
         ? base
         : this.getPrompts({ ...query, nodeId, sessionId: remote.sessionId });
-      const turns = remote.turns as AcpPromptsResponse['turns'];
-      if (turns.length <= resolved.turns.length) return resolved;
-      return {
+      const turns = mergeRemotePromptTurns(remote.turns as AcpPromptsResponse['turns'], resolved.turns);
+      return enrichPromptsResponseWithLedger({
         ...resolved,
         sessionId: remote.sessionId,
         model: resolved.model || latestPromptModel(turns),
-        source: 'transcript',
-        totalSavedTokens: turns.reduce((sum, turn) =>
-          sum + Math.max(0, (turn.rawStTokens ?? 0) - turn.sentTokens), 0),
+        source: resolved.turns.length ? 'memory+transcript' : 'transcript',
         turns,
-      };
+      }, this.usageLedger.getSessionRecords(nodeId, remote.sessionId), query);
     } catch {
       return base;
     }
@@ -1467,6 +1492,8 @@ export class AcpModeController {
     const chatKey = readQueryValue(req, 'chatKey');
     const nodeId = readQueryValue(req, 'nodeId');
     const query = {
+      focusRecordId: Number(readQueryValue(req, 'focusRecordId')) || undefined,
+      focusTurnNumber: Number(readQueryValue(req, 'focusTurnNumber')) || undefined,
       ...(nodeId ? { nodeId } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(chatKey ? { chatKey } : {}),
@@ -2532,7 +2559,7 @@ export class AcpModeController {
    *
    * 只改内存并广播一次状态；持久化由 {@link persistAcpPreferences} 负责。
    */
-  setKeepAliveConfig(config: AcpKeepAliveConfig): AcpKeepAliveConfig {
+  setKeepAliveConfig(config: AcpKeepAliveConfig, options: { skipLegacyKeepAliveSync?: boolean } = {}): AcpKeepAliveConfig {
     const next = normalizeAcpKeepAliveConfig(config);
     try {
       this.keepAlive = normalizeAcpKeepAliveConfig(
@@ -2543,7 +2570,7 @@ export class AcpModeController {
     }
     // 老控制中心仍可修改 `acpKeepAlive`：把显式变更同步进三层尾部，
     // 保证「融合既有长对话预设保活」在旧 UI 上也真实生效（绝不重复注入）。
-    this.syncLegacyKeepAliveToPromptLayers();
+    if (!options.skipLegacyKeepAliveSync) this.syncLegacyKeepAliveToPromptLayers();
     this.broadcastStatus(this.getActiveChatKey());
     return { ...this.keepAlive };
   }
@@ -2627,7 +2654,9 @@ export class AcpModeController {
    * 3. 写盘失败 → HTTP 500 `preferences_persist_failed` 且**不**改运行时；
    * 4. 成功 → 200 回完整当前生效偏好，并广播一次状态。
    */
-  handleSetPreferences(req: AcpModeRequestLike, res: AcpResponseLike): void {
+  handleSetPreferences(
+    req: AcpModeRequestLike, res: AcpResponseLike, options: { skipLegacyKeepAliveSync?: boolean } = {},
+  ): void {
     const validated = validateAcpPreferencesPatch(readBody(req));
     if (!validated.ok) {
       this.writeJson(res, 400, {
@@ -2664,7 +2693,7 @@ export class AcpModeController {
       this.setAutoCleanOnDirty(patch.acpAutoCleanOnDirty);
     }
     if (patch.acpAutoRefresh) this.setAutoRefreshConfig(patch.acpAutoRefresh);
-    if (patch.acpKeepAlive) this.setKeepAliveConfig(patch.acpKeepAlive);
+    if (patch.acpKeepAlive) this.setKeepAliveConfig(patch.acpKeepAlive, options);
     // 逐字段 setter 已各广播一次；这里只回执完整当前生效偏好。
     this.writeJson(res, 200, {
       ok: true,
@@ -3112,7 +3141,7 @@ export class AcpModeController {
     const chatKey = normalizeAcpChatKey(
       body.chatKey ?? buildChatKeySafe(body.characterName, body.chatId),
     );
-    const active = this.engine.setActiveChatKey(chatKey);
+    const active = this.engine.setActiveChatKey(chatKey, ledgerIdentity(body));
     const store = this.promptLayersStore;
     if (store && active) {
       this.invalidateAgentsSyncCache();
@@ -3759,3 +3788,97 @@ export function createAcpModeController(
 
 /** 未使用类型占位（保持类型导入与既有实现同构，避免悬空导出）。 */
 export type AcpModeStatusPayload = StatusUpdatePayload & AcpStatusPayload;
+
+/** 完整性核验与最近聊天列表分离。任何目录边界或元数据异常均禁止推断缺失。 */
+export function checkLedgerChatExistence(
+  ledger: AcpUsageLedger,
+  refs: readonly string[],
+  directories: unknown,
+  protectedRefs: ReadonlySet<string> = new Set(),
+  busy = false,
+): Record<string, AcpChatExistence> {
+  const live = new Set<string>();
+  const result: Record<string, AcpChatExistence> = Object.create(null);
+  let complete = false;
+  try {
+    const dirs = directories as Record<string, unknown>;
+    const roots = new Set<string>();
+    function root(name: string): string {
+      const value = dirs[name];
+      if (typeof value !== 'string' || !path.isAbsolute(value) ||
+          value.split(/[/\\]/).includes('..')) throw new Error();
+      const dir = path.resolve(value);
+      if (dir === path.parse(dir).root || fs.lstatSync(dir).isSymbolicLink() ||
+          path.relative(dir, fs.realpathSync(dir)) || roots.has(dir)) throw new Error();
+      roots.add(dir);
+      return dir;
+    }
+    function entries(dir: string) {
+      return fs.readdirSync(dir, { withFileTypes: true }).map(entry => {
+        const file = path.join(dir, entry.name);
+        if (!validIdentityPart(entry.name) || path.dirname(file) !== dir ||
+            entry.isSymbolicLink() || (!entry.isDirectory() && !entry.isFile())) throw new Error();
+        return { name: entry.name, file, directory: entry.isDirectory() };
+      });
+    }
+    function add(kind: 'character' | 'group', ownerId: string, chatId: string) {
+      const ref = ledger.chatRefFor({ kind, ownerId, chatId });
+      if (!ref) throw new Error();
+      live.add(ref);
+    }
+    const chats = root('chats');
+    const characters = root('characters');
+    const groups = root('groups');
+    const groupChats = root('groupChats');
+    if (new Set([...roots].map(dir => path.dirname(dir))).size !== 1) throw new Error();
+    if (!ledger.chatRefFor({ kind: 'character', ownerId: 'probe', chatId: 'probe' })) throw new Error();
+    const avatars = new Map<string, string>();
+    for (const entry of entries(characters)) {
+      if (!entry.directory && /\.png$/i.test(entry.name)) {
+        avatars.set(entry.name.slice(0, -4), entry.name);
+      }
+    }
+    for (const folder of entries(chats)) {
+      if (!folder.directory) {
+        if (/\.jsonl$/i.test(folder.name)) throw new Error();
+        continue;
+      }
+      for (const item of entries(folder.file)) {
+        if (item.directory) throw new Error();
+        if (!/\.jsonl$/i.test(item.name)) continue;
+        add('character', avatars.get(folder.name) ?? folder.name, item.name);
+      }
+    }
+    const files = new Set<string>();
+    for (const item of entries(groupChats)) {
+      if (item.directory) throw new Error();
+      if (/\.jsonl$/i.test(item.name)) files.add(item.name.slice(0, -6).trim().normalize());
+    }
+    const assigned = new Set<string>();
+    for (const item of entries(groups)) {
+      if (item.directory) throw new Error();
+      if (!/\.json$/i.test(item.name)) continue;
+      const group = JSON.parse(fs.readFileSync(item.file, 'utf8'));
+      if (typeof group?.id === 'number' && !Number.isSafeInteger(group.id)) throw new Error();
+      const id = typeof group?.id === 'number' ? String(group.id) : group?.id;
+      if (!validIdentityPart(id) || !Array.isArray(group.chats)) throw new Error();
+      for (const raw of group.chats) {
+        if (!validIdentityPart(raw)) throw new Error();
+        const chat = raw.trim().normalize().replace(/\.jsonl$/i, '');
+        if (!validIdentityPart(chat)) throw new Error();
+        if (files.has(chat)) {
+          add('group', id, raw);
+          assigned.add(chat);
+        }
+      }
+    }
+    complete = files.size === assigned.size;
+  } catch {
+    // 不回传路径，也不使用不完整扫描作删除依据。
+  }
+  for (const ref of refs) {
+    result[ref] = protectedRefs.has(ref) || (complete && live.has(ref)) ? 'exists'
+      : complete && !busy ? 'missing' : 'unknown';
+  }
+  return result;
+}

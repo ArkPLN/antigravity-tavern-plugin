@@ -1,11 +1,13 @@
 /**
  * esbuild 多入口构建脚本。
  *
- * 产物（4 类）：
+ * 产物（6 类）：
  * 1. `dist/launcher/index.mjs` —— ESM，内联 `yaml`；
  * 2. `dist/hooks/{pre-invocation,stop,pre-tool-use}.mjs` —— ESM，**零第三方依赖**；
  * 3. `dist/st-server-plugin/index.mjs` —— ESM，SillyTavern Server Plugin；
  * 4. `dist/st-ui-extension/{manifest.json,index.js,style.css}` —— 浏览器 ESM。
+ * 5. `dist/remote-node/index.mjs` —— 远端节点（同时支持原版 ST `/node/v1/*` 与 TauriTavern `/tt/*`）。
+ * 6. `dist/tt-ui-extension/` —— TauriTavern 浏览器扩展。
  *
  * 说明：安全模式路线 1 已于 2026-12-01 合规加固中永久退役，hooks 产物只剩上述
  * 三个入口（无头环境统一走 `--headless-acp`），不存在任何「辅助改名脚本」产物。
@@ -13,7 +15,11 @@
  * 硬约束：
  * - hooks / server plugin 只允许 `node:*` 导入；
  * - UI 扩展不得引用任何 Node 模块；
- * - Launcher 允许内联唯一第三方运行时依赖 `yaml`。
+ * - Launcher 允许内联唯一第三方运行时依赖 `yaml`；
+ * - remote-node 只允许 `node:*` 外部依赖，禁止引入 secrets-writer / launcher / hooks /
+ *   st-server-plugin/index.ts / st-ui-extension / tt-ui-extension / node_modules；
+ * - st-ui-extension 不得引用 tt-ui-extension；
+ * - tt-ui-extension 不得引用 st-ui-extension / st-server-plugin / node_modules 或 Node 模块。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -86,6 +92,20 @@ log(`插件版本真相源（package.json）：v${PLUGIN_VERSION}`);
 if (!onlyRemoteNode) {
   syncJsonManifestVersion('plugin.json', PLUGIN_VERSION);
   syncJsonManifestVersion('src/st-ui-extension/manifest.json', PLUGIN_VERSION);
+  syncJsonManifestVersion('src/tt-ui-extension/manifest.json', PLUGIN_VERSION);
+  for (const target of ['tt-ui-extension', 'shared/ui']) {
+    const dir = path.join(ROOT, 'src', target);
+    for (const file of fs.readdirSync(dir, { recursive: true })) {
+      if (!file.endsWith('.ts')) continue;
+      const source = fs.readFileSync(path.join(dir, file), 'utf8');
+      const adapter = target === 'tt-ui-extension' && file === 'tt-host-adapter.ts';
+      if (!adapter && /\/(?:script|scripts\/(?:secrets|openai))\.js\b/.test(source)) {
+        fail(`TT 宿主导入越界：${target}/${file}`);
+      }
+      if (/['"`]node:/.test(source)) fail(`TT 禁止 Node 模块：${target}/${file}`);
+    }
+  }
+  log('TT 宿主导入边界检查通过');
 }
 
 /* ------------------------------------------------------------------ *
@@ -178,6 +198,14 @@ const ENTRIES = [
     format: 'esm',
     banner: '/* Antigravity Tavern Bridge UI — 由 esbuild 打包，零外部依赖。 */',
   },
+  {
+    name: 'tt-ui-extension',
+    entry: 'src/tt-ui-extension/index.ts',
+    outfile: 'dist/tt-ui-extension/index.js',
+    platform: 'browser',
+    format: 'esm',
+    banner: '/* Antigravity Tavern Bridge (TauriTavern) UI — 由 esbuild 打包，零外部依赖。 */',
+  },
 ];
 
 const selectedEntries = onlyRemoteNode ? ENTRIES.filter(entry => entry.name === 'remote-node') : ENTRIES;
@@ -206,7 +234,8 @@ for (const entry of selectedEntries) {
   }
   if (entry.banner) bannerLines.push(entry.banner);
 
-  await esbuild.build({
+  const buildOptions = {
+    metafile: true,
     entryPoints: [absoluteEntry],
     outfile,
     bundle: true,
@@ -224,8 +253,72 @@ for (const entry of selectedEntries) {
       __AGY_PLUGIN_VERSION__: JSON.stringify(PLUGIN_VERSION),
       __AGY_PLUGIN_COMMIT__: JSON.stringify(PLUGIN_COMMIT),
     },
-  });
+  };
+  const { metafile } = await esbuild.build(buildOptions);
 
+  // Check all resolved inputs, including modules eliminated by tree shaking.
+  for (const input of Object.keys(metafile.inputs)) {
+    const file = '/' + input.replaceAll('\\', '/').toLowerCase();
+    if (entry.name === 'remote-node' &&
+        /\/(?:secrets-writer\.ts$|launcher\/|hooks\/|st-server-plugin\/index\.ts$|st-ui-extension\/|tt-ui-extension\/|shared\/ui\/|node_modules\/)/.test(file)) {
+      fail(`remote-node 禁止依赖：${input}`);
+    }
+    if (entry.name === 'st-ui-extension' && file.includes('/tt-ui-extension/')) {
+      fail(`st-ui-extension 禁止依赖：${input}`);
+    }
+    if (entry.name === 'tt-ui-extension' &&
+        /\/(?:st-ui-extension\/|st-server-plugin\/|node_modules\/|node:)/.test(file)) {
+      fail(`tt-ui-extension 禁止依赖：${input}`);
+    }
+  }
+  if (entry.name === 'remote-node') {
+    for (const unit of [...Object.values(metafile.inputs), ...Object.values(metafile.outputs)]) {
+      for (const dep of unit.imports) {
+        if (dep.external && !dep.path.startsWith('node:')) {
+          fail(`remote-node 含非 node:* 依赖（metafile 外部依赖）：${dep.path}`);
+        }
+      }
+    }
+    log('remote-node 依赖隔离与 metafile 外部依赖门禁通过');
+  }
+  if (entry.name === 'tt-ui-extension') {
+    for (const unit of [...Object.values(metafile.inputs), ...Object.values(metafile.outputs)]) {
+      for (const dep of unit.imports) {
+        if (dep.path.startsWith('node:') || dep.external) fail(`TT 禁止外部依赖：${dep.path}`);
+      }
+    }
+    await esbuild.build({ ...buildOptions, write: false, target: ['safari16'] });
+    log('TT Safari 16 试编与双向隔离检查通过');
+
+    // Wave 5A 的 TT 入口尚未消费共享 UI，单独试编以覆盖所有共享模块。
+    const sharedUi = path.join(ROOT, 'src/shared/ui');
+    const { metafile: sharedGraph } = await esbuild.build({
+      entryPoints: fs.readdirSync(sharedUi).filter(file => file.endsWith('.ts'))
+        .map(file => path.join(sharedUi, file)),
+      outdir: path.join(ROOT, 'dist/shared-ui-check'),
+      platform: 'browser', format: 'esm', target: ['safari16'], bundle: true,
+      define: buildOptions.define, write: false, metafile: true,
+    });
+    const visiting = new Set();
+    const visited = new Set();
+    function checkSharedGraph(input) {
+      if (visited.has(input)) return;
+      if (visiting.has(input)) fail(`共享 UI 循环依赖：${input}`);
+      const absolute = path.resolve(input);
+      if (!absolute.startsWith(path.join(ROOT, 'src/shared') + path.sep)) {
+        fail(`共享 UI 禁止依赖：${input}`);
+      }
+      visiting.add(input);
+      for (const dep of sharedGraph.inputs[input].imports) {
+        if (dep.external) fail(`共享 UI 禁止外部依赖：${dep.path}`);
+        checkSharedGraph(dep.path);
+      }
+      visiting.delete(input);
+      visited.add(input);
+    }
+    for (const input of Object.keys(sharedGraph.inputs)) checkSharedGraph(input);
+    log('共享 UI Safari 16 试编与依赖检查通过');
+  }
   const size = fs.statSync(outfile).size;
   log(`构建完成：${entry.outfile}（${(size / 1024).toFixed(1)} KB）`);
 }
@@ -234,15 +327,21 @@ for (const entry of selectedEntries) {
  * 4. UI 扩展静态资产
  * ------------------------------------------------------------------ */
 
-if (!onlyRemoteNode) {
-  const uiDistDir = path.join(ROOT, 'dist', 'st-ui-extension');
-  const uiSourceDir = path.join(ROOT, 'src', 'st-ui-extension');
+for (const { name } of selectedEntries.filter(entry => entry.platform === 'browser')) {
+  const uiDistDir = path.join(ROOT, 'dist', name);
+  const uiSourceDir = path.join(ROOT, 'src', name);
   for (const file of ['manifest.json', 'style.css']) {
     const source = path.join(uiSourceDir, file);
     if (!fs.existsSync(source)) fail(`缺少 UI 扩展静态资产：${source}`);
-    fs.copyFileSync(source, path.join(uiDistDir, file));
+    const output = path.join(uiDistDir, file);
+    if (file === 'style.css' && (name === 'st-ui-extension' || name === 'tt-ui-extension')) {
+      const { assembleUiCss } = await import('./ui-css.mjs');
+      fs.writeFileSync(output, assembleUiCss(ROOT, name));
+    } else {
+      fs.copyFileSync(source, output);
+    }
     log(
-      `复制 UI 资产：dist/st-ui-extension/${file}（${(fs.statSync(source).size / 1024).toFixed(1)} KB）`,
+      `复制 UI 资产：dist/${name}/${file}（${(fs.statSync(output).size / 1024).toFixed(1)} KB）`,
     );
   }
 }

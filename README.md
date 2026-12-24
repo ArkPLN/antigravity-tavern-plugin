@@ -10,7 +10,7 @@
 [![Mentioned in Awesome Antigravity Plugins](https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?logo=google&logoColor=white)](https://github.com/biTQ-m/awesome-antigravity-plugins)
 [![B站功能介绍](https://img.shields.io/badge/Bilibili-%E5%8A%9F%E8%83%BD%E4%BB%8B%E7%BB%8D%E8%A7%86%E9%A2%91-fb7299?logo=bilibili&logoColor=white)](https://www.bilibili.com/video/BV1d4CvzXEmE/)
 
-通过官方标准 **ACP 协议**（`agy acp --stdio`），将 **Google Antigravity（反重力）** 无缝接入**原版 SillyTavern（酒馆）** 的零依赖合规桥接插件（支持 Windows / Linux / WSL2 / Docker / NAS 与远端分离部署）。
+通过官方标准 **ACP 协议**（`agy acp --stdio`），将 **Google Antigravity（反重力）** 无缝接入**原版 SillyTavern（酒馆）与 TauriTavern（TT 酒馆）** 的零依赖合规桥接插件（支持 Windows / Linux / WSL2 / Docker / NAS 与远端分离部署）。
 
 - **原生酒馆体验**：酒馆输入框直接发送，支持真流式思维链、一键实时打断、超大上下文自动分片直发（支持 1M 窗口~~别这么做~~）；采用有状态增量会话与隐式前缀缓存，实测从第 2～3 轮起平均缓存命中率可达 90% 以上。
 - **原版 SillyTavern 零魔改**：纯官方服务端插件（`agy-tavern-bridge`）与前端扩展（`agy-tavern-bridge-ui`）实现，核心运行时零第三方依赖；原生兼容预设、角色卡、世界书与扩展插件（已通过 naiv1.3.10 数据库召回测试）。
@@ -62,19 +62,19 @@ irm https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/
 
 自动检测并补装缺失的 Node.js / Git / `agy` CLI，弹出 `1~6` 交互菜单：
 
-1. `Antigravity CLI + SillyTavern 独立安装`（推荐）：自动新装独立隔离酒馆并生成桌面快捷方式 `启动酒馆.bat`，不碰原有酒馆；
-2. `接入现有 SillyTavern`：自动探测已有酒馆（支持按 `B` 弹出系统选择文件夹窗口）并注入前后端插件；
-3. `注册为 Antigravity 内置插件（内嵌在桌面端内使用）`：支持桌面端 Aux Pane 内嵌面板，并生成 `启动酒馆-浏览器模式.bat`；
-4. `部署为远端运行节点（不装酒馆）`：仅在这台电脑上运行 `agy` 节点供其他酒馆连接；
-5. `更新本插件`：自动拉取最新代码、重新构建并按原有形态原地同步，不改动端口、存档与登录态；
+1. `Antigravity CLI + SillyTavern 独立安装`（推荐）：自动新装独立隔离酒馆并在插件安装目录生成 `启动酒馆.bat`（不再往桌面写入快捷方式，需要时可自行拖到桌面），不碰原有酒馆；
+2. `接入现有酒馆（SillyTavern / TauriTavern）`：自动探测已有 SillyTavern 或 TauriTavern（同时支持安装版与便携单文件版，支持按 `B` 弹出系统选择窗口）；ST 注入前后端插件，TT 自动识别标准/便携扩展目录安装 `agy-tavern-bridge-tt`，完整模式在 TT 目录内生成伴生启动器 `启动TauriTavern(含AGY).bat`；
+3. `注册为 Antigravity 内置插件（内嵌在桌面端内使用）`：支持桌面端 Aux Pane 内嵌面板，并在插件安装目录生成 `启动酒馆-浏览器模式.bat`；
+4. `部署为远端运行节点（不装酒馆）`：仅在这台电脑上运行 `agy` 节点供其他酒馆（ST / TT）连接；
+5. `更新本插件`：自动拉取最新代码、分别显示 ST 与 TauriTavern 已部署版本并原地同步更新，不改动端口、存档与登录态；
 6. `卸载本插件`：仅卸载插件，不删 Node.js / Git / `agy` CLI 或任何酒馆存档与角色卡。
 
-- **只装酒馆前后端（免本机 `agy`）**：选菜单 `1` 或 `2` 时选择「仅装酒馆控制台插件（跳过本机 `agy`）」，或直接带 `-SkipAgy` 参数（后续 `-Update` 自动沿用，恢复本机 `agy` 加 `-WithAgy`）。
+- **只装酒馆前后端（免本机 `agy`）**：选菜单 `1` 或 `2` 时选择「仅装酒馆控制台插件（跳过本机 `agy`）」（TT 仅装前端扩展连远端节点），或直接带 `-SkipAgy` 参数（后续 `-Update` 自动沿用，恢复本机 `agy` 加 `-WithAgy`）。
 - **默认安装目录**：`%USERPROFILE%\antigravity-tavern-plugin`。本地直接运行脚本可加绕过策略：
   ```powershell
   powershell -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1"
   ```
-- **常用参数**：`-Mode desktop|cli|external|update|uninstall`、`-StRoot <现有酒馆目录>`、`-Port`、`-Proxy`、`-SkipAgy`、`-WithAgy`、`-NodeMode`、`-Update`、`-Uninstall`、`-NonInteractive`。
+- **常用参数**：`-Mode desktop|cli|external|tauritavern|update|uninstall`、`-StRoot <现有ST目录>`、`-Mode tauritavern`（别名 `tt`）、`-TtExe <TT可执行文件>`、`-TtDataDir <TT扩展目录>`、`-Port`、`-Proxy`、`-SkipAgy`、`-WithAgy`、`-NodeMode`、`-Update`、`-Uninstall`、`-NonInteractive`。
 - **注意**：Antigravity 桌面端安装包**不包含**独立的 `agy` CLI；脚本会自动补装，如需手动安装可执行 `irm https://antigravity.google/cli/install.ps1 | iex`。
 
 </details>
@@ -91,16 +91,16 @@ s=$(mktemp /tmp/agy-setup.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent
 自动检测并补装依赖，弹出 `1~6` 交互菜单：
 
 1. `独立安装并注册 systemd 后台服务`（推荐，无 systemd 环境自动降级为前台启动脚本）；
-2. `接入现有 SillyTavern`（自动探测已有酒馆并注入前后端插件）；
+2. `接入现有酒馆（SillyTavern / TauriTavern）`（自动探测已有 ST 或 TT 安装版/AppImage/便携版；TT 自动安装扩展，完整模式在插件目录生成 `start-tauritavern.sh` 及应用菜单文件 `agy-tauritavern.desktop`，菜单项为 `TauriTavern (AGY)`）；
 3. `关闭服务 / 打开服务`（一键启停）；
 4. `作为远端运行节点部署`（仅跑 `agy` 节点，不装酒馆）；
-5. `更新本插件`（保留原端口与存档，运行中服务自动重启）；
+5. `更新本插件`（分别显示 ST 与 TT 已部署版本，保留原端口与存档，运行中服务自动重启）；
 6. `卸载本插件`。
 
 - **只装酒馆前后端（免本机 `agy`）**：选菜单 `1` 或 `2` 时选择跳过本机 `agy`，或直接传 `--skip-agy`（后续 `--update` 自动沿用，恢复加 `--with-agy`）。
 - **默认安装目录**：`~/antigravity-tavern-plugin`。装完后可随时运行 `bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh` 打开菜单。
 - **为什么不推荐直接 `curl ... | bash`**：管道输入会进入非交互模式跳过数字菜单；如需非交互直接传参，可用 `curl ... | bash -s -- --mode systemd --non-interactive`。
-- **常用参数**：`--mode systemd|headless|external|toggle|update|uninstall|node`、`--st-root`、`--toggle`、`--update`、`--uninstall`、`--host`、`--port`、`--proxy`、`--skip-agy`、`--with-agy`、`--non-interactive`。
+- **常用参数**：`--mode systemd|headless|external|tauritavern|toggle|update|uninstall|node`、`--st-root`、`--mode tauritavern`（别名 `tt`）、`--tt-exe`、`--tt-data-dir`、`--toggle`、`--update`、`--uninstall`、`--host`、`--port`、`--proxy`、`--skip-agy`、`--with-agy`、`--non-interactive`。
 - **补 PATH**：装完 `agy` 后若提示找不到命令，在当前 shell 执行 `export PATH="$HOME/.local/bin:$HOME/.agy/bin:$PATH"`。
 
 </details>
@@ -126,7 +126,7 @@ s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubuserconten
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --init-st --st-port 8000; rm -f "$s"     # 指定酒馆端口
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --proxy http://<host>:<port>; rm -f "$s" # 配置访问代理
 s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" enable --remote-only; rm -f "$s"                 # 纯远端插件模式（免 agy、不重建镜像）
-bash agy-bridge/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-st-plugin-bundle-v0.0.7.tar.gz                                                                                                                # 离线纯插件包部署（支持 --bundle-dir / --bundle-sha256）
+bash agy-bridge/docker-setup.sh enable --remote-only --bundle-file ./agy-tavern-st-plugin-bundle-v0.0.8.tar.gz                                                                                                                # 离线纯插件包部署（支持 --bundle-dir / --bundle-sha256）
 bash agy-bridge/docker-setup.sh status                                                                                                                                                                                       # 查看运行状态与访问地址
 ```
 
@@ -140,8 +140,8 @@ bash agy-bridge/docker-setup.sh status                                          
 > 本插件包含 **酒馆服务端插件**（`plugins/agy-tavern-bridge/`）和 **酒馆前端扩展**（`public/scripts/extensions/third-party/agy-tavern-bridge-ui/`）两部分（合计不到 3 MB，零第三方依赖）。SillyTavern 网页端「通过 Git URL 安装扩展」只能装前端，无法装服务端插件，因此请按下面步骤一次安装前后端：
 
 1. **下载免编译纯插件包**：前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载：
-   - Windows：`agy-tavern-st-plugin-bundle-v0.0.7.zip`
-   - Linux / macOS / Termux：`agy-tavern-st-plugin-bundle-v0.0.7.tar.gz`（附带 `SHA256SUMS.txt` 可校验完整性）
+   - Windows：`agy-tavern-st-plugin-bundle-v0.0.8.zip`
+   - Linux / macOS / Termux：`agy-tavern-st-plugin-bundle-v0.0.8.tar.gz`（附带 `SHA256SUMS.txt` 可校验完整性）
 2. **解压合并到 SillyTavern 根目录**：压缩包内已排好目录结构，直接解压合并到你的 SillyTavern 根目录即可（首次安装无覆盖提示属正常；覆盖升级时选覆盖同名文件）：
    - 服务端插件自动落位到 `<酒馆根目录>/plugins/agy-tavern-bridge/`
    - 前端扩展自动落位到 `<酒馆根目录>/public/scripts/extensions/third-party/agy-tavern-bridge-ui/`
@@ -150,7 +150,9 @@ bash agy-bridge/docker-setup.sh status                                          
    - **Linux / macOS / Termux / 其他**：确认酒馆 `config.yaml` 中 `enableServerPlugins: true`（Docker 环境变量为 `SILLYTAVERN_ENABLESERVERPLUGINS=true`），保存后重启酒馆。
 4. **后续更新**：无需再手动下载解压，裸机安装可直接在酒馆网页 **「控制中心 → 高级设置 → 运行节点」** 一键检查并更新，更新后重启酒馆生效。
 
-*(如果不想手动解压，也可以直接展开上方对应的 Windows / Linux / Docker 一键脚本，选接入现有酒馆并跳过本机 `agy`。)*
+> **TauriTavern（TT 酒馆）免编译扩展包**：前往 [GitHub Releases](https://github.com/Stalker457/antigravity-tavern-plugin/releases/latest) 下载 `agy-tavern-tt-extension-v0.0.8.zip`（附 `SHA256SUMS-tt.txt`），将包内 `agy-tavern-bridge-tt/` 目录解压到 TT 扩展目录（Windows 标准：`%APPDATA%\com.tauritavern.client\data\default-user\extensions\`；Linux 标准：`~/.local/share/com.tauritavern.client/data/default-user/extensions/`；便携版：`<TT目录>/data/default-user/extensions/`）重启 TT，再在控制台「高级设置 → 运行节点」粘贴本机伴生节点或远端节点的 `agy-node://v1/...` 配对串即可。
+
+*(如果不想手动解压，也可以直接展开上方对应的 Windows / Linux / Docker 一键脚本，选接入现有酒馆并按需跳过本机 `agy`。)*
 
 </details>
 
@@ -167,15 +169,16 @@ bash agy-bridge/docker-setup.sh status                                          
 <summary>展开查看：日常如何运行、启停与查看访问地址</summary>
 
 - **Windows**：
-  - 独立安装（菜单选 `1`）：直接双击桌面的 **`启动酒馆.bat`**，保持命令行窗口开启，浏览器打开窗口打印的地址即可；关闭窗口即停止服务。
-  - 接入现有酒馆（菜单选 `2`）：按你原来的方式启动现有 SillyTavern（如双击原酒馆的 `Start.bat`）。
-  - Antigravity 桌面端（菜单选 `3`）：打开 Antigravity 桌面端在侧边栏（Aux Pane）使用，或双击桌面 **`启动酒馆-浏览器模式.bat`** 在独立浏览器打开。
+  - 独立安装（菜单选 `1`）：双击插件安装目录（默认 `%USERPROFILE%\antigravity-tavern-plugin\`）里的 **`启动酒馆.bat`**，保持命令行窗口开启，浏览器打开窗口打印的地址即可；关闭窗口即停止服务。
+  - 接入现有 SillyTavern（菜单选 `2 → 1`）：按你原来的方式启动现有 SillyTavern（如双击原酒馆的 `Start.bat`）。
+  - 接入现有 TauriTavern（菜单选 `2 → 2`）：双击 TT 目录内的 **`启动TauriTavern(含AGY).bat`**（并行启动 TT 与本机伴生节点，无需等待节点健康检查，节点脱离控制台在后台运行，从系统托盘完全退出 TT 后自动清理节点）；纯远端模式直接照常启动 TT 即可。
+  - Antigravity 桌面端（菜单选 `3`）：打开 Antigravity 桌面端在侧边栏（Aux Pane）使用，或双击插件安装目录里的 **`启动酒馆-浏览器模式.bat`** 在独立浏览器打开。
 - **Linux / WSL2 / 服务器**：
   - 菜单选 `1` 安装后已自动注册 `systemd` 后台常驻服务（开机自启）。想开关服务或忘记访问地址时，打开终端/SSH 在**任意目录**重新粘贴上方 Linux 一键命令选 **`3) 关闭服务 / 打开服务`**，或直接执行：
     ```bash
     bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh --toggle
     ```
-  - 无 `systemd` 环境（如部分 WSL2 / 容器）也可用上面的 `--toggle` 在后台启停，或前台运行 `~/antigravity-tavern-plugin/start-tavern.sh`（`Ctrl+C` 停止）；接入现有酒馆则按原方式启动。
+  - 无 `systemd` 环境（如部分 WSL2 / 容器）也可用上面的 `--toggle` 在后台启停，或前台运行 `~/antigravity-tavern-plugin/start-tavern.sh`（`Ctrl+C` 停止）；接入现有 ST 按原方式启动；接入现有 TauriTavern 可直接从系统应用菜单点击 **`TauriTavern (AGY)`**（与原版 `TauriTavern` 同分类并排）或运行插件目录内的 `start-tauritavern.sh`。纯远端模式照常启动 TT。
 - **Docker / NAS**：
   - 安装完成后容器已在后台常驻运行，浏览器直接访问 `http://<NAS或服务器IP>:<端口>/`（忘记地址、暂停切回官方镜像或重新开启时，SSH 进终端在**任意目录**重新粘贴上方 Docker 一键命令弹出菜单，选 **`6` 查看状态与访问地址**、**`2` 暂停**、**`1` 开启**）。
 
@@ -220,8 +223,8 @@ bash agy-bridge/docker-setup.sh status                                          
 
 | 部署形态 | 适用场景 | 工作方式 |
 | :--- | :--- | :--- |
-| **本地一体部署**（酒馆 + `agy` 同机） | 个人电脑（Windows / Linux / WSL2）、NAS Docker | SillyTavern 与 `agy` CLI 运行在同一台设备或同一容器内，直接用浏览器访问酒馆即可；支持新装独立酒馆或接入你现有的酒馆，支持后台无头常驻。 |
-| **远端分离部署**（酒馆与 `agy` 节点分离） | 酒馆跑在本地电脑 / NAS / 手机 Termux，而 `agy` 跑在有稳定网络或代理的另一台电脑 / VPS 上 | 酒馆侧**免装本机 `agy`**（仅装不到 3 MB 的前后端插件）；远端机器部署独立运行节点 `agy-tavern-node`，用一条 `agy-node://v1/...` 配对串安全接入，登录、刷新额度、对话与更新全在酒馆网页完成。 |
+| **本地一体部署**（酒馆 + `agy` 同机） | 个人电脑（Windows / Linux / WSL2）、NAS Docker | SillyTavern 或 TauriTavern 与 `agy` CLI 运行在同一台设备或同一容器内；ST 直接用浏览器访问（支持新装独立酒馆、接入已有 ST 或后台无头常驻），TT 通过伴生启动器一键并行拉起 TT 与本机 `remote-node`。 |
+| **远端分离部署**（酒馆与 `agy` 节点分离） | 酒馆（ST / TauriTavern）跑在本地电脑 / NAS / 手机，而 `agy` 跑在有稳定网络或代理的另一台电脑 / VPS 上 | 酒馆侧**免装本机 `agy`**（ST 仅装不到 3 MB 的前后端插件，TT 仅装前端扩展）；远端机器部署独立运行节点 `agy-tavern-node`，用同一条 `agy-node://v1/...` 配对串安全接入，登录、刷新额度、对话与更新全在酒馆控制台完成。 |
 
 > **说明**：如果你偏好在 Antigravity 桌面端侧边栏（Aux Pane）内打开酒馆，Windows 一键脚本菜单 `3` 仍保留支持；早期桌面端安全模式（`safe`）已暂停维护，日常请直接使用默认 ACP 模式（历史说明见 [`docs/SAFE_MODE.md`](./docs/SAFE_MODE.md)）。
 
@@ -469,7 +472,7 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
   bash scripts/setup-linux.sh --mode node --update     # 原地更新并重启服务
   bash scripts/setup-linux.sh --mode node --uninstall  # 卸载节点并保留数据
   ```
-- **Windows（PowerShell）**：主菜单选 `4`，或使用 `-NodeMode` / `-Pair` / `-NodeUpdate` / `-NodeUninstall`；安装后自动后台启动，可用桌面的 `停止远端节点.bat` 和 `启动远端节点.bat` 管理节点。
+- **Windows（PowerShell）**：主菜单选 `4`，或使用 `-NodeMode` / `-Pair` / `-NodeUpdate` / `-NodeUninstall`；安装后自动后台启动，可用插件安装目录内的 `停止远端节点.bat` 和 `启动远端节点.bat` 管理节点。
 - **Docker / NAS（独立 `agy-tavern-node` 容器，不碰已有酒馆容器）**：
   ```bash
   s=$(mktemp /tmp/agy-docker.XXXXXX.sh) && curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/docker-setup.sh -o "$s" && bash "$s" node-enable; rm -f "$s"
@@ -515,7 +518,8 @@ node dist/launcher/index.mjs --headless-acp --host 0.0.0.0
 ```bash
 npm run typecheck       # TypeScript 严格类型检查
 npm run build           # 类型检查 + 多入口 esbuild 打包 + node:* 依赖纯度校验
-npm run package:st      # 基于 dist/ 生成免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.7.zip / .tar.gz + SHA256SUMS.txt）
+npm run package:st      # 基于 dist/ 生成 ST 免编译纯插件包（agy-tavern-st-plugin-bundle-v0.0.8.zip / .tar.gz + SHA256SUMS.txt）
+npm run package:tt      # 基于 dist/ 生成 TauriTavern 免编译扩展包（agy-tavern-tt-extension-v0.0.8.zip + SHA256SUMS-tt.txt）
 agy plugin validate .   # 官方插件清单与 hooks 校验
 ```
 
@@ -559,7 +563,7 @@ agy plugin validate .   # 官方插件清单与 hooks 校验
 ### 处罚范围与进程隔离说明
 
 - **处罚隔离（官方口径）**：按 2026-12-01 更新条款，违规处置限定于 Antigravity 产品访问权限本身并提供官方申诉渠道，而非直接波及整个 Google 账号（Google 账号自身风控规则独立适用）。
-- **目录与进程隔离**：默认使用独立目录 `--app-data-dir antigravity-tavern-acp` 与桌面端物理隔离，删除即清场（注：在无头 Linux 环境下，若仅探测到官方 `~/.gemini/antigravity-cli/antigravity-oauth-token` 存在且隔离目录尚无登录态，会自动沿用 `antigravity-cli` 以免重复登录——本插件绝不读取该文件内容，也可通过 `acpAppDataDir` 显式强制隔离）；子进程内注入 `AGY_TAVERN_ACP_CHILD=1`，宿主 Hooks 自动静默旁路，绝不双引擎抢话。
+- **目录与进程隔离**：Windows / macOS 桌面端默认使用独立 `--app-data-dir antigravity-tavern-acp` 与 `--gemini-dir .gemini-tavern` 与桌面端全局插件 / MCP 物理隔离（删除即清场，可省约 3.6k 首轮系统提示词开销）；Linux / Docker / WSL 环境默认沿用官方 `antigravity-cli` 目录（自动兼容 `agy <= 1.6.2` 的 `antigravity-oauth-token` 与 `agy >= 1.6.4` 的 `antigravity-oauth-token-unified` 等落盘形态，绝不读取文件内容），如需在 Linux 上隔离全局插件或 MCP，带系统钥匙串的 Linux 桌面端可设置 `AGY_TAVERN_GEMINI_DIR=.gemini-tavern`，无头 Linux / Docker 可为酒馆或节点指定独立的干净 `HOME` 目录；子进程内注入 `AGY_TAVERN_ACP_CHILD=1`，宿主 Hooks 自动静默旁路，绝不双引擎抢话。
 
 </details>
 

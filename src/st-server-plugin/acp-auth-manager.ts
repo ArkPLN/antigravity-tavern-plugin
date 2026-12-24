@@ -1781,6 +1781,8 @@ export interface AcpAuthManagerOptions {
    * `onboarding` / `timeout` / `unavailable` / `empty` 以验证「绝不清空已有邮箱」。
    */
   probeAccountEmailDetailed?: () => Promise<AcpAccountProbeOutcome>;
+  /** The interactive banner belongs to the global CLI profile only. */
+  canProbeGlobalAccount?: () => boolean;
   /**
    * 只读的模型列表可用性提供者（#8）。
    *
@@ -1915,7 +1917,9 @@ export class AcpAuthManager {
               return { status: email ? 'found' : 'empty', email };
             }
           : async (): Promise<AcpAccountProbeOutcome> =>
-              probeAcpAccountEmailDetailed({ cwd: this.pluginDataDir });
+              options.canProbeGlobalAccount?.() === false
+                ? { status: 'unavailable', email: '' }
+                : probeAcpAccountEmailDetailed({ cwd: this.pluginDataDir });
     this.hasAvailableModels =
       typeof options.hasAvailableModels === 'function'
         ? options.hasAvailableModels

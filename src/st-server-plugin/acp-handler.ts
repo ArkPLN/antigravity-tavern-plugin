@@ -129,6 +129,8 @@ import {
 // 运行期只保留 RAM 环形缓冲，历史一律按需只读 agy acp 自己的 transcript。
 import {
   AcpPromptTraceStore,
+  enrichPromptsResponseWithLedger,
+  type AcpPromptFocus,
   buildAcpPromptsResponse,
   countAcpTranscriptTurns,
   emptyAcpPromptsResponse,
@@ -148,6 +150,8 @@ import {
   sanitizeChatLabel as sanitizeLedgerChatLabel,
   type AcpContextUsage,
   type AcpUsageLedger,
+  type AcpLedgerChatIdentity,
+  validIdentityPart,
 } from './acp-usage-ledger.js';
 
 export type { AcpContextUsage, AcpUsageLedger };
@@ -596,6 +600,9 @@ export function normalizeKeepAliveConfig(raw: unknown): AcpKeepAliveConfig {
 
 /** `POST /ui/human-intent` 的请求体（全部字段可选）。 */
 export interface HumanIntentPayload {
+  chatIdentity?: AcpLedgerChatIdentity;
+  avatar?: string;
+  groupId?: string | number;
   chatKey?: string;
   type?: string;
   characterName?: string;
@@ -610,6 +617,7 @@ export interface HumanIntentPayload {
 
 /** 单次有效的人类交互票据。 */
 export interface HumanIntentTicket {
+  chatIdentity?: AcpLedgerChatIdentity;
   /** 一次性凭据（绝不写日志、绝不回显正文）。 */
   token: string;
   /** 该次人类交互归属的酒馆聊天键（可为空串）。 */
@@ -729,6 +737,20 @@ function normalizeIntentType(raw: unknown): string {
   return raw.trim().toLowerCase().slice(0, 64);
 }
 
+export function ledgerIdentity(input: HumanIntentPayload): AcpLedgerChatIdentity | undefined {
+  const group = input.groupId !== undefined && input.groupId !== null && input.groupId !== '';
+  if (group && typeof input.groupId !== 'string' && !Number.isSafeInteger(input.groupId)) return;
+  const value = input.chatIdentity ?? {
+    kind: group ? 'group' : 'character',
+    ownerId: group ? String(input.groupId) : input.avatar,
+    chatId: input.chatId,
+  };
+  if ((value.kind === 'character' || value.kind === 'group') &&
+      validIdentityPart(value.ownerId) && validIdentityPart(value.chatId)) {
+    return { kind: value.kind, ownerId: value.ownerId, chatId: value.chatId };
+  }
+}
+
 /**
  * 人类意图门禁（正向白名单 + 逐包一次性密签）。
  *
@@ -804,7 +826,9 @@ export class HumanIntentGate {
 
     const presetSnapshot = normalizePresetSnapshot(source.presetSnapshot);
     const promptSourceHints = sanitizePromptSourceHints(source.promptSourceHints);
+    const chatIdentity = ledgerIdentity(source);
     const ticket: HumanIntentTicket = {
+      ...(chatIdentity ? { chatIdentity } : {}),
       // 256-bit 随机密签：正向下发到签发它的前端，服务端只认逐字回传的同一串。
       token: crypto.randomBytes(32).toString('hex'),
       chatKey,
@@ -1620,6 +1644,14 @@ export class AcpChatEngine {
   private readonly diffStates = new Map<string, AcpDiffStateRecord>();
   /** 当前活跃酒馆聊天键（供 `/ui/status` 绑定展示）。 */
   private activeChatKey = '';
+  private activeLedgerRef?: string;
+  private readonly generatingRefs = new Map<symbol, string>();
+
+  getProtectedLedgerRefs(): string[] {
+    const refs = [...this.generatingRefs.values()];
+    if (this.activeLedgerRef) refs.push(this.activeLedgerRef);
+    return refs;
+  }
   /** 正在流式生成的请求数（`busy` 判定）。 */
   private inFlight = 0;
   private readonly turnQueues = new Map<string, Promise<void>>();
@@ -2309,8 +2341,9 @@ export class AcpChatEngine {
    * 切换聊天 / 恢复会话时同步该会话的 `lastContextUsage`：刷新页面后外部状态栏
    * 的上下文百分比胶囊必须**立刻**有值，而不是等到下一轮生成才出现。
    */
-  setActiveChatKey(chatKey: string): string {
+  setActiveChatKey(chatKey: string, identity?: AcpLedgerChatIdentity): string {
     const key = this.applyActiveChatKey(chatKey);
+    if (key && identity) this.activeLedgerRef = this.usageLedger?.chatRefFor?.(identity);
     if (key) this.syncContextUsageFromSession(key);
     return this.activeChatKey;
   }
@@ -2333,7 +2366,10 @@ export class AcpChatEngine {
    */
   private applyActiveChatKey(chatKey: string): string {
     const key = normalizeAcpChatKey(chatKey);
-    if (key) this.activeChatKey = key;
+    if (key && key !== this.activeChatKey) {
+      this.activeChatKey = key;
+      this.activeLedgerRef = undefined;
+    }
     return this.activeChatKey;
   }
 
@@ -2906,7 +2942,9 @@ export class AcpChatEngine {
   handleHumanIntent(payload: HumanIntentPayload | null | undefined): HumanIntentIssueResult {
     const result = this.gate.issue(payload);
     const chatKey = normalizeAcpChatKey(payload?.chatKey);
-    if (!result.quiet && chatKey) this.setActiveChatKey(chatKey);
+    if (!result.quiet && chatKey) {
+      this.setActiveChatKey(chatKey, ledgerIdentity(payload ?? {}));
+    }
     return result;
   }
 
@@ -3724,6 +3762,7 @@ export class AcpChatEngine {
     const plan = this.composePromptPlan(diff, lastUserInput, ticket, keepAliveText, preparedTurn,
       this.pendingImpersonateDraft.has(scopedChatKey), recovery);
     const promptText = plan.segments.map(s => s.content).join('\n\n') || 'continue';
+    const chatIdentity = ticket.chatIdentity ?? ledgerIdentity(source as HumanIntentPayload);
     const promptTrace = this.buildPromptTrace({
       nodeId: turnNodeId, messages, promptText, diff, lastUserInput, chatKey, plan,
       sessionId: ensuredSessionId, model: effectiveModel || this.safeSelectedModel(),
@@ -3914,6 +3953,12 @@ export class AcpChatEngine {
     // finally 无条件清理。
     let tailDispatchWorkspace = '';
 
+    const generation = Symbol();
+    const ledgerRef = chatIdentity && this.usageLedger?.chatRefFor?.(chatIdentity);
+    if (ledgerRef) {
+      this.generatingRefs.set(generation, ledgerRef);
+      if (this.activeChatKey === chatKey) this.activeLedgerRef = ledgerRef;
+    }
     this.inFlight += 1;
     // 立刻广播 busy=true，让前端即时显示「ACP 生成中」。
     this.broadcastStatus(chatKey);
@@ -4107,6 +4152,7 @@ export class AcpChatEngine {
         const elapsedMs = measureElapsed();
         this.appendUsageLedger({
           nodeId: turnNodeId,
+          chatIdentity, promptTrace,
           chatKey,
           result,
           modelId,
@@ -4179,6 +4225,7 @@ export class AcpChatEngine {
       const elapsedMs = measureElapsed();
       this.appendUsageLedger({
         nodeId: turnNodeId,
+        chatIdentity, promptTrace,
         chatKey,
         result,
         modelId,
@@ -4298,6 +4345,7 @@ export class AcpChatEngine {
       }
       // 先回退计数再广播，确保正常结束 / 取消 / 出错三条路径都会让前端收到
       // busy=false（并顺带带上最新 lastUsage / acpSessionId）。
+      this.generatingRefs.delete(generation);
       this.inFlight = Math.max(0, this.inFlight - 1);
       this.broadcastStatus(chatKey);
     }
@@ -5348,14 +5396,16 @@ export class AcpChatEngine {
     model: string;
     plan: PromptPlan;
   }): AcpPromptTurnTrace {
+    const timestamp = new Date().toISOString();
     const sessionId = input.sessionId;
     const promptText = String(input.promptText ?? '');
     // 原始酒馆 messages 的 Token 估算（与「实际发送」形成直观对照）。
-    let rawStTokens = 0;
+    let rawStTokens: number | null = null;
     try {
-      rawStTokens = estimateRawMessagesTokens(input.messages, input.lastUserInput);
+      const estimate = estimateRawMessagesTokens(input.messages, input.lastUserInput);
+      if (Number.isSafeInteger(estimate) && estimate >= 0) rawStTokens = estimate;
     } catch {
-      rawStTokens = 0;
+      rawStTokens = null;
     }
     // 绝对回合号：以磁盘 transcript 已记录的 USER_INPUT 条数为基准 + 1，
     // 这样「进程重启后继续同一个 ACP 会话」的回合号依然连续。
@@ -5370,7 +5420,7 @@ export class AcpChatEngine {
       ...metadata,
       turnNumber: absoluteTurn,
       mode: input.diff?.mode === 'incremental' ? 'incremental' : 'full',
-      timestamp: new Date().toISOString(),
+      timestamp,
       model: String(input.model ?? ''),
       rawStTokens,
       sentTokens,
@@ -5401,7 +5451,7 @@ export class AcpChatEngine {
     let diskCount = 0;
     if (transcriptPath) {
       try {
-        diskCount = Math.max(0, countAcpTranscriptTurns(transcriptPath));
+        diskCount = Math.max(0, countAcpTranscriptTurns(transcriptPath, true));
       } catch {
         diskCount = 0;
       }
@@ -5412,6 +5462,13 @@ export class AcpChatEngine {
         .reduce((max, item) => Math.max(max, item.turnNumber), 0);
     } catch {
       ramMaxTurn = 0;
+    }
+    // 远端重启后本机没有 transcript，沿用该节点完整会话已确认的来源轮次。
+    if (nodeId !== LOCAL_NODE_ID && !ramMaxTurn) {
+      const history = this.usageLedger?.getSessionRecords?.(nodeId, sessionId) ?? [];
+      for (const row of history) {
+        if (row.sessionRef) ramMaxTurn = Math.max(ramMaxTurn, row.sourceTurnNumber ?? 0);
+      }
     }
     return Math.max(diskCount, ramMaxTurn) + 1;
   }
@@ -5560,7 +5617,10 @@ export class AcpChatEngine {
    * @param query.sessionId 目标 ACP 会话 ID（可选，严格白名单校验）。
    * @param query.chatKey 目标酒馆聊天键（可选，用于在 RAM 里定位最近会话）。
    */
-  handleGetPrompts(query?: { sessionId?: string; chatKey?: string; nodeId?: string }): AcpPromptsResponse {
+  handleGetPrompts(
+    query?: AcpPromptFocus & { sessionId?: string; chatKey?: string; nodeId?: string },
+    ledger = this.usageLedger,
+  ): AcpPromptsResponse {
     const raw = typeof query?.sessionId === 'string' ? query.sessionId.trim() : '';
     const chatKey = normalizeAcpChatKey(query?.chatKey) || this.activeChatKey;
     const activeNode = this.resolveActiveNodeId();
@@ -5571,7 +5631,7 @@ export class AcpChatEngine {
       : bound || this.resolveActiveSessionId(chatKey, nodeId);
     const local = nodeId === LOCAL_NODE_ID;
     try {
-      const response = buildAcpPromptsResponse({
+      const base = buildAcpPromptsResponse({
         engineMode: 'acp',
         sessionId: sessionId || null,
         chatKey,
@@ -5585,6 +5645,8 @@ export class AcpChatEngine {
         contextSizeTokens: null,
         tokenEstimator: estimatePromptTextTokens,
       });
+      const response = enrichPromptsResponseWithLedger(base,
+        ledger?.getSessionRecords?.(nodeId, base.sessionId ?? '') ?? [], query);
       if (!bound || response.sessionId !== bound) return response;
 
       const sk = this.scopeKey(chatKey, nodeId);
@@ -6089,6 +6151,8 @@ export class AcpChatEngine {
    * - `elapsedMs` 驱动未回填时用本层测量的回合总耗时回落。
    */
   private appendUsageLedger(input: {
+    chatIdentity?: AcpLedgerChatIdentity;
+    promptTrace: AcpPromptTurnTrace;
     nodeId?: string;
     chatKey: string;
     result: AcpPromptResult;
@@ -6137,6 +6201,11 @@ export class AcpChatEngine {
         ?? this.resolveContextUsageForChat(input.chatKey, activeNodeId, sessionId);
       const activeNodeName = this.resolveActiveNodeName(activeNodeId);
       ledger.append({
+        chatIdentity: input.chatIdentity,
+        rawStTokens: input.promptTrace.rawStTokens,
+        estimatedSentTokens: input.promptTrace.sentTokens,
+        sourceTurnNumber: input.promptTrace.turnNumber,
+        turnStartedAt: Date.parse(input.promptTrace.timestamp),
         ts: Date.now(),
         modelId: String(result.modelId ?? '').trim() || input.modelId,
         sessionId,

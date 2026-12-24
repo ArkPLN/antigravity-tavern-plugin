@@ -13,7 +13,9 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import {
-  AGY_OAUTH_TOKEN_FILE_NAME,
+  HEADLESS_CLI_APP_DATA_DIR,
+  LEGACY_ACP_GEMINI_DIR,
+  hasAgyAuthFile,
   AcpClient,
   AcpProtocolError,
   DEFAULT_ACP_MODEL_ID,
@@ -26,7 +28,7 @@ import {
   normalizeAcpChatKey,
   normalizeAcpModelId,
   normalizeAcpSessionId,
-  resolveDefaultAcpAppDataDirName,
+  resolveAcpGeminiRootDir,
 } from '../acp-driver/index.js';
 import type {
   AcpLogger,
@@ -92,6 +94,10 @@ import {
   verifyBearerSecret,
 } from './auth-rate-limit.js';
 import type { AuthRateLimiterOptions } from './auth-rate-limit.js';
+import { TT_BRIDGE_DIR_NAME, createTtBridge } from './tt-bridge.js';
+import { TtOwnershipIndex, type SessionOwner } from './tt-owners.js';
+import type { TtBridge } from './tt-bridge.js';
+import type { AcpFallbackModels } from '../st-server-plugin/acp-handler.js';
 import {
   WorkspaceSyncError,
   computeClientWorkspaceManifestHash,
@@ -104,6 +110,7 @@ const REMOTE_LOGIN_GRACE_MS = 30_000;
 const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_TURN_ID_LENGTH = 128;
+export const MAX_SESSION_OWNERS = 2048;
 
 const TURN_CANCEL_PATH_RE = /^\/node\/v1\/turns\/([^/]+)\/cancel$/;
 const TRANSCRIPT_PATH_RE = /^\/node\/v1\/transcript\/([^/]+)$/;
@@ -144,7 +151,10 @@ export interface RemoteNodeServerOptions {
   probeOfficialAuthStatus?: () => Promise<OfficialAuthCliStatus>;
   probeAuthState?: () => RemoteNodeAuthState | Promise<RemoteNodeAuthState>;
   fetchModels?: () => Promise<{ models: AcpModelInfo[]; defaultModelId: string }>;
-  execUsageCli?: () => Promise<string>;
+  execUsageCli?: (options?: { appDataDir: string }) => Promise<string>;
+  ttFallbackModels?: () => Promise<AcpFallbackModels>;
+  ttProbeCacheTtlMs?: number;
+  ttMaxRuntimes?: number;
   now?: () => number;
 }
 
@@ -530,12 +540,33 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     typeof options.appDataDir === 'string' && options.appDataDir.trim().length > 0
       ? options.appDataDir.trim()
       : undefined;
-  const execUsageCli =
-    options.execUsageCli ??
-    (() =>
-      execOfficialQuotaCli(
-        configuredAppDataDir ? { appDataDir: configuredAppDataDir } : undefined,
-      ));
+  const resolveRemoteAppDataDir = () => path.resolve(resolveAcpAppDataDir({
+    acpAppDataDir: configuredAppDataDir,
+  }));
+  const officialDir = path.resolve(
+    resolveAcpGeminiRootDir({ geminiDir: LEGACY_ACP_GEMINI_DIR }).rootPath, HEADLESS_CLI_APP_DATA_DIR,
+  );
+  const isOfficialDir = (dir: string) =>
+    process.platform === 'win32'
+      ? path.resolve(dir).toLowerCase() === officialDir.toLowerCase()
+      : path.relative(officialDir, path.resolve(dir)) === '';
+  // Windows / macOS default `.gemini-tavern/antigravity-tavern-acp` shares the OS credential store
+  // with `agy login --status` / `agy usage`; an explicit appDataDir (option or env var), Linux
+  // isolated dir, or an on-disk token file in a non-official dir represents an isolated account.
+  const hasExplicitAppDataDir = () => Boolean(
+    configuredAppDataDir || process.env.AGY_TAVERN_ACP_APP_DATA_DIR?.trim(),
+  );
+  const usesIsolatedAccount = () => {
+    const appDataDir = resolveRemoteAppDataDir();
+    if (isOfficialDir(appDataDir)) return false;
+    return hasExplicitAppDataDir() || process.platform === 'linux' || hasAgyAuthFile(appDataDir);
+  };
+  const usesOfficialDir = () => !usesIsolatedAccount();
+  const execUsageCli = () => {
+    const appDataDir = resolveRemoteAppDataDir();
+    const run = options.execUsageCli ?? execOfficialQuotaCli;
+    return run(usesIsolatedAccount() ? { appDataDir } : undefined);
+  };
 
   const agentHostDir = path.join(dataDir, 'acp-agent-host');
   const agentFile = getWorkspaceNarrativeAgentPath(agentHostDir);
@@ -552,18 +583,160 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       new AcpClient({
         cwd: agentHostDir,
         logger,
-        ...(options.appDataDir ? { appDataDir: options.appDataDir } : {}),
+        appDataDir: resolveRemoteAppDataDir(),
       }));
 
   let transport: AcpTransport | null = options.transport ?? null;
   let lastConnectionEpoch = -1;
+  let transportGeneration = 0;
+  const sessionOwners = new Map<string, SessionOwner>();
+  // A change in live node ownership can hide or reveal persisted TT sessions.
+  const ownedIds = new Map<string, string[]>();
+  let indexedOwners: ReturnType<TtOwnershipIndex['refresh']> | undefined;
+  const activeTtSessionRefs = new Map<string, number>();
   const loadedSessions = new Set<string>();
   const sessionModels = new Map<string, string>();
   const activeTurns = new Map<string, ActiveTurnEntry>();
-  const isBusy = () => activeTurns.size > 0;
+  let activeTtTurns = 0;
+  let activeTtOperations = 0;
+  let activeNodeOperations = 0;
+  const isBusy = () =>
+    activeTurns.size + activeNodeOperations + activeTtTurns + activeTtOperations > 0;
   let maintenance = false;
   let authMutating = false;
+  let reconnecting = false;
+  let closing = false;
+  let closed = false;
+  let ttBridge: TtBridge | null = null;
   const sessionMutex = new SessionMutex();
+
+  const normalizeSessionOwnerKey = (sessionId: string): string =>
+    sessionId.trim().toLowerCase();
+
+  const pinTtSession = (sessionId: string): (() => void) => {
+    const key = normalizeSessionOwnerKey(sessionId);
+    if (!key) {
+      return () => {};
+    }
+    activeTtSessionRefs.set(key, (activeTtSessionRefs.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const next = (activeTtSessionRefs.get(key) ?? 0) - 1;
+      if (next <= 0) {
+        activeTtSessionRefs.delete(key);
+      } else {
+        activeTtSessionRefs.set(key, next);
+      }
+    };
+  };
+
+  const ownership = new TtOwnershipIndex(path.join(dataDir, TT_BRIDGE_DIR_NAME));
+  const nodeOwner = { kind: 'node' } as const;
+
+  const ownershipConflictError = (): AcpProtocolError =>
+    new AcpProtocolError(
+      '会话归属于另一个桥接入口。',
+      'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT',
+    );
+
+  const isSessionInActiveTurn = (normalizedKey: string): boolean => {
+    if ((activeTtSessionRefs.get(normalizedKey) ?? 0) > 0) {
+      return true;
+    }
+    for (const entry of activeTurns.values()) {
+      if (normalizeSessionOwnerKey(entry.sessionId) === normalizedKey) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const isTtOwnedSession = (sessionId: string): boolean => {
+    const key = normalizeSessionOwnerKey(sessionId);
+    if (!key) {
+      return false;
+    }
+    try {
+      return ownership.refresh().has(key) || sessionOwners.get(key)?.kind === 'tt';
+    } catch { return true; }
+  };
+
+  const isTtOwnedTranscriptCandidate = (sessionId: string): boolean => {
+    const key = normalizeSessionOwnerKey(sessionId);
+    if (!key) return false;
+    try {
+      for (const id of ownership.refresh().keys()) if (id.startsWith(key)) return true;
+      for (const [id, owner] of sessionOwners) {
+        if (owner.kind === 'tt' && id.startsWith(key)) return true;
+      }
+      return false;
+    } catch { return true; }
+  };
+
+  const pruneSessionOwners = (): void => {
+    if (sessionOwners.size <= MAX_SESSION_OWNERS) {
+      return;
+    }
+    for (const [key, owner] of sessionOwners) {
+      if (sessionOwners.size <= MAX_SESSION_OWNERS) {
+        break;
+      }
+      if (isSessionInActiveTurn(key)) {
+        continue;
+      }
+      sessionOwners.delete(key);
+      if (owner.kind === 'node') {
+        ownedIds.clear();
+        for (const loaded of loadedSessions) {
+          if (normalizeSessionOwnerKey(loaded) === key) {
+            loadedSessions.delete(loaded);
+          }
+        }
+        for (const modelKey of sessionModels.keys()) {
+          if (normalizeSessionOwnerKey(modelKey) === key) {
+            sessionModels.delete(modelKey);
+          }
+        }
+      }
+    }
+  };
+
+  const assertSessionOwner = (sessionId: string, owner: SessionOwner, creating = false): void => {
+    const key = normalizeSessionOwnerKey(sessionId);
+    if (!key) throw ownershipConflictError();
+    if (owner.kind === 'node') {
+      if (isTtOwnedSession(key)) throw ownershipConflictError();
+      return;
+    }
+    const live = sessionOwners.get(key);
+    if (live && (live.kind !== 'tt' || live.clientId !== owner.clientId)) throw ownershipConflictError();
+    try {
+      const stored = ownership.refresh().get(key);
+      if (stored ? stored.clientId !== owner.clientId : !live && !creating) throw ownershipConflictError();
+    } catch { throw ownershipConflictError(); }
+  };
+
+  const claimSessionOwner = (sessionId: string, owner: SessionOwner): void => {
+    assertSessionOwner(sessionId, owner, true);
+    const key = normalizeSessionOwnerKey(sessionId);
+    if (owner.kind === 'tt') ownership.remember(owner.clientId, [sessionId]);
+    sessionOwners.delete(key);
+    sessionOwners.set(key, owner);
+    if (owner.kind === 'node') ownedIds.clear();
+    pruneSessionOwners();
+  };
+
+  const releaseSessionOwner = (sessionId: string, owner: SessionOwner): void => {
+    const key = normalizeSessionOwnerKey(sessionId);
+    if (sessionOwners.get(key) === owner) {
+      sessionOwners.delete(key);
+      if (owner.kind === 'node') ownedIds.clear();
+    }
+  };
 
   let modelsCache: ModelsCacheEntry | null = null;
   let modelsInFlight: Promise<{ models: AcpModelInfo[]; defaultModelId: string }> | null = null;
@@ -573,7 +746,6 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   let quotaInFlight: Promise<OfficialQuotaSnapshot> | null = null;
 
   let listeningAddress: RemoteNodeServerAddress | null = null;
-  let closed = false;
 
   const capabilities: RemoteNodeCapabilities = {
     streaming: true,
@@ -597,6 +769,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       loadedSessions.clear();
       sessionModels.clear();
       lastConnectionEpoch = epoch;
+      transportGeneration += 1;
     }
     return epoch;
   };
@@ -604,7 +777,13 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const ensureTransportConnected = async (): Promise<AcpTransport> => {
     const activeTransport = getOrCreateTransport();
     await activeTransport.ensureConnected();
-    if (transport === activeTransport) syncConnectionEpoch(activeTransport);
+    if (transport !== activeTransport) {
+      throw new AcpProtocolError(
+        'ACP 传输层在连接期间被重置，请重试。',
+        'REMOTE_NODE_TRANSPORT_REPLACED',
+      );
+    }
+    syncConnectionEpoch(activeTransport);
     return activeTransport;
   };
 
@@ -614,6 +793,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     loadedSessions.clear();
     sessionModels.clear();
     lastConnectionEpoch = -1;
+    if (current) {
+      transportGeneration += 1;
+    }
+    ttBridge?.notifyAccountReset();
     if (current) {
       try {
         await Promise.resolve(current.dispose());
@@ -649,9 +832,11 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   let officialAuthInFlight: Promise<OfficialAuthCliStatus> | null = null;
   let officialAuthCache: { status: OfficialAuthCliStatus; at: number } | null = null;
   const cachedOfficialStatus = () =>
-    officialAuthCache && now() - officialAuthCache.at < (options.officialAuthCacheTtlMs ?? 30_000)
+    officialAuthCache && usesOfficialDir() && now() - officialAuthCache.at < (options.officialAuthCacheTtlMs ?? 30_000)
       ? officialAuthCache.status : undefined;
   const probeOfficialAuthStatusCached = (): Promise<OfficialAuthCliStatus> => {
+    // login --status only describes the global CLI account.
+    if (!usesOfficialDir()) return Promise.resolve('unknown');
     const cached = cachedOfficialStatus();
     if (cached) return Promise.resolve(cached);
     if (officialAuthInFlight) return officialAuthInFlight;
@@ -661,8 +846,8 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       if (options.probeAuthState) return 'unknown';
       return checkOfficialAuthStatus({ timeoutMs: 3_500 });
     }).catch((): OfficialAuthCliStatus => 'unknown').then(status => {
-      if (epoch !== accountEpoch) return 'unknown';
-      officialAuthCache = { status, at: now() };
+      if (epoch !== accountEpoch || !usesOfficialDir()) return 'unknown';
+      officialAuthCache = status === 'unknown' ? null : { status, at: now() };
       return status;
     }).finally(() => {
       if (epoch === accountEpoch) officialAuthInFlight = null;
@@ -680,6 +865,21 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
   const authTransition = () => authMutating || transportResetPending || transportReset !== null;
 
+  const beginNodeOperation = (): (() => Promise<void>) => {
+    activeNodeOperations += 1;
+    let released = false;
+    return async () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      activeNodeOperations = Math.max(0, activeNodeOperations - 1);
+      if (!isBusy() && transportResetPending) {
+        await flushTransportReset();
+      }
+    };
+  };
+
   const clearAccountCaches = (): void => {
     accountEpoch++;
     officialAuthInFlight = null;
@@ -693,28 +893,52 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
   const resetAccountRuntimeState = async (): Promise<void> => {
     clearAccountCaches();
+    ttBridge?.notifyAccountReset();
     transportResetPending = true;
     await flushTransportReset();
   };
+  let ttAuthInvalidated = false;
   const auth = new AcpAuthManager({
     ...options.authOptions,
+    canProbeGlobalAccount: usesOfficialDir,
     pluginDataDir: dataDir,
     workspaceDir: path.join(dataDir, 'auth-probe-workspace'),
     now,
-    onAuthChanged: resetAccountRuntimeState,
-    onLoggedOut: resetAccountRuntimeState,
+    onAuthChanged: async () => {
+      ttAuthInvalidated = false;
+      await resetAccountRuntimeState();
+    },
+    onLoggedOut: async () => {
+      ttAuthInvalidated = true;
+      await resetAccountRuntimeState();
+    },
   });
+
+  const invalidateTtAuthStateOnce = (): void => {
+    if (ttAuthInvalidated) {
+      return;
+    }
+    ttAuthInvalidated = true;
+    try {
+      auth.invalidateAuthCache();
+    } catch {
+      // Best-effort auth cache invalidation.
+    }
+    void resetAccountRuntimeState().catch(() => {
+      // Best-effort runtime reset; deferred transport disposal is handled by the busy ledger.
+    });
+  };
 
   const defaultProbeAuthState = (): RemoteNodeAuthState => {
     try {
-      const resolvedAppDataDir = resolveAcpAppDataDir({
-        acpAppDataDir: options.appDataDir ?? resolveDefaultAcpAppDataDirName(),
-      });
-      const tokenPath = path.join(resolvedAppDataDir, AGY_OAUTH_TOKEN_FILE_NAME);
-      if (fs.existsSync(tokenPath)) {
+      const resolvedAppDataDir = resolveRemoteAppDataDir();
+      if (hasAgyAuthFile(resolvedAppDataDir)) {
         return 'authenticated';
       }
-      return process.platform === 'linux' ? 'unauthenticated' : 'unknown';
+      // Do not hard-return 'unauthenticated' when no known file name matched:
+      // newer agy releases may change token storage format/filenames, so let the
+      // official CLI probe & live positive evidence decide authoritatively.
+      return 'unknown';
     } catch {
       return 'unknown';
     }
@@ -757,6 +981,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         if (auth.isAuthenticated() || auth.getAccountEvidence().source !== 'none' || modelsCache || lastQuotaSnapshot ||
             modelsInFlight || quotaInFlight) {
           auth.invalidateAuthCache();
+          ttAuthInvalidated = true;
           await resetAccountRuntimeState();
         }
         return official;
@@ -813,12 +1038,22 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     });
   };
 
-  const writeAuth = async (res: http.ServerResponse, action: AuthWrite, code?: unknown) => {
-    if (action !== 'cancel' && isBusy()) {
+  const mutateAuth = async (res: http.ServerResponse, action: AuthWrite, code?: unknown) => {
+    if ((action === 'start' || action === 'logout') && usesIsolatedAccount() && !options.authOptions) {
+      throw new HttpBodyError(
+        409,
+        'REMOTE_NODE_ISOLATED_ACCOUNT_AUTH_UNSUPPORTED',
+        '当前节点使用独立隔离账号目录，不支持通过网页登录或退出修改全局 agy 账号，请在终端手动管理隔离目录登录态。',
+      );
+    }
+    if (
+      action !== 'cancel' &&
+      activeTurns.size + activeTtTurns + activeTtOperations > 0
+    ) {
       throw new HttpBodyError(409, 'REMOTE_NODE_BUSY',
         action === 'logout' ? ACP_AUTH_MESSAGES.logoutBusy : ACP_AUTH_MESSAGES.loginBusy);
     }
-    if (authMutating) {
+    if (authMutating || maintenance || reconnecting) {
       throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
     }
     authMutating = true;
@@ -879,23 +1114,23 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     sendJson(res, 200, payload);
   };
 
-  const handleUpdate = async (
-    req: http.IncomingMessage, res: http.ServerResponse, action: 'check' | 'update' | 'upgrade',
+  const checkUpdate = async (res: http.ServerResponse) => {
+    const result = await (options.checkUpdateFn ?? checkRemoteRepoLatest)({
+      ...updateConfig, currentVersion, currentCommit,
+    });
+    sendJson(res, 200, result);
+  };
+
+  const runUpdate = async (
+    body: unknown, res: http.ServerResponse, action: 'update' | 'upgrade' = 'update',
   ): Promise<void> => {
     const config = { ...updateConfig, currentVersion, currentCommit };
-    if (action === 'check') {
-      req.resume();
-      const result = await (options.checkUpdateFn ?? checkRemoteRepoLatest)(config);
-      return sendJson(res, 200, result);
-    }
-
-    const body = await readJsonBody(req, maxBodyBytes);
     const operation = action === 'update' ? 'REMOTE_NODE_UPDATE' : 'AGY_UPGRADE';
     if (!isRecord(body) || Object.keys(body).length) {
       throw new UpdateError(400, operation + '_PARAMS_FORBIDDEN', '更新或升级请求不接受自定义参数。');
     }
     const state = getUpdateState();
-    if (maintenance || state.updateInProgress || state.agyUpgradeInProgress) {
+    if (maintenance || authTransition() || reconnecting || state.updateInProgress || state.agyUpgradeInProgress) {
       throw new UpdateError(409, operation + '_IN_PROGRESS', '已有更新或升级正在进行。');
     }
     if (isBusy()) {
@@ -932,16 +1167,14 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
-  const handleRestart = async (
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-  ): Promise<void> => {
-    const body = await readJsonBody(req, maxBodyBytes);
+  const runAgyUpgrade = (body: unknown, res: http.ServerResponse) => runUpdate(body, res, 'upgrade');
+
+  const restartNode = async (body: unknown, res: http.ServerResponse): Promise<void> => {
     if (!isRecord(body) || Object.keys(body).length) {
       throw new UpdateError(400, 'REMOTE_NODE_RESTART_PARAMS_FORBIDDEN', '重启请求不接受自定义参数。');
     }
     const state = getUpdateState();
-    if (maintenance || state.updateInProgress || state.agyUpgradeInProgress) {
+    if (maintenance || authTransition() || reconnecting || state.updateInProgress || state.agyUpgradeInProgress) {
       throw new UpdateError(409, 'REMOTE_NODE_RESTART_IN_PROGRESS', '已有更新、升级或重启正在进行。');
     }
     if (isBusy()) {
@@ -985,26 +1218,34 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
     // A deferred reset leaves the previous account's transport alive only for active turns.
     if (transportResetPending || transportReset) return { models: [], defaultModelId: DEFAULT_ACP_MODEL_ID };
-    const activeTransport = await ensureTransportConnected();
-    const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
-    const created = await withNarrativeAgentLock(agentHostDir, async () => {
-      syncWorkspaceNarrativeAgent(agentHostDir, false);
-      return activeTransport.createSession({
-        cwd: workspaceDir,
-        systemPromptAppend: composeNarrativeSystemPromptAppend('', 'none'),
-      });
-    });
+    const endOperation = beginNodeOperation();
     try {
-      await activeTransport.closeSession(created.sessionId);
-    } catch {
-      // Best-effort cleanup of probe session
+      const activeTransport = await ensureTransportConnected();
+      const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
+      const created = await withNarrativeAgentLock(agentHostDir, async () => {
+        syncWorkspaceNarrativeAgent(agentHostDir, false);
+        return activeTransport.createSession({
+          cwd: workspaceDir,
+          systemPromptAppend: composeNarrativeSystemPromptAppend('', 'none'),
+        });
+      });
+      claimSessionOwner(created.sessionId, nodeOwner);
+      try {
+        await activeTransport.closeSession(created.sessionId);
+      } catch {
+        // Best-effort cleanup of probe session
+      } finally {
+        releaseSessionOwner(created.sessionId, nodeOwner);
+      }
+      const models = created.models?.availableModels ?? [];
+      const defaultModelId =
+        normalizeAcpModelId(created.models?.currentModelId) ||
+        models[0]?.modelId ||
+        DEFAULT_ACP_MODEL_ID;
+      return { models, defaultModelId };
+    } finally {
+      await endOperation();
     }
-    const models = created.models?.availableModels ?? [];
-    const defaultModelId =
-      normalizeAcpModelId(created.models?.currentModelId) ||
-      models[0]?.modelId ||
-      DEFAULT_ACP_MODEL_ID;
-    return { models, defaultModelId };
   };
 
   const handleModels = async (clientId: string, res: http.ServerResponse): Promise<void> => {
@@ -1067,7 +1308,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
-  const handleQuotaRefresh = async (res: http.ServerResponse): Promise<void> => {
+  const refreshQuota = async (res: http.ServerResponse): Promise<void> => {
     const nowMs = now();
     if (
       lastQuotaSnapshot?.available && !lastQuotaSnapshot.error &&
@@ -1206,112 +1447,160 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
       }
     };
-    checkAccount();
-    const body = await readJsonBody(req, maxBodyBytes);
-    if (!isRecord(body)) {
-      sendJson(res, 400, {
-        ok: false,
-        error: { code: 'REMOTE_NODE_INVALID_REQUEST', message: 'Request body must be an object' },
-      });
-      return;
-    }
-
-    checkAccount();
-    const ensureReq = body as unknown as RemoteEnsureSessionRequest;
-    const chatKey = normalizeAcpChatKey(ensureReq.chatKey);
-    if (!chatKey) {
-      sendJson(res, 400, {
-        ok: false,
-        error: { code: 'REMOTE_NODE_INVALID_CHAT_KEY', message: 'Invalid or missing chatKey' },
-      });
-      return;
-    }
-
-    const requestedSessionId = normalizeAcpSessionId(ensureReq.sessionId);
-    const requestedModelId = normalizeAcpModelId(ensureReq.modelId);
-    const forceNew = ensureReq.forceNew === true;
-    const guardrailMode = normalizeGuardrailMode(ensureReq.toolGuardrailMode);
-    const customSystemPrompt =
-      typeof ensureReq.systemPromptAppend === 'string' ? ensureReq.systemPromptAppend : '';
-
-    const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
-    const activeTransport = await ensureTransportConnected();
-
-    checkAccount();
-    let sessionId = '';
-    let resumed = false;
-    let recreated = false;
-    let currentModelId = '';
-
-    if (!forceNew && requestedSessionId) {
-      if (loadedSessions.has(requestedSessionId)) {
-        sessionId = requestedSessionId;
-        currentModelId = sessionModels.get(sessionId) ?? '';
-      } else {
-        try {
-          const resumedSession = await activeTransport.resumeSession({
-            sessionId: requestedSessionId,
-            cwd: workspaceDir,
-          });
-          checkAccount();
-          sessionId = resumedSession.sessionId;
-          resumed = true;
-          loadedSessions.add(sessionId);
-          currentModelId = normalizeAcpModelId(resumedSession.models?.currentModelId);
-          updateModelsCache(
-            resumedSession.models?.availableModels,
-            resumedSession.models?.currentModelId,
+    const assertNodeOwnershipOrConflictHttp = (sessionId: string): void => {
+      try {
+        assertSessionOwner(sessionId, nodeOwner);
+      } catch (error) {
+        if (
+          error instanceof AcpProtocolError &&
+          error.code === 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT'
+        ) {
+          throw new HttpBodyError(
+            409,
+            'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT',
+            '远端会话归属于另一个桥接入口。',
           );
-        } catch {
-          checkAccount();
-          // Fall back to creating a fresh session below.
+        }
+        throw error;
+      }
+    };
+    checkAccount();
+    const endOperation = beginNodeOperation();
+    try {
+      const body = await readJsonBody(req, maxBodyBytes);
+      if (!isRecord(body)) {
+        sendJson(res, 400, {
+          ok: false,
+          error: { code: 'REMOTE_NODE_INVALID_REQUEST', message: 'Request body must be an object' },
+        });
+        return;
+      }
+
+      checkAccount();
+      const ensureReq = body as unknown as RemoteEnsureSessionRequest;
+      const chatKey = normalizeAcpChatKey(ensureReq.chatKey);
+      if (!chatKey) {
+        sendJson(res, 400, {
+          ok: false,
+          error: { code: 'REMOTE_NODE_INVALID_CHAT_KEY', message: 'Invalid or missing chatKey' },
+        });
+        return;
+      }
+
+      const requestedSessionId = normalizeAcpSessionId(ensureReq.sessionId);
+      const requestedModelId = normalizeAcpModelId(ensureReq.modelId);
+      const forceNew = ensureReq.forceNew === true;
+      const guardrailMode = normalizeGuardrailMode(ensureReq.toolGuardrailMode);
+      const customSystemPrompt =
+        typeof ensureReq.systemPromptAppend === 'string' ? ensureReq.systemPromptAppend : '';
+
+      // Check runtime + persisted TT ownership before spawning/connecting any transport.
+      if (!forceNew && requestedSessionId) {
+        assertNodeOwnershipOrConflictHttp(requestedSessionId);
+      }
+
+      const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
+      let activeTransport: AcpTransport;
+      try {
+        activeTransport = await ensureTransportConnected();
+      } catch (error) {
+        checkAccount();
+        throw error;
+      }
+
+      checkAccount();
+      let sessionId = '';
+      let resumed = false;
+      let recreated = false;
+      let currentModelId = '';
+
+      if (!forceNew && requestedSessionId) {
+        assertNodeOwnershipOrConflictHttp(requestedSessionId);
+        if (loadedSessions.has(requestedSessionId)) {
+          sessionId = requestedSessionId;
+          currentModelId = sessionModels.get(sessionId) ?? '';
+        } else {
+          try {
+            const resumedSession = await activeTransport.resumeSession({
+              sessionId: requestedSessionId,
+              cwd: workspaceDir,
+            });
+            checkAccount();
+            sessionId = resumedSession.sessionId;
+            resumed = true;
+            claimSessionOwner(sessionId, nodeOwner);
+            loadedSessions.add(sessionId);
+            currentModelId = normalizeAcpModelId(resumedSession.models?.currentModelId);
+            updateModelsCache(
+              resumedSession.models?.availableModels,
+              resumedSession.models?.currentModelId,
+            );
+          } catch (error) {
+            if (
+              error instanceof AcpProtocolError &&
+              error.code === 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT'
+            ) {
+              throw new HttpBodyError(
+                409,
+                'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT',
+                '远端会话归属于另一个桥接入口。',
+              );
+            }
+            checkAccount();
+            // Fall back to creating a fresh session below.
+          }
         }
       }
-    }
 
-    if (ensureReq.expectedSessionId && (!sessionId || sessionId !== ensureReq.expectedSessionId)) {
-      throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_LOST', '远端会话恢复失败，请重新发送。');
-    }
-    if (!sessionId) {
-      const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode);
-      const created = await withNarrativeAgentLock(agentHostDir, async () => {
+      if (ensureReq.expectedSessionId && (!sessionId || sessionId !== ensureReq.expectedSessionId)) {
+        throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_LOST', '远端会话恢复失败，请重新发送。');
+      }
+      if (!sessionId) {
+        const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode);
+        const created = await withNarrativeAgentLock(agentHostDir, async () => {
+          checkAccount();
+          syncWorkspaceNarrativeAgent(agentHostDir, guardrailMode !== 'none');
+          return activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
+        });
         checkAccount();
-        syncWorkspaceNarrativeAgent(agentHostDir, guardrailMode !== 'none');
-        return activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
-      });
-      checkAccount();
-      sessionId = created.sessionId;
-      recreated = true;
-      resumed = false;
-      loadedSessions.add(sessionId);
-      currentModelId = normalizeAcpModelId(created.models?.currentModelId);
-      updateModelsCache(created.models?.availableModels, created.models?.currentModelId);
-    }
+        sessionId = created.sessionId;
+        recreated = true;
+        resumed = false;
+        claimSessionOwner(sessionId, nodeOwner);
+        loadedSessions.add(sessionId);
+        currentModelId = normalizeAcpModelId(created.models?.currentModelId);
+        updateModelsCache(created.models?.availableModels, created.models?.currentModelId);
+      } else {
+        claimSessionOwner(sessionId, nodeOwner);
+      }
 
-    let effectiveModelId = currentModelId || DEFAULT_ACP_MODEL_ID;
-    if (requestedModelId && requestedModelId !== currentModelId) {
-      await activeTransport.setModel({ sessionId, modelId: requestedModelId });
-      checkAccount();
-      effectiveModelId = requestedModelId;
-    }
-    sessionModels.set(sessionId, effectiveModelId);
+      let effectiveModelId = currentModelId || DEFAULT_ACP_MODEL_ID;
+      if (requestedModelId && requestedModelId !== currentModelId) {
+        await activeTransport.setModel({ sessionId, modelId: requestedModelId });
+        checkAccount();
+        effectiveModelId = requestedModelId;
+      }
+      sessionModels.set(sessionId, effectiveModelId);
 
-    let workspaceManifestHash: string | undefined;
-    try {
-      workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
-    } catch {
-      workspaceManifestHash = undefined;
-    }
+      let workspaceManifestHash: string | undefined;
+      try {
+        workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
+      } catch {
+        workspaceManifestHash = undefined;
+      }
 
-    const payload: RemoteEnsureSessionResponse = {
-      ok: true,
-      sessionId,
-      modelId: effectiveModelId,
-      recreated,
-      resumed,
-      ...(workspaceManifestHash !== undefined ? { workspaceManifestHash } : {}),
-    };
-    sendJson(res, 200, payload);
+      const payload: RemoteEnsureSessionResponse = {
+        ok: true,
+        sessionId,
+        modelId: effectiveModelId,
+        recreated,
+        resumed,
+        ...(workspaceManifestHash !== undefined ? { workspaceManifestHash } : {}),
+      };
+      sendJson(res, 200, payload);
+    } finally {
+      await endOperation();
+    }
   };
 
   const handleTurnPrompt = async (
@@ -1355,6 +1644,25 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         error: { code: 'REMOTE_NODE_INVALID_PROMPT', message: 'Prompt text must be non-empty' },
       });
       return;
+    }
+
+    try {
+      assertSessionOwner(sessionId, nodeOwner);
+    } catch (error) {
+      if (
+        error instanceof AcpProtocolError &&
+        error.code === 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT'
+      ) {
+        sendJson(res, 409, {
+          ok: false,
+          error: {
+            code: 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT',
+            message: '远端会话归属于另一个桥接入口。',
+          },
+        });
+        return;
+      }
+      throw error;
     }
 
     const requestedModelId = normalizeAcpModelId(promptReq.modelId);
@@ -1451,18 +1759,37 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
     try {
       await withClientTailDispatch(workspaceDir, sessionId, tailDispatchText, async () => {
-        const activeTransport = await ensureTransportConnected();
+        assertSessionOwner(sessionId, nodeOwner);
         if (promptReq.expectedSessionId && promptReq.expectedSessionId !== sessionId) {
           throw new AcpProtocolError('远端会话已更换，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
         }
+        const activeTransport = await ensureTransportConnected();
+        assertSessionOwner(sessionId, nodeOwner);
         if (promptReq.expectedSessionId && !loadedSessions.has(sessionId)) {
+          let reservedOwnership = false;
+          if (sessionOwners.get(normalizeSessionOwnerKey(sessionId))?.kind !== 'node') {
+            claimSessionOwner(sessionId, nodeOwner);
+            reservedOwnership = true;
+          }
           try {
             const resumed = await activeTransport.resumeSession({ sessionId, cwd: workspaceDir });
             if (resumed.sessionId !== sessionId) throw new Error();
-            loadedSessions.add(sessionId);
-          } catch {
+          } catch (error) {
+            if (reservedOwnership) {
+              releaseSessionOwner(sessionId, nodeOwner);
+            }
+            if (
+              error instanceof AcpProtocolError &&
+              error.code === 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT'
+            ) {
+              throw error;
+            }
             throw new AcpProtocolError('远端会话恢复失败，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
           }
+          claimSessionOwner(sessionId, nodeOwner);
+          loadedSessions.add(sessionId);
+        } else {
+          claimSessionOwner(sessionId, nodeOwner);
         }
         if (requestedModelId && requestedModelId !== sessionModels.get(sessionId)) {
           await activeTransport.setModel({ sessionId, modelId: requestedModelId });
@@ -1550,23 +1877,70 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     sendJson(res, 200, payload);
   };
 
-  const handleReconnect = async (res: http.ServerResponse): Promise<void> => {
-    for (const active of activeTurns.values()) {
-      active.cancel();
+  const reconnectAcp = async (
+    res: http.ServerResponse,
+    reconnectOptions: { rejectActiveTurns?: boolean; ttResponse?: boolean } = {},
+  ): Promise<void> => {
+    const { rejectActiveTurns = false, ttResponse = false } = reconnectOptions;
+    if (
+      maintenance ||
+      authTransition() ||
+      reconnecting ||
+      activeNodeOperations > 0 ||
+      activeTtTurns > 0 ||
+      activeTtOperations > 0 ||
+      (rejectActiveTurns && activeTurns.size > 0)
+    ) {
+      sendJson(res, 409, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_BUSY', message: '节点正忙，请稍后再试。' },
+      });
+      return;
     }
-    clearAccountCaches();
-    await disposeTransport();
-    const activeTransport = await ensureTransportConnected();
-    const connectionEpoch = activeTransport.getConnectionEpoch();
-    const authState = await readAuthState(true);
-    const payload: RemoteReconnectResponse = {
-      authState,
-      accountEmail: authState === 'authenticated' ? auth.getAccountLabel() : '',
-      ok: true,
-      reconnected: true,
-      connectionEpoch,
-    };
-    sendJson(res, 200, payload);
+    reconnecting = true;
+    try {
+      for (const active of activeTurns.values()) {
+        active.cancel();
+      }
+      clearAccountCaches();
+      await disposeTransport();
+      const activeTransport = await ensureTransportConnected();
+      const connectionEpoch = activeTransport.getConnectionEpoch();
+      if (ttResponse && !auth.isBusy() && (!options.probeAuthState || options.authOptions?.probeAccountEmailDetailed)) {
+        await auth.refreshAccountEmail({ bypassCooldown: true });
+      }
+      const authState = await readAuthState(true);
+      if (ttResponse) {
+        const status = auth.getStatus();
+        const accountLabel = authState === 'unauthenticated' ? '' : status.accountLabel;
+        sendJson(res, 200, {
+          ...status,
+          ok: true,
+          state: 'idle',
+          reconnected: true,
+          connectionEpoch,
+          accountLabelSource: auth.getAccountEvidence().source,
+          accountLabel,
+          ...(accountLabel ? { accountEmail: accountLabel } : {}),
+          authenticated: authState === 'authenticated',
+          remoteAuthState: authState,
+          authUrl: null,
+          message: '已重载 ACP 连接。',
+        });
+        return;
+      }
+      const payload: RemoteReconnectResponse = {
+        authState,
+        accountEmail: authState === 'authenticated' ? auth.getAccountLabel() : '',
+        ok: true,
+        reconnected: true,
+        connectionEpoch,
+      };
+      sendJson(res, 200, payload);
+    } finally {
+      reconnecting = false;
+      if (!isBusy() && transportResetPending) await flushTransportReset();
+    }
   };
 
   const handleTranscript = (sessionIdRaw: string, res: http.ServerResponse): void => {
@@ -1579,10 +1953,23 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
 
-    const resolvedAppDataDir = resolveAcpAppDataDir({
-      acpAppDataDir: options.appDataDir ?? resolveDefaultAcpAppDataDirName(),
-    });
+    const resolvedAppDataDir = resolveRemoteAppDataDir();
     const resolvedId = resolveAcpSessionIdPrefix(resolvedAppDataDir, sessionId);
+    // Reject TT-owned transcripts (both runtime and persisted ownership, full IDs
+    // and resolved/raw unique prefixes) before ever touching transcript_full.jsonl.
+    if (
+      isTtOwnedTranscriptCandidate(sessionId) ||
+      isTtOwnedTranscriptCandidate(resolvedId)
+    ) {
+      sendJson(res, 403, {
+        ok: false,
+        error: {
+          code: 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT',
+          message: '远端会话归属于另一个桥接入口。',
+        },
+      });
+      return;
+    }
     const transcriptPath = resolveAcpTranscriptPath(resolvedAppDataDir, resolvedId);
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
       const payload: RemoteTranscriptResponse = {
@@ -1605,10 +1992,50 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     sendJson(res, 200, payload);
   };
 
+  const getAuthStatus = (res: http.ServerResponse) => sendAuth(res, 'status');
+  const refreshAccount = async (res: http.ServerResponse) =>
+    sendAuth(res, 'refresh-account', await auth.refreshAccountEmail());
+
+  // Both front doors authenticate and parse the body before entering these operations.
+  const manage = async (route: string, res: http.ServerResponse, body: unknown): Promise<void> => {
+    switch (route) {
+      case 'auth/status': return getAuthStatus(res);
+      case 'auth/start': return mutateAuth(res, 'start');
+      case 'auth/submit': return mutateAuth(res, 'submit', isRecord(body) ? body.code : undefined);
+      case 'auth/logout': return mutateAuth(res, 'logout');
+      case 'auth/cancel': return mutateAuth(res, 'cancel');
+      case 'auth/refresh-account': return refreshAccount(res);
+      case 'auth/reconnect': return reconnectAcp(res, { rejectActiveTurns: true, ttResponse: true });
+      case 'quota/refresh': return refreshQuota(res);
+      case 'update/check': return checkUpdate(res);
+      case 'update': return runUpdate(body, res);
+      case 'agy/upgrade': return runAgyUpgrade(body, res);
+      case 'restart': return restartNode(body, res);
+      default: throw new HttpBodyError(404, 'NOT_FOUND', 'Unknown operation');
+    }
+  };
+
   const handleRequest = async (
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> => {
+    const rawUrl = req.url ?? '/';
+    const pathname = rawUrl.split('?')[0] ?? '/';
+
+    // TT bridge routes live under an isolated namespace and never touch the
+    // remote-node Bearer/rate-limit pipeline or /node/v1/* legacy semantics.
+    if (pathname === '/tt' || pathname.startsWith('/tt/')) {
+      if (ttBridge) {
+        await ttBridge.handleRequest(req, res, pathname);
+        return;
+      }
+      sendJson(res, 500, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_INTERNAL_ERROR', message: 'TT bridge unavailable' },
+      });
+      return;
+    }
+
     const ip = extractClientIp(req);
 
     // 1. Fail-closed rate limit + constant-time Bearer auth on EVERY route (including health & unknown).
@@ -1660,8 +2087,6 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     rateLimiter.recordSuccess(ip);
 
     const method = (req.method ?? 'GET').toUpperCase();
-    const rawUrl = req.url ?? '/';
-    const pathname = rawUrl.split('?')[0] ?? '/';
 
     // 2. GET /node/v1/health — always returns version/capability metadata cleanly after auth.
     if (method === 'GET' && pathname === '/node/v1/health') {
@@ -1735,32 +2160,22 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
 
-    // All auth operations share the protocol, client, rate and Bearer checks.
-    if (method === 'GET' && pathname === '/node/v1/auth/status') {
-      return sendAuth(res, 'status');
-    }
+    if (method === 'GET' && pathname === '/node/v1/auth/status') return getAuthStatus(res);
     if (method === 'POST') {
       switch (pathname) {
-        case '/node/v1/update/check':
-          return handleUpdate(req, res, 'check');
         case '/node/v1/update':
-          return handleUpdate(req, res, 'update');
         case '/node/v1/agy/upgrade':
-          return handleUpdate(req, res, 'upgrade');
         case '/node/v1/restart':
-          return handleRestart(req, res);
+          return manage(pathname.slice('/node/v1/'.length), res, await readJsonBody(req, maxBodyBytes));
+        case '/node/v1/auth/submit':
+          return manage('auth/submit', res, await readJsonBody(req, Math.min(maxBodyBytes, 16_384)));
+        case '/node/v1/update/check':
         case '/node/v1/auth/start':
-          return writeAuth(res, 'start');
-        case '/node/v1/auth/submit': {
-          const body = await readJsonBody(req, Math.min(maxBodyBytes, 16_384));
-          return writeAuth(res, 'submit', (body as { code?: unknown } | null)?.code);
-        }
         case '/node/v1/auth/cancel':
-          return writeAuth(res, 'cancel');
         case '/node/v1/auth/logout':
-          return writeAuth(res, 'logout');
         case '/node/v1/auth/refresh-account':
-          return sendAuth(res, 'refresh-account', await auth.refreshAccountEmail());
+          req.resume();
+          return manage(pathname.slice('/node/v1/'.length), res, {});
       }
     }
 
@@ -1770,7 +2185,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
     if (method === 'POST' && pathname === '/node/v1/quota/refresh') {
-      await handleQuotaRefresh(res);
+      await refreshQuota(res);
       return;
     }
     if (method === 'POST' && pathname === '/node/v1/workspace/sync') {
@@ -1786,7 +2201,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
     if (method === 'POST' && pathname === '/node/v1/reconnect') {
-      await handleReconnect(res);
+      await reconnectAcp(res);
       return;
     }
 
@@ -1807,6 +2222,173 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       error: { code: 'REMOTE_NODE_NOT_FOUND', message: 'Not found' },
     });
   };
+
+  const beginTtOperation = (): (() => Promise<void>) => {
+    activeTtOperations += 1;
+    let released = false;
+    return async () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      activeTtOperations = Math.max(0, activeTtOperations - 1);
+      if (!isBusy() && transportResetPending) {
+        await flushTransportReset();
+      }
+    };
+  };
+
+  const beginTtTurn = (): (() => Promise<void>) => {
+    activeTtTurns += 1;
+    activeTtOperations += 1;
+    let released = false;
+    return async () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      activeTtTurns = Math.max(0, activeTtTurns - 1);
+      activeTtOperations = Math.max(0, activeTtOperations - 1);
+      if (!isBusy() && transportResetPending) {
+        await flushTransportReset();
+      }
+    };
+  };
+
+  const isTtAuthRequired = async (): Promise<boolean> => {
+    if (auth.isExplicitlySignedOut()) {
+      invalidateTtAuthStateOnce();
+      return true;
+    }
+    const official = await probeOfficialAuthStatusCached();
+    if (official === 'unauthenticated') {
+      invalidateTtAuthStateOnce();
+      return true;
+    }
+    if (official === 'authenticated') {
+      ttAuthInvalidated = false;
+      return false;
+    }
+    if (immediateAuthState() === 'authenticated' || positiveEvidence()) {
+      ttAuthInvalidated = false;
+      return false;
+    }
+    if (options.probeAuthState) {
+      try {
+        const tokenState = await options.probeAuthState();
+        if (tokenState === 'unauthenticated') {
+          invalidateTtAuthStateOnce();
+          return true;
+        }
+        if (tokenState === 'authenticated') {
+          ttAuthInvalidated = false;
+        }
+      } catch {
+        // Token evidence unavailable; keep fail-open to the controller.
+      }
+    }
+    // No negative evidence: a new controller round starts, so a later ACP
+    // auth-invalidated callback must be able to clear tickets issued in it.
+    ttAuthInvalidated = false;
+    return false;
+  };
+
+  const probeTtAgyStatus = async (): Promise<{
+    agyVersion: string;
+    acpAvailable: boolean;
+    versionProbeFailed: boolean;
+  }> => {
+    let acpAvailable = false;
+    try {
+      acpAvailable = Boolean(
+        await (options.probeAgyAvailable
+          ? options.probeAgyAvailable()
+          : defaultProbeAgyAvailable()),
+      );
+    } catch {
+      acpAvailable = false;
+    }
+    let agyVersion = '';
+    let versionProbeFailed = false;
+    try {
+      const raw = await (options.probeAgyVersionFn ?? probeAgyVersion)(deps);
+      if (typeof raw === 'string') {
+        agyVersion = raw;
+      }
+    } catch {
+      agyVersion = '';
+      versionProbeFailed = true;
+    }
+    return { agyVersion, acpAvailable, versionProbeFailed };
+  };
+
+  ttBridge = createTtBridge({
+    dataDir,
+    nodeSecret: secret,
+    pluginVersion: currentVersion,
+    logger,
+    now,
+    env,
+    agentHostDir,
+    mainRateLimiter: rateLimiter,
+    getTransportGeneration: () => transportGeneration,
+    ensureTransportConnected,
+    getActiveTransport: () => transport,
+    claimSessionOwner: (sessionId, owner) => claimSessionOwner(sessionId, owner),
+    assertSessionOwner: (sessionId, owner) => assertSessionOwner(sessionId, owner),
+    prepareSessions(clientId) {
+      // Backfill Wave 4 bindings before resetSession can remove them from the store.
+      const ids = [...ownership.refresh().values()].filter(row => row.clientId === clientId &&
+        !sessionOwners.has(normalizeSessionOwnerKey(row.id))).map(row => row.id);
+      if (ids.length) ownership.remember(clientId, ids);
+    },
+    resolveSession(key) {
+      const stored = ownership.refresh();
+      const exact = stored.get(key);
+      if (exact) return exact.id;
+      const candidates = new Set([...stored.keys(), ...sessionOwners.keys()].filter(id => id.startsWith(key)));
+      if (candidates.size !== 1) return undefined;
+      return stored.get([...candidates][0]!)?.id;
+    },
+    ownedSessions(clientId) {
+      const current = ownership.refresh();
+      if (current !== indexedOwners) {
+        indexedOwners = current;
+        ownedIds.clear();
+      }
+      let ids = ownedIds.get(clientId);
+      if (!ids) {
+        ids = [...current.values()].filter(row => row.clientId === clientId &&
+          sessionOwners.get(normalizeSessionOwnerKey(row.id))?.kind !== 'node').map(row => row.id);
+        ownedIds.set(clientId, ids);
+      }
+      return ids;
+    },
+    get acpAppDataDir() { return resolveRemoteAppDataDir(); },
+    maxRuntimes: options.ttMaxRuntimes ?? 8,
+    accountSnapshot: () => {
+      const remoteAuthState = quickAuthState();
+      return {
+        remoteAuthState,
+        accountLabel: remoteAuthState === 'unauthenticated' ? '' : auth.getAccountLabel(),
+        authenticated: remoteAuthState === 'authenticated',
+        quota: remoteAuthState === 'unauthenticated' ? null : lastQuotaSnapshot,
+      };
+    },
+    manage,
+    pinTtSession,
+    isAdmissionBlocked: () =>
+      maintenance || authTransition() || reconnecting || closing,
+    beginTtTurn,
+    beginTtOperation,
+    isTtAuthRequired,
+    notifyTtAuthInvalidated: () => invalidateTtAuthStateOnce(),
+    probeAgyStatus: probeTtAgyStatus,
+    ...(options.ttProbeCacheTtlMs !== undefined
+      ? { probeCacheTtlMs: options.ttProbeCacheTtlMs }
+      : {}),
+    ...(options.ttFallbackModels ? { fallbackModels: options.ttFallbackModels } : {}),
+  });
 
   const tlsCredentials = resolveTlsCredentials(options);
   const scheme = tlsCredentials ? 'https' : 'http';
@@ -1841,6 +2423,19 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     ? https.createServer({ cert: tlsCredentials.cert, key: tlsCredentials.key }, requestListener)
     : http.createServer(requestListener);
 
+  // Harden HTTP/TCP keep-alive for mobile LAN / VPN SSE streaming so idle
+  // NAT/VPN hops or long thinking turns do not drop responses prematurely.
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 70_000;
+  server.requestTimeout = 0;
+  server.on('connection', (socket) => {
+    try {
+      socket.setKeepAlive(true, 15_000);
+    } catch {
+      // Best-effort TCP keep-alive for mocked or already-closed sockets.
+    }
+  });
+
   const start = (): Promise<RemoteNodeServerAddress> =>
     new Promise<RemoteNodeServerAddress>((resolve, reject) => {
       if (closed) {
@@ -1874,6 +2469,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
     closed = true;
+    closing = true;
     auth.dispose();
     for (const active of activeTurns.values()) {
       active.cancel();
@@ -1889,6 +2485,15 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       server.closeIdleConnections?.();
       server.closeAllConnections?.();
     });
+    const bridge = ttBridge;
+    ttBridge = null;
+    if (bridge) {
+      try {
+        await bridge.dispose();
+      } catch {
+        // Best-effort TT bridge disposal.
+      }
+    }
     await disposeTransport();
     listeningAddress = null;
   };
@@ -1898,6 +2503,6 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     start,
     close,
     getAddress: () => listeningAddress,
-    getActiveTurnCount: () => activeTurns.size,
+    getActiveTurnCount: () => activeTurns.size + activeTtTurns,
   };
 }

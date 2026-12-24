@@ -35,7 +35,13 @@ NODE_USE_TLS=0
 NODE_TLS_CERT=""
 NODE_TLS_KEY=""
 NODE_PAIR_ENDPOINT=""
+NODE_LAN_IP_SELECTED=""
+LAST_APPLIED_FIREWALL_RULE=""
 ST_ROOT="${AGY_TAVERN_ST_ROOT:-}"
+TT_EXE="${AGY_TAVERN_TT_EXE:-}"
+TT_DATA_DIR="${AGY_TAVERN_TT_DATA_DIR:-}"
+TT_EXT_DIR=""
+TT_NODE_PORT=""
 PROXY_URL=""
 START_NOW=0
 NON_INTERACTIVE=0
@@ -54,11 +60,12 @@ Antigravity Tavern Linux 一键安装脚本
   bash scripts/setup-linux.sh [选项]
 
 模式:
-  --mode <systemd|headless|external|toggle|update|uninstall|node>
+  --mode <systemd|headless|external|toggle|update|uninstall|node|tauritavern>
                               执行模式。交互终端未指定时显示 1/2/3/4/5/6 菜单；
                               非交互环境（curl | bash）默认 headless。
                               node 模式仅在 VPS 上部署独立远端运行端 agy-tavern-node
-                              （不安装、不启动 SillyTavern）。
+                              （不安装、不启动 SillyTavern）；
+                              tauritavern（简写 tt）接入 TauriTavern。完整模式生成伴随启动脚本，--skip-agy 仅安装前端扩展。
   --toggle                    切换服务启停（运行中关闭，已关闭则打开）。
   --update                    等价于 --mode update（拉取最新代码、重新构建并原地同步已部署目标，不改动端口与存档）；
                               与 --mode node 组合时仅更新并重启 agy-tavern-node（保留密钥与工作区）。
@@ -87,6 +94,8 @@ Antigravity Tavern Linux 一键安装脚本
   --public-endpoint <url>     node 模式配对串中的自定义访问地址。
   --st-root <dir>             external / uninstall 模式可选：已有 SillyTavern 根目录
                               （省略时自动探测本机常见酒馆目录）。
+  --tt-exe <path>             tauritavern 模式可选：TauriTavern 可执行文件（或 .AppImage / 所在目录）。
+  --tt-data-dir <dir>         tauritavern 模式可选：自定义 TT 扩展安装目录（默认 ~/.local/share/com.tauritavern.client/...）。
 
 示例:
   curl -fsSL https://raw.githubusercontent.com/Stalker457/antigravity-tavern-plugin/main/scripts/setup-linux.sh | bash
@@ -104,12 +113,15 @@ EOF
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --mode|--repo|--dir|--host|--port|--st-root|--proxy|--node-net-mode|--node-public-ip|--node-name|--public-endpoint)
+      --mode|--repo|--dir|--host|--port|--st-root|--tt-exe|--tt-data-dir|--proxy|--node-net-mode|--node-public-ip|--node-name|--public-endpoint)
         [ "$#" -ge 2 ] || die "参数 $1 缺少取值"
         case "$1" in
           --mode)
             MODE="$2"
-            if [ "$2" = "node" ]; then
+            if [ "$MODE" = "tt" ]; then
+              MODE="tauritavern"
+            fi
+            if [ "$MODE" = "node" ]; then
               EXPLICIT_NODE_MODE=1
             fi
             ;;
@@ -118,6 +130,8 @@ parse_args() {
           --host) HOST="$2"; HOST_EXPLICIT=1 ;;
           --port) validate_port "$2"; PORT="$2" ;;
           --st-root) ST_ROOT="$2" ;;
+          --tt-exe) TT_EXE="$2" ;;
+          --tt-data-dir) TT_DATA_DIR="$2" ;;
           --proxy) PROXY_URL="$2" ;;
           --node-net-mode) NODE_NET_MODE="$2" ;;
           --node-public-ip) NODE_PUBLIC_IP="$2" ;;
@@ -186,18 +200,21 @@ validate_port() {
 }
 
 validate_common() {
+  if [ "$MODE" = "tt" ]; then
+    MODE="tauritavern"
+  fi
   if [ -n "$MODE" ]; then
     case "$MODE" in
-      headless|systemd|external|toggle|update|uninstall|node) ;;
-      *) die "非法 --mode：$MODE（可选 systemd|headless|external|toggle|update|uninstall|node）" ;;
+      headless|systemd|external|tauritavern|toggle|update|uninstall|node) ;;
+      *) die "非法 --mode：$MODE（可选 systemd|headless|external|tauritavern|toggle|update|uninstall|node）" ;;
     esac
   fi
   [ -n "$REPO_URL" ] || die "--repo 不能为空"
   [ -n "$INSTALL_DIR" ] || die "--dir 不能为空"
   [ -n "$HOST" ] || die "--host 不能为空"
   case "$NODE_NET_MODE" in
-    auto|vpn|lan|public|proxy) ;;
-    *) die "非法 --node-net-mode：$NODE_NET_MODE（可选 auto|vpn|lan|public|proxy）" ;;
+    auto|local|vpn|lan|public|proxy) ;;
+    *) die "非法 --node-net-mode：$NODE_NET_MODE（可选 auto|local|vpn|lan|public|proxy）" ;;
   esac
   case "$INSTALL_DIR" in
     /*) ;;
@@ -376,7 +393,7 @@ resolve_mode() {
   if is_service_running; then toggle_label="关闭服务"; fi
   printf '\n请选择操作：\n'
   printf '  1) Antigravity CLI+SillyTavern独立安装（推荐）\n'
-  printf '  2) 接入现有SillyTavern\n'
+  printf '  2) 接入现有酒馆（SillyTavern / TauriTavern）\n'
   printf '  3) 关闭服务 / 打开服务（当前可%s）\n' "$toggle_label"
   printf '  4) 作为远端运行节点部署（仅跑 agy 节点，不装酒馆）\n'
   printf '  5) 更新本插件\n'
@@ -386,12 +403,25 @@ resolve_mode() {
   read -r choice || choice=""
   case "$choice" in
     1|"") MODE="systemd"; prompt_client_mode ;;
-    2) MODE="external"; prompt_client_mode ;;
+    2)
+      printf '\n请选择要接入的现有酒馆类型：\n'
+      printf '  1) SillyTavern（原版酒馆）\n'
+      printf '  2) TauriTavern（TT 酒馆）\n'
+      printf '请输入编号 [1/2，默认 1]: '
+      local ext_type=""
+      read -r ext_type || ext_type=""
+      case "$ext_type" in
+        1|"") MODE="external"; prompt_client_mode ;;
+        2) MODE="tauritavern"; prompt_client_mode ;;
+        *) die "无效的酒馆类型选项：$ext_type（请输入 1 或 2）" ;;
+      esac
+      ;;
     3) MODE="toggle" ;;
     4)
       MODE="node"
       EXPLICIT_NODE_MODE=1
-      if has_existing_remote_node; then
+      INSTALL_DIR_EXPLICIT=1
+      if has_existing_remote_node && is_plugin_repo_dir "$INSTALL_DIR"; then
         printf '\n检测到本机已部署远端运行节点（agy-tavern-node），请选择操作：\n'
         printf '  1) 更新现有远端节点（保留密钥、证书与端口，极速编译重启，推荐）\n'
         printf '  2) 重新配置并覆盖部署（修改端口 / 组网方式 / 开机自启）\n'
@@ -982,14 +1012,87 @@ run_install_only() {
   fi
 }
 
+is_managed_launcher_file() {
+  local file="$1"
+  [ -n "$file" ] || return 1
+  if [ -L "$file" ]; then return 1; fi
+  if [ ! -e "$file" ]; then return 0; fi
+  [ -f "$file" ] || return 1
+  tt_path_has_no_links "$file" || return 1
+  grep -Fxq '# AGY-TAVERN-MANAGED-LAUNCHER' -- "$file" && return 0
+  # 无托管标记时严格核验完整旧版模板（行数 + 逐行结构 + 关键行），拒绝覆盖或误删用户自建/改写脚本。
+  local base="" line="" non_empty=0 has_exec=0 has_name=0 has_comment=0 has_header=0
+  base="$(basename "$file")"
+  case "$base" in
+    start-tavern.sh|start-sillytavern.sh|start-tauritavern.sh|show-agy-pair.sh)
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        [ -z "$line" ] && continue
+        non_empty=$((non_empty + 1))
+        [ "$non_empty" -le 12 ] || return 1
+        if [ "$non_empty" -eq 1 ]; then
+          [ "$line" = '#!/usr/bin/env bash' ] || return 1
+          continue
+        fi
+        case "$line" in
+          'set -euo pipefail'|'#'*|'export PATH='*|'export AGY_REMOTE_NODE_DATA_DIR='*|'cd '*) continue ;;
+        esac
+        case "$base" in
+          start-tavern.sh)
+            [[ "$line" =~ ^exec\ node\ dist/launcher/index\.mjs\ --headless-acp(\ |$) ]] || return 1 ;;
+          start-sillytavern.sh)
+            [[ "$line" =~ ^exec\ node\ server\.js\ .*--dataRoot\ .*tavern-data\ --port\ [0-9]+ ]] || return 1 ;;
+          start-tauritavern.sh)
+            [[ "$line" = 'exec node "./scripts/launch-tt.mjs"' ]] || return 1 ;;
+          show-agy-pair.sh)
+            [[ "$line" =~ ^exec\ bash\ .*setup-linux\.sh\ --mode\ node\ --pair\ --dir\  ]] || return 1 ;;
+        esac
+        has_exec=$((has_exec + 1))
+      done < "$file"
+      [ "$has_exec" -eq 1 ] && return 0
+      return 1
+      ;;
+    agy-tauritavern.desktop)
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        [ -z "$line" ] && continue
+        non_empty=$((non_empty + 1))
+        [ "$non_empty" -le 16 ] || return 1
+        if [ "$non_empty" -eq 1 ]; then
+          [ "$line" = '[Desktop Entry]' ] || return 1
+          has_header=1
+          continue
+        fi
+        case "$line" in
+          'Name=TauriTavern (AGY)') has_name=1 ;;
+          'Comment=Launch TauriTavern with AGY ACP companion node') has_comment=1 ;;
+          Exec=*start-tauritavern.sh|Exec=*start-tauritavern.sh\") has_exec=1 ;;
+          Exec=*) return 1 ;;
+          [A-Za-z0-9]*=*) ;;
+          *) return 1 ;;
+        esac
+      done < "$file"
+      [ "$has_header" -eq 1 ] && [ "$has_name" -eq 1 ] && [ "$has_comment" -eq 1 ] && [ "$has_exec" -eq 1 ] && return 0
+      return 1
+      ;;
+  esac
+  return 1
+}
+
 write_start_script() {
   local start_script="$INSTALL_DIR/start-tavern.sh"
   local install_dir_q="" host_q="" port_arg=""
   printf -v install_dir_q '%q' "$INSTALL_DIR"
   printf -v host_q '%q' "$HOST"
   if [ -n "$PORT" ]; then port_arg=" --port $PORT"; fi
+  [[ ! -L "$start_script" ]] || die "启动脚本不能是符号链接。"
+  if ! is_managed_launcher_file "$start_script"; then
+    warn "已跳过非本脚本托管的同名启动器：$start_script"
+    return 0
+  fi
   cat > "$start_script" <<EOF
 #!/usr/bin/env bash
+# AGY-TAVERN-MANAGED-LAUNCHER
 set -euo pipefail
 
 # 补齐 agy 安装目录，避免用户为 PATH 手动重开终端。
@@ -1154,8 +1257,14 @@ write_standalone_st_script() {
     printf -v cfg_q '%q' "$cfg_file"
     cfg_arg=" --configPath $cfg_q"
   fi
+  [[ ! -L "$out_script" ]] || die "纯官方酒馆启动脚本不能是符号链接。"
+  if ! is_managed_launcher_file "$out_script"; then
+    warn "已跳过非本脚本托管的同名启动器：$out_script"
+    return 0
+  fi
   cat > "$out_script" <<EOF
 #!/usr/bin/env bash
+# AGY-TAVERN-MANAGED-LAUNCHER
 set -euo pipefail
 
 cd $st_dir_q
@@ -1255,6 +1364,822 @@ EOF
   ok "external 模式导出完成"
 }
 
+get_tt_launcher_profile_path() {
+  local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  printf '%s/agy-tavern-plugin/tt-launcher.json' "$xdg_cfg"
+}
+
+get_tt_desktop_entry_path() {
+  local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+  printf '%s/applications/agy-tauritavern.desktop' "$xdg_data"
+}
+
+get_tt_default_extension_dir() {
+  local explicit="${1:-}"
+  local tt_exe="${2:-}"
+  if [ -n "$explicit" ]; then
+    local clean=""
+    clean="$(strip_path_quotes "$explicit")"
+    clean="${clean%/}"
+    case "$clean" in
+      */agy-tavern-bridge-tt) printf '%s' "$clean" ;;
+      */extensions) printf '%s/agy-tavern-bridge-tt' "$clean" ;;
+      *)
+        if [ -d "$clean/default-user/extensions" ]; then
+          printf '%s/default-user/extensions/agy-tavern-bridge-tt' "$clean"
+        else
+          printf '%s/data/default-user/extensions/agy-tavern-bridge-tt' "$clean"
+        fi
+        ;;
+    esac
+    return 0
+  fi
+  if [ -n "$tt_exe" ]; then
+    local exe_dir="" exe_name=""
+    exe_dir="$(dirname "$tt_exe")"
+    exe_name="$(printf '%s' "$(basename "$tt_exe")" | tr '[:upper:]' '[:lower:]')"
+    if [ -d "$exe_dir/data/default-user" ] || [ -d "$exe_dir/data/_tauritavern" ] || [[ "$exe_name" == *portable* ]]; then
+      printf '%s/data/default-user/extensions/agy-tavern-bridge-tt' "$exe_dir"
+      return 0
+    fi
+  fi
+  local xdg_data="${XDG_DATA_HOME:-$HOME/.local/share}"
+  printf '%s/com.tauritavern.client/data/default-user/extensions/agy-tavern-bridge-tt' "$xdg_data"
+}
+
+is_valid_tt_extension_dir_path() {
+  local raw="${1:-}"
+  [ -n "$raw" ] || return 1
+  local clean="${raw%/}"
+  [ -n "$clean" ] || return 1
+  [ "$(basename "$clean")" = "agy-tavern-bridge-tt" ]
+}
+
+get_tt_launcher_profile_status() {
+  local profile=""
+  profile="$(get_tt_launcher_profile_path)"
+  if [ ! -f "$profile" ]; then
+    printf 'missing'
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    if node -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (d && typeof d === "object" && !Array.isArray(d)) process.exit(0);
+} catch {}
+process.exit(1);
+' "$profile" 2>/dev/null; then
+      printf 'valid'
+    else
+      printf 'invalid'
+    fi
+    return 0
+  fi
+  if grep -Eq '"(ttExtDir|ttExe)"' "$profile" 2>/dev/null; then
+    printf 'valid'
+  else
+    printf 'invalid'
+  fi
+}
+
+has_existing_tt_install() {
+  [ "$(get_tt_launcher_profile_status)" = "valid" ] || return 1
+  local ext="" exe=""
+  ext="$(read_tt_launcher_field ttExtDir 2>/dev/null || true)"
+  exe="$(read_tt_launcher_field ttExe 2>/dev/null || true)"
+  [ -n "$ext" ] || [ -n "$exe" ]
+}
+
+read_tt_launcher_field() {
+  local field="$1"
+  local profile=""
+  profile="$(get_tt_launcher_profile_path)"
+  [ -f "$profile" ] || return 1
+  if command -v node >/dev/null 2>&1; then
+    local value
+    value="$(node -e 'const fs=require("fs"); try{ const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); const v=d[process.argv[2]]; if(v!==undefined&&v!==null) process.stdout.write(String(v)); }catch{}' "$profile" "$field" 2>/dev/null || true)"
+    # Git Bash 调用原生 Node 后保留盘符形式，避免同一路径被映射成 /tmp 别名。
+    if [[ "$value" = [A-Za-z]:/* && ( "$OSTYPE" = msys* || "$OSTYPE" = cygwin* ) ]]; then
+      local drive="${value:0:1}"
+      value="/${drive,,}${value:2}"
+    fi
+    printf '%s' "$value"
+  fi
+}
+
+save_tt_launcher_profile() {
+  local tt_exe="$1" tt_ext="$2" repo_dir="$3" bind_host="${4:-}" node_port="${5:-}" node_data="${6:-}" endpoint="${7:-}" net_mode="${8:-}" fw_rule="${9:-}"
+  local profile=""
+  profile="$(get_tt_launcher_profile_path)"
+  mkdir -p "$(dirname "$profile")"
+  [ ! -L "$profile" ] || die "TT 安装记录不能是符号链接。"
+  node -e '
+const fs = require("fs");
+const path = require("path");
+const [file, ttExe, ttExtDir, repoDir, bindHost, portStr, nodeDataDir, endpoint, netMode, firewallRule] = process.argv.slice(1);
+let existing = {};
+try {
+  if (fs.existsSync(file)) existing = JSON.parse(fs.readFileSync(file, "utf8")) || {};
+} catch {}
+const collectProtected = (obj) => {
+  const out = [];
+  if (Array.isArray(obj.protectedTtPaths)) out.push(...obj.protectedTtPaths);
+  if (obj.ttExe) {
+    const app = path.dirname(path.resolve(String(obj.ttExe)));
+    out.push(app, path.join(app, "data"));
+  }
+  if (obj.ttExtDir) {
+    const ext = path.resolve(String(obj.ttExtDir));
+    const parent = path.dirname(ext);
+    out.push(parent);
+    if (path.basename(parent) === "extensions" && path.basename(path.dirname(parent)) === "default-user") {
+      out.push(path.dirname(path.dirname(parent)));
+    }
+  }
+  return out;
+};
+const old = !portStr ? existing : {};
+const effExe = ttExe || old.ttExe || "";
+const data = { ...old, ttExe: effExe, ttExtDir, repoDir };
+if (portStr) Object.assign(data, { bindHost, nodePort: Number(portStr), nodeDataDir, endpoint, netMode });
+if (firewallRule) data.firewallRule = firewallRule;
+const mergedProtected = [...new Set([...collectProtected(existing), ...collectProtected({ ttExe: effExe, ttExtDir })].filter(Boolean))];
+if (mergedProtected.length > 0) data.protectedTtPaths = mergedProtected;
+fs.writeFileSync(file, JSON.stringify(data, null, 2) + "\n", "utf8");
+if (repoDir && fs.existsSync(repoDir)) {
+  let repoReal = path.resolve(repoDir);
+  try { repoReal = fs.realpathSync(repoReal); } catch {}
+  const repoPrefix = repoReal.endsWith(path.sep) ? repoReal : repoReal + path.sep;
+  const insideRepo = mergedProtected.some((p) => {
+    let pr = path.resolve(p);
+    try { pr = fs.realpathSync(pr); } catch {}
+    return pr === repoReal || pr.startsWith(repoPrefix);
+  });
+  if (insideRepo) {
+    const marker = path.join(repoReal, ".agy-preserve-tt");
+    try {
+      if (!fs.existsSync(marker)) fs.writeFileSync(marker, "preserve-portable-tt\n", { flag: "wx" });
+    } catch {}
+  }
+}
+' "$profile" "$tt_exe" "$tt_ext" "$repo_dir" "$bind_host" "$node_port" "$node_data" "$endpoint" "$net_mode" "$fw_rule"
+}
+
+is_tt_bin_name() {
+  local base_lc=""
+  base_lc="$(printf '%s' "$(basename "${1:-}")" | tr '[:upper:]' '[:lower:]')"
+  case "$base_lc" in
+    *.deb|*.rpm|*.tar|*.tar.*|*.tgz|*.zip|*.7z|*.txt|*.md|*.log|*.json|*.desktop|*.sh|*.sha256*) return 1 ;;
+    tauritavern|tauri-tavern|tauri_tavern|*tauri*tavern*.appimage|*tauri*tavern*portable*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_tt_exe_from_path() {
+  local raw="" mode="${2:-explicit}"
+  raw="$(strip_path_quotes "${1:-}")"
+  [ -n "$raw" ] || return 1
+  if [ -f "$raw" ] && [ -x "$raw" ]; then
+    if [ "$mode" = "auto" ] && ! is_tt_bin_name "$raw"; then
+      return 1
+    fi
+    canonicalize_path "$raw" 2>/dev/null || printf '%s' "$raw"
+    return 0
+  fi
+  if [ -d "$raw" ]; then
+    local cand="" base_lc=""
+    for cand in "$raw/tauritavern" "$raw/TauriTavern"; do
+      if [ -f "$cand" ] && [ -x "$cand" ]; then
+        canonicalize_path "$cand" 2>/dev/null || printf '%s' "$cand"
+        return 0
+      fi
+    done
+    for cand in "$raw"/*; do
+      [ -f "$cand" ] && [ -x "$cand" ] || continue
+      base_lc="${cand##*/}"
+      base_lc="${base_lc,,}"
+      case "$base_lc" in
+        *.deb|*.rpm|*.tar|*.tar.*|*.tgz|*.zip|*.7z|*.txt|*.md|*.log|*.json|*.desktop|*.sh|*.sha256*) continue ;;
+        *tauri*tavern*.appimage|*tauri*tavern*portable*)
+          canonicalize_path "$cand" 2>/dev/null || printf '%s' "$cand"
+          return 0
+          ;;
+      esac
+    done
+  fi
+  return 1
+}
+
+desktop_field() {
+  local line
+  line="$(grep -m1 "^$2=" -- "$1" 2>/dev/null || true)"
+  printf '%s' "${line#*=}"
+}
+
+discover_tauritavern_bins() {
+  local seen=""
+  add_tt() {
+    local resolved=""
+    resolved="$(resolve_tt_exe_from_path "$1" "auto" 2>/dev/null || true)"
+    [ -n "$resolved" ] || return 0
+    case "$seen" in
+      *"|$resolved|"*) return 0 ;;
+    esac
+    seen="${seen}|${resolved}|"
+    printf '%s\n' "$resolved"
+  }
+
+  scan_tt_children() {
+    local parent="$1" wrappers="${2:-0}" child base count=0
+    [[ -d "$parent" && ! -L "$parent" ]] || return 0
+    case "${parent##*/}" in .*|node_modules|System32|Windows) return 0 ;; esac
+    add_tt "$parent"
+    for child in "$parent"/*; do
+      base="${child##*/}"
+      [[ "$base" != .* && "$base" != node_modules && -d "$child" ]] || continue
+      (( ++count <= 80 )) || break
+      add_tt "$child"
+      if [[ "$wrappers" == 1 && "${base,,}" =~ tauri|tavern|silly|launcher ]]; then
+        scan_tt_children "$child" 0
+      fi
+    done
+  }
+
+  scan_tt_anchor() {
+    local anchor="$1" dir="$1" level
+    [[ -n "$anchor" ]] || return 0
+    for ((level=0; level<=4; level++)); do
+      add_tt "$dir"
+      [[ "$dir" != / ]] || break
+      dir="${dir%/*}"
+      dir="${dir:-/}"
+    done
+    scan_tt_children "$anchor" 0
+  }
+
+  scan_tt_processes() {
+    local proc exe comm arg0 appimg=""
+    [[ -r /proc ]] || return 0
+    for proc in /proc/[0-9]*; do
+      [[ -O "$proc" ]] || continue
+      comm="" arg0=""
+      IFS= read -r comm 2>/dev/null < "$proc/comm" || true
+      exe="$(readlink "$proc/exe" 2>/dev/null || true)"
+      case "${comm,,} ${exe,,}" in
+        *tauri*tavern*|*/.mount_*) ;;
+        *) continue ;;
+      esac
+      if [[ "$exe" == *"/.mount_"* && "${comm,,}" != *tauri*tavern* ]]; then
+        IFS= read -r -n 4096 -d '' arg0 2>/dev/null < "$proc/cmdline" || true
+        case "${arg0,,}" in
+          *tauri*tavern*) ;;
+          *) continue ;;
+        esac
+      fi
+      if [[ "$exe" == *"/.mount_"* || "${exe,,}" == *appimage* ]] && [ -r "$proc/environ" ]; then
+        appimg="$(tr '\0' '\n' < "$proc/environ" 2>/dev/null | sed -n 's/^APPIMAGE=//p' | head -n 1 || true)"
+        if [ -n "$appimg" ]; then
+          case "$(printf '%s' "$(basename "$appimg")" | tr '[:upper:]' '[:lower:]')" in
+            *tauri*tavern*) add_tt "$appimg" ;;
+          esac
+        fi
+      fi
+      if [ -n "$exe" ]; then
+        case "$(printf '%s' "$(basename "$exe")" | tr '[:upper:]' '[:lower:]')" in
+          *tauri*tavern*) add_tt "$exe" ;;
+        esac
+      fi
+    done
+  }
+
+  scan_tt_desktop_entries() {
+    local d f exec_line bin_tok
+    for d in "$HOME/.local/share/applications" /usr/share/applications /usr/local/share/applications; do
+      [ -d "$d" ] || continue
+      for f in "$d"/*.desktop; do
+        [ -f "$f" ] || continue
+        [ "$(basename "$f")" = "agy-tauritavern.desktop" ] && continue
+        if grep -Eiq 'tauri.*tavern' "$f" 2>/dev/null; then
+          exec_line="$(desktop_field "$f" Exec)"
+          if [[ "$exec_line" =~ ^[[:space:]]*\"([^\"]+)\"([[:space:]]|$) ]]; then
+            bin_tok="${BASH_REMATCH[1]}"
+          elif [[ "$exec_line" =~ ^[[:space:]]*([^\"[:space:]]+) ]]; then
+            bin_tok="${BASH_REMATCH[1]}"
+          else
+            continue
+          fi
+          [ -n "$bin_tok" ] && add_tt "$bin_tok"
+        fi
+      done
+    done
+  }
+
+  local saved_exe=""
+  saved_exe="$(read_tt_launcher_field ttExe 2>/dev/null || true)"
+  [ -n "$saved_exe" ] && add_tt "$saved_exe"
+
+  if [ "${AGY_TAVERN_ST_DISCOVERY:-}" != "isolated" ]; then
+    scan_tt_anchor "$PWD"
+    scan_tt_processes
+    local found_cmd=""
+    for found_cmd in tauritavern TauriTavern; do
+      if command -v "$found_cmd" >/dev/null 2>&1; then
+        add_tt "$(command -v "$found_cmd")"
+      fi
+    done
+    local p=""
+    for p in /usr/bin/tauritavern /usr/local/bin/tauritavern "$HOME/.local/bin/tauritavern" "$HOME/Applications" "$HOME/Downloads" "$HOME/TauriTavern"; do
+      [ -e "$p" ] && add_tt "$p"
+    done
+    scan_tt_desktop_entries
+    scan_tt_anchor "$ST_SCRIPT_DIR"
+    scan_tt_children "$HOME" 1
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+      local dir=""
+      for dir in "$HOME"/{Applications,Desktop,Downloads,apps,AI,tools,projects,services} /opt /srv; do
+        scan_tt_children "$dir" 1
+      done
+    fi
+  fi
+}
+
+resolve_tauritavern_exe() {
+  local chosen=""
+  if [ -n "$TT_EXE" ]; then
+    chosen="$(resolve_tt_exe_from_path "$TT_EXE" 2>/dev/null || true)"
+    [ -n "$chosen" ] || die "未找到有效的 TauriTavern 可执行文件：$TT_EXE（请传入 tauritavern、.AppImage 或其所在目录）。"
+    TT_EXE="$chosen"
+    return 0
+  fi
+
+  step "正在探测本机已安装的 TauriTavern..."
+  local candidates=()
+  local line=""
+  while IFS= read -r line; do
+    [ -n "$line" ] && candidates+=("$line")
+  done < <(discover_tauritavern_bins)
+
+  if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+    if [ "${#candidates[@]}" -eq 1 ]; then
+      TT_EXE="${candidates[0]}"
+      ok "已自动定位到唯一的 TauriTavern：$TT_EXE"
+      return 0
+    fi
+    die "非交互 tauritavern 模式需要通过 --tt-exe <path> 指定程序路径（未自动定位到唯一 TT 程序）。"
+  fi
+
+  if [ "${#candidates[@]}" -gt 0 ]; then
+    printf '\n检测到以下本机 TauriTavern 程序：\n'
+    local idx=0
+    for idx in "${!candidates[@]}"; do
+      printf '  %d) %s\n' "$((idx + 1))" "${candidates[$idx]}"
+    done
+    printf '  0) 手动输入 tauritavern / .AppImage 路径（或所在目录）\n'
+    printf '请选择编号 [默认 1]: '
+    local pick=""
+    read -r pick || pick=""
+    if [ -z "$pick" ]; then pick="1"; fi
+    if [ "$pick" = "0" ]; then
+      printf '请输入 tauritavern 或 .AppImage 完整路径（或所在目录）: '
+      local manual=""
+      read -r manual || manual=""
+      chosen="$(resolve_tt_exe_from_path "$manual" 2>/dev/null || true)"
+    elif [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#candidates[@]}" ]; then
+      chosen="${candidates[$((pick - 1))]}"
+    else
+      die "无效选择：$pick"
+    fi
+  else
+    warn "未自动探测到本机 TauriTavern。"
+    printf '请输入 tauritavern 或 .AppImage 完整路径（或所在目录）: '
+    local manual=""
+    read -r manual || manual=""
+    chosen="$(resolve_tt_exe_from_path "$manual" 2>/dev/null || true)"
+  fi
+
+  [ -n "$chosen" ] || die "未找到有效的 TauriTavern 可执行文件（请确认文件存在且可执行）。"
+  TT_EXE="$chosen"
+}
+
+find_default_free_node_port() {
+  local start="${1:-18767}"
+  local p="$start"
+  local end=$((start + 100))
+  if [ "$end" -gt 65535 ]; then end=65535; fi
+  while [ "$p" -le "$end" ]; do
+    if ! is_port_in_use "$p" || is_port_owned_solely_by_own_node "$p"; then
+      printf '%s' "$p"
+      return 0
+    fi
+    p=$((p + 1))
+  done
+  pick_random_high_port
+}
+
+resolve_tt_node_port() {
+  if [ -n "$PORT" ]; then
+    validate_port "$PORT"
+    if [ "$PORT" -lt 1024 ] || [ "$PORT" -gt 65535 ]; then
+      die "本机节点端口非法：$PORT（请输入 1024..65535 整数）。"
+    fi
+    if is_port_in_use "$PORT" && ! is_port_owned_solely_by_own_node "$PORT"; then
+      local owner=""
+      owner="$(get_port_owner_name "$PORT")"
+      if [ -n "$owner" ]; then
+        die "端口 $PORT 已被其他进程占用（$owner），请通过 --port 指定其他端口。"
+      fi
+      die "端口 $PORT 已被占用，请通过 --port 指定其他端口。"
+    fi
+    TT_NODE_PORT="$PORT"
+    return 0
+  fi
+
+  local default_port=""
+  default_port="$(find_default_free_node_port 18767)"
+  if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+    TT_NODE_PORT="$default_port"
+    return 0
+  fi
+
+  if [ "$default_port" != "18767" ]; then
+    warn "默认端口 18767 已被占用，已自动顺延推荐空闲端口：$default_port"
+  fi
+  while true; do
+    printf '请输入本机节点监听端口 [1024-65535，回车默认 %s]: ' "$default_port"
+    local input=""
+    read -r input || input=""
+    if [ -z "$input" ]; then
+      TT_NODE_PORT="$default_port"
+      return 0
+    fi
+    case "$input" in
+      ''|*[!0-9]*) warn "非法端口：$input（请输入 1024..65535 整数）"; continue ;;
+    esac
+    if [ "${#input}" -gt 5 ] || [ "$input" -lt 1024 ] || [ "$input" -gt 65535 ]; then
+      warn "非法端口：$input（请输入 1024..65535 整数）"
+      continue
+    fi
+    if is_port_in_use "$input"; then
+      if is_port_owned_solely_by_own_node "$input"; then
+        info "端口 $input 当前由本机已有 AGY 节点占用，将直接复用。"
+        TT_NODE_PORT="$input"
+        return 0
+      fi
+      local owner=""
+      owner="$(get_port_owner_name "$input")"
+      if [ -n "$owner" ]; then
+        warn "端口 $input 已被 $owner 占用，请换一个端口。"
+      else
+        warn "端口 $input 已被占用，请换一个端口。"
+      fi
+      continue
+    fi
+    TT_NODE_PORT="$input"
+    return 0
+  done
+}
+
+resolve_tt_network_access() {
+  local node_port="$1"
+  local chosen="$NODE_NET_MODE"
+  case "$chosen" in
+    auto|local|lan) ;;
+    *) die "TauriTavern 伴随模式仅支持 local 或 lan（不支持 ${chosen}）。如需公网 HTTPS 或独立部署，请改用 --mode node。" ;;
+  esac
+  if [ "$chosen" = "auto" ]; then
+    if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
+      chosen="local"
+    else
+      printf '\n请选择本机节点访问范围：\n'
+      printf '  1) 仅本机 TauriTavern 使用（监听 127.0.0.1，推荐，无需配置防火墙）\n'
+      printf '  2) 本机 + 局域网手机 TT 共用（监听 0.0.0.0，自动检测局域网 IP）\n'
+      printf '请选择访问范围 [1/2，默认 1]: '
+      local pick=""
+      read -r pick || pick=""
+      case "$pick" in
+        1|"") chosen="local" ;;
+        2) chosen="lan" ;;
+        *) die "无效的访问范围选项：$pick（请输入 1 或 2）" ;;
+      esac
+    fi
+  fi
+  NODE_NET_MODE="$chosen"
+  if [ "$chosen" = "local" ]; then
+    HOST="127.0.0.1"
+    NODE_PAIR_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://127.0.0.1:${node_port}}"
+    NODE_USE_TLS=0
+    NODE_TLS_CERT=""
+    NODE_TLS_KEY=""
+    return 0
+  fi
+  resolve_node_network_topology "$node_port"
+}
+
+tt_path_has_no_links() {
+  local path="$1"
+  [[ "$path" != *$'\r'* && "$path" != *$'\n'* ]] || return 1
+  while [[ -n "$path" && "$path" != / ]]; do
+    [[ ! -L "$path" ]] || return 1
+    [[ "$path" == */* ]] || break
+    path="${path%/*}"
+  done
+  return 0
+}
+
+tt_extension_safe() {
+  local dir="${1%/}" f
+  tt_path_has_no_links "$dir" || return 1
+  for f in manifest.json index.js style.css .agy-installer-managed; do
+    [[ ! -L "$dir/$f" && ( ! -e "$dir/$f" || -f "$dir/$f" ) ]] || return 1
+  done
+}
+
+install_tt_extension_assets() (
+  local target_dir="$1"
+  if ! is_valid_tt_extension_dir_path "$target_dir"; then
+    die "无效的 TauriTavern 扩展目标目录（末级目录名必须为 agy-tavern-bridge-tt）：$target_dir"
+  fi
+  local dist_dir="$INSTALL_DIR/dist/tt-ui-extension"
+  local f=""
+  for f in manifest.json index.js style.css; do
+    if [ ! -s "$dist_dir/$f" ]; then
+      die "构建产物缺失或为空：$dist_dir/$f，请重新构建后重试。"
+    fi
+  done
+  step "安装 TT 前端扩展到：$target_dir"
+  target_dir="${target_dir%/}"
+  tt_extension_safe "$target_dir" || die "拒绝向符号链接或非普通文件写入 TT 扩展：$target_dir"
+  local root tmp=""
+  root="$(realpath -ms -- "$(dirname -- "$target_dir")")" || die "无法确认 TT 扩展根目录。"
+  mkdir -p -- "$target_dir" || die "无法创建 TT 扩展目录。"
+  cd -P -- "$target_dir" || die "无法进入 TT 扩展目录。"
+  [[ "$(pwd -P)" = "${root%/}/agy-tavern-bridge-tt" ]] && tt_extension_safe . ||
+    die "TT 扩展路径越界或含符号链接，已拒绝写入。"
+  trap 'if [ -n "$tmp" ]; then rm -f -- "$tmp"; fi' EXIT
+  for f in manifest.json index.js style.css .agy-installer-managed; do
+    tmp="$(mktemp "./.$f.XXXXXX")" || die "无法创建 TT 临时文件。"
+    if [ "$f" = .agy-installer-managed ]; then
+      printf '{"managedBy":"antigravity-tavern-plugin","extension":"agy-tavern-bridge-tt","files":["manifest.json","index.js","style.css",".agy-installer-managed"]}\n' > "$tmp" || die "无法写入 TT 托管标记。"
+    else
+      cp -- "$dist_dir/$f" "$tmp" || die "无法复制 TT 扩展文件：$f"
+    fi
+    [[ ! -L "$f" ]] && chmod 644 "$tmp" && mv -fT -- "$tmp" "$f" || die "无法安全替换 TT 扩展文件：$f"
+    tmp=""
+  done
+  ok "TT 前端扩展已就位：$target_dir"
+)
+
+remove_tt_extension_if_managed() {
+  local target="${1:-}"
+  [ -n "$target" ] || return 1
+  if ! is_valid_tt_extension_dir_path "$target" || ! tt_extension_safe "$target"; then
+    warn "跳过清理 TauriTavern 扩展目录（路径未通过归属校验）：$target"
+    return 1
+  fi
+  local norm=""
+  norm="$(canonicalize_path "$target" 2>/dev/null || printf '%s' "${target%/}")"
+  if ! is_valid_tt_extension_dir_path "$norm"; then
+    warn "跳过清理 TauriTavern 扩展目录（规范化路径未通过归属校验）：$target"
+    return 1
+  fi
+  [ -d "$norm" ] || return 1
+  if contains_preserved_data "$norm"; then
+    warn "已保留包含用户数据的目录：$norm"
+    return 1
+  fi
+  if [ ! -s "$norm/manifest.json" ] || [ ! -f "$norm/.agy-installer-managed" ] || ! grep -Fq '"antigravity-tavern-plugin"' "$norm/.agy-installer-managed" 2>/dev/null; then
+    warn "跳过清理 TauriTavern 扩展目录（缺少本安装器托管标记或有效 manifest.json）：$norm"
+    return 1
+  fi
+  local removed_file=0 f=""
+  for f in manifest.json index.js style.css .agy-installer-managed; do
+    if [ -f "$norm/$f" ]; then
+      rm -f "$norm/$f"
+      removed_file=1
+    fi
+  done
+  if rmdir "$norm" 2>/dev/null; then
+    ok "已移除：$norm"
+    return 0
+  fi
+  if [ "$removed_file" -eq 1 ]; then
+    warn "已移除本安装器托管文件，但目录中仍有其他文件因此保留目录：$norm"
+    return 0
+  fi
+  return 1
+}
+
+escape_desktop_exec_arg() {
+  local val="$1"
+  val="${val//\\/\\\\}"
+  val="${val//\"/\\\"}"
+  val="${val//\`/\\\`}"
+  val="${val//\$/\\\$}"
+  val="${val//%/%%}"
+  printf '"%s"' "$val"
+}
+
+try_copy_to_clipboard() {
+  local text="$1"
+  [ -n "$text" ] || return 1
+  if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$text" | wl-copy 2>/dev/null && return 0
+  fi
+  if [ -n "${DISPLAY:-}" ]; then
+    if command -v xclip >/dev/null 2>&1; then
+      printf '%s' "$text" | xclip -selection clipboard 2>/dev/null && return 0
+    elif command -v xsel >/dev/null 2>&1; then
+      printf '%s' "$text" | xsel --clipboard --input 2>/dev/null && return 0
+    fi
+  fi
+  return 1
+}
+
+is_system_bin_dir() {
+  case "${1:-}" in
+    /|/bin|/sbin|/usr/bin|/usr/sbin|/usr/local/bin|/usr/local/sbin) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+write_tt_companion_launchers() {
+  local node_data_dir="${1:-}"
+  local tt_exe_path="${2:-}"
+  if [ -z "$node_data_dir" ]; then
+    node_data_dir="$(read_tt_launcher_field nodeDataDir 2>/dev/null || true)"
+  fi
+  if [ -z "$node_data_dir" ]; then
+    node_data_dir="$(resolve_node_data_dir)"
+  fi
+  if [ -z "$tt_exe_path" ]; then
+    tt_exe_path="${TT_EXE:-}"
+  fi
+  if [ -z "$tt_exe_path" ]; then
+    tt_exe_path="$(read_tt_launcher_field ttExe 2>/dev/null || true)"
+  fi
+  local launch_sh="$INSTALL_DIR/start-tauritavern.sh"
+  local pair_sh="$INSTALL_DIR/show-agy-pair.sh"
+  local repo_q="" setup_script_q="" data_dir_q=""
+  repo_q="$(printf '%q' "$INSTALL_DIR")"
+  setup_script_q="$(printf '%q' "$INSTALL_DIR/scripts/setup-linux.sh")"
+  data_dir_q="$(printf '%q' "$node_data_dir")"
+
+  [[ ! -L "$launch_sh" && ! -L "$pair_sh" ]] || die "TT 启动脚本不能是符号链接。"
+  local launch_written=0 pair_written=0
+  if is_managed_launcher_file "$launch_sh"; then
+    cat > "$launch_sh" <<EOF
+#!/usr/bin/env bash
+# AGY-TAVERN-MANAGED-LAUNCHER
+set -euo pipefail
+export PATH="\$HOME/.local/bin:\$HOME/.agy/bin:\$PATH"
+cd $repo_q
+exec node "./scripts/launch-tt.mjs"
+EOF
+    chmod +x "$launch_sh"
+    launch_written=1
+    ok "已生成伴随启动脚本（后台静默拉起节点，关闭 TT 时自动退出）：$launch_sh"
+  else
+    warn "已跳过非本脚本托管的同名启动器：$launch_sh"
+  fi
+
+  if is_managed_launcher_file "$pair_sh"; then
+    cat > "$pair_sh" <<EOF
+#!/usr/bin/env bash
+# AGY-TAVERN-MANAGED-LAUNCHER
+set -euo pipefail
+export PATH="\$HOME/.local/bin:\$HOME/.agy/bin:\$PATH"
+export AGY_REMOTE_NODE_DATA_DIR=$data_dir_q
+exec bash $setup_script_q --mode node --pair --dir $repo_q
+EOF
+    chmod +x "$pair_sh"
+    pair_written=1
+    ok "已生成配对串快捷查看脚本（忘了复制随时运行）：$pair_sh"
+  else
+    warn "已跳过非本脚本托管的同名启动器：$pair_sh"
+  fi
+
+  if [ -n "$tt_exe_path" ]; then
+    local tt_app_dir="" repo_canon="" tt_dir_canon=""
+    tt_app_dir="$(dirname "$tt_exe_path")"
+    repo_canon="$(canonicalize_path "$INSTALL_DIR" 2>/dev/null || printf '%s' "${INSTALL_DIR%/}")"
+    tt_dir_canon="$(canonicalize_path "$tt_app_dir" 2>/dev/null || printf '%s' "${tt_app_dir%/}")"
+    if [ -d "$tt_app_dir" ] && [ "$tt_dir_canon" != "$repo_canon" ] && ! is_system_bin_dir "$tt_dir_canon"; then
+      if [[ -w "$tt_app_dir" ]]; then
+        local synced_any=0
+        if [ "$launch_written" = 1 ]; then
+          if is_managed_launcher_file "$tt_app_dir/start-tauritavern.sh" && cp -fT "$launch_sh" "$tt_app_dir/start-tauritavern.sh" 2>/dev/null; then
+            chmod +x "$tt_app_dir/start-tauritavern.sh" 2>/dev/null || true
+            synced_any=1
+          elif [ -e "$tt_app_dir/start-tauritavern.sh" ]; then
+            warn "已跳过非本脚本托管的同名启动器：$tt_app_dir/start-tauritavern.sh"
+          fi
+        fi
+        if [ "$pair_written" = 1 ]; then
+          if is_managed_launcher_file "$tt_app_dir/show-agy-pair.sh" && cp -fT "$pair_sh" "$tt_app_dir/show-agy-pair.sh" 2>/dev/null; then
+            chmod +x "$tt_app_dir/show-agy-pair.sh" 2>/dev/null || true
+            synced_any=1
+          elif [ -e "$tt_app_dir/show-agy-pair.sh" ]; then
+            warn "已跳过非本脚本托管的同名启动器：$tt_app_dir/show-agy-pair.sh"
+          fi
+        fi
+        if [ "$synced_any" = 1 ]; then
+          ok "已在 TauriTavern 目录同步生成启动与配对脚本：$tt_app_dir"
+        fi
+      else
+        info "TauriTavern 程序目录不可写（$tt_app_dir），启动与配对脚本已保存在插件目录：$INSTALL_DIR"
+      fi
+    fi
+  fi
+
+  local desktop_entry="" desktop_dir="" exec_escaped=""
+  desktop_entry="$(get_tt_desktop_entry_path)"
+  desktop_dir="$(dirname "$desktop_entry")"
+  if mkdir -p "$desktop_dir" 2>/dev/null; then
+    local tt_categories="Network;Chat;" tt_icon="tauritavern" tt_wmclass="tauritavern"
+    local orig_d="" orig_f="" val=""
+    for orig_d in "$HOME/.local/share/applications" /usr/local/share/applications /usr/share/applications; do
+      [ -d "$orig_d" ] || continue
+      for orig_f in "$orig_d"/TauriTavern*.desktop "$orig_d"/tauritavern*.desktop "$orig_d"/*tauritavern*.desktop; do
+        [ -f "$orig_f" ] || continue
+        [ "$(basename "$orig_f")" = "agy-tauritavern.desktop" ] && continue
+        val="$(desktop_field "$orig_f" Categories)"
+        [ -n "$val" ] && tt_categories="$val"
+        val="$(desktop_field "$orig_f" Icon)"
+        [ -n "$val" ] && tt_icon="$val"
+        val="$(desktop_field "$orig_f" StartupWMClass)"
+        [ -n "$val" ] && tt_wmclass="$val"
+        break 2
+      done
+    done
+    for val in "$launch_sh" "$tt_icon" "$tt_categories" "$tt_wmclass"; do
+      [[ "$val" != *$'\r'* && "$val" != *$'\n'* ]] || die "拒绝写入含换行符的 .desktop 字段。"
+    done
+    exec_escaped="$(escape_desktop_exec_arg "$launch_sh")"
+    [[ ! -L "$desktop_entry" ]] || die "应用菜单入口不能是符号链接。"
+    if ! is_managed_launcher_file "$desktop_entry"; then
+      warn "已跳过非本脚本托管的同名应用菜单入口：$desktop_entry"
+    else
+      cat > "$desktop_entry" <<EOF
+[Desktop Entry]
+# AGY-TAVERN-MANAGED-LAUNCHER
+Type=Application
+Name=TauriTavern (AGY)
+Comment=Launch TauriTavern with AGY ACP companion node
+Exec=$exec_escaped
+Icon=$tt_icon
+Terminal=false
+Categories=$tt_categories
+Keywords=AI;Chat;LLM;SillyTavern;Tavern;TauriTavern;AGY;
+StartupNotify=true
+StartupWMClass=$tt_wmclass
+EOF
+      if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$desktop_dir" >/dev/null 2>&1 || true
+      fi
+      ok "已注册系统应用菜单入口：$desktop_entry"
+    fi
+  else
+    warn "未能创建系统应用菜单目录（$desktop_dir），已跳过 .desktop 入口，请直接运行：$launch_sh"
+  fi
+}
+
+mode_tauritavern() {
+  TT_EXT_DIR="$(get_tt_default_extension_dir "$TT_DATA_DIR" "$TT_EXE")"
+  [[ "$TT_EXT_DIR" = /* ]] || TT_EXT_DIR="$PWD/$TT_EXT_DIR"
+  install_tt_extension_assets "$TT_EXT_DIR"
+  if [ "$CLIENT_MODE" = remote-only ]; then
+    save_tt_launcher_profile "$TT_EXE" "$TT_EXT_DIR" "$INSTALL_DIR"
+    ok "已安装 TT 前端扩展。请正常启动 TT 并连接远端节点。"
+    return 0
+  fi
+  local node_data_dir=""
+  node_data_dir="$(resolve_node_data_dir)"
+  local data_marker="$INSTALL_DIR/.agy-node-data-path"
+  [ ! -L "$data_marker" ] || die "节点数据路径记录不能是符号链接。"
+  printf '%s\n' "$node_data_dir" > "$data_marker"
+  save_node_pair_meta "$TT_NODE_PORT"
+  LAST_APPLIED_FIREWALL_RULE=""
+  if [ "$NODE_NET_MODE" = "lan" ]; then
+    configure_node_firewall "$TT_NODE_PORT" || true
+  fi
+  save_tt_launcher_profile "$TT_EXE" "$TT_EXT_DIR" "$INSTALL_DIR" "$HOST" "$TT_NODE_PORT" "$node_data_dir" "$NODE_PAIR_ENDPOINT" "$NODE_NET_MODE" "$LAST_APPLIED_FIREWALL_RULE"
+  write_tt_companion_launchers "$node_data_dir" "$TT_EXE"
+
+  printf '\n'
+  ok "================ TauriTavern 接入完成 ================"
+  ok "本机节点监听地址：${NODE_PAIR_ENDPOINT}（端口：${TT_NODE_PORT}）"
+  info "1. 运行 $INSTALL_DIR/start-tauritavern.sh（或桌面应用菜单中的「TauriTavern (AGY)」）即可后台拉起节点并打开 TT，关闭 TT 时节点自动退出。"
+  info "2. 首次进入 TT 后，打开 AGY 控制台粘贴配对串「保存并启用」，再点「网页登录」授权一次 Google 账号即可开聊。"
+  info "3. 忘了复制配对串可随时运行：$INSTALL_DIR/show-agy-pair.sh"
+  if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    print_node_pairing_uri "$TT_NODE_PORT" "tauritavern"
+  else
+    info "非交互模式不输出配对串到日志；请在交互终端运行：$INSTALL_DIR/show-agy-pair.sh 查看并复制。"
+  fi
+}
+
 # Both uninstall routes must snapshot the unit before it disappears.
 capture_preserved_data() {
   local unit="$HOME/.config/systemd/user/agy-tavern-node.service"
@@ -1262,6 +2187,45 @@ capture_preserved_data() {
   preserved_node_data="$(read_node_unit_data_dir 2>/dev/null || true)"
   if [ -n "$preserved_node_data" ] && [[ "$preserved_node_data" != /* ]]; then
     preserved_node_data="$INSTALL_DIR/$preserved_node_data"
+  fi
+  local exe ext app root idx hist_path
+  local prof_file=""
+  prof_file="$(get_tt_launcher_profile_path)"
+  if [ -f "$prof_file" ]; then
+    while IFS= read -r hist_path; do
+      [ -n "$hist_path" ] && tt_protected+=("$hist_path")
+    done < <(node -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  for (const p of (Array.isArray(d.protectedTtPaths) ? d.protectedTtPaths : [])) {
+    if (typeof p === "string" && p.trim()) console.log(p.trim());
+  }
+} catch {}
+' "$prof_file" 2>/dev/null || true)
+  fi
+  exe="$(read_tt_launcher_field ttExe 2>/dev/null || true)"
+  ext="$(read_tt_launcher_field ttExtDir 2>/dev/null || true)"
+  if [ -n "$exe" ]; then
+    app="$(dirname -- "$exe")" || return 1
+    tt_protected+=("$app" "$app/data")
+  fi
+  if [ -n "$ext" ]; then
+    ext="${ext%/}"
+    root="${ext%/default-user/extensions/agy-tavern-bridge-tt}"
+    if [ "$root" = "$ext" ]; then root="$(dirname -- "$ext")" || return 1; fi
+    tt_protected+=("${root:-/}" "$(dirname -- "$ext")")
+  fi
+  for idx in "${!tt_protected[@]}"; do
+    tt_protected[idx]="$(canonicalize_path "${tt_protected[idx]}")" || return 1
+  done
+  if [[ -f "$(get_tt_launcher_profile_path)" && -z "$exe" && -z "$ext" ]]; then
+    warn "无法核实 TT 路径，保留安装目录。"
+    tt_protected+=("$INSTALL_DIR")
+  fi
+  tt_preserved_node_data="$(read_tt_launcher_field nodeDataDir 2>/dev/null || true)"
+  if [ -n "$tt_preserved_node_data" ] && [[ "$tt_preserved_node_data" != /* ]]; then
+    tt_preserved_node_data="$INSTALL_DIR/$tt_preserved_node_data"
   fi
   installed_node_data=""
   if [ -f "$INSTALL_DIR/.agy-node-data-path" ]; then
@@ -1274,7 +2238,12 @@ capture_preserved_data() {
 
 contains_preserved_data() {
   local target="$1" data=""
-  for data in "${preserved_node_data:-}" "${installed_node_data:-}" "${AGY_REMOTE_NODE_DATA_DIR:-}" "$HOME/.agy-tavern-node" \
+  if [[ "$target" = "$INSTALL_DIR" ]]; then
+    for data in .agy-preserve-tt start-tavern.sh start-tauritavern.sh show-agy-pair.sh; do
+      [[ ! -e "$target/$data" && ! -L "$target/$data" ]] || return 0
+    done
+  fi
+  for data in "${tt_protected[@]}" "${preserved_node_data:-}" "${tt_preserved_node_data:-}" "${installed_node_data:-}" "${AGY_REMOTE_NODE_DATA_DIR:-}" "$HOME/.agy-tavern-node" \
               "${preserved_managed_data:-}" "${preserved_cli_data:-}"; do
     if [ -n "$data" ] && is_same_or_subpath "$target" "$data"; then return 0; fi
   done
@@ -1296,10 +2265,34 @@ remove_path_if_present() {
   return 1
 }
 
+remove_managed_launcher() {
+  local file="$1"
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  tt_path_has_no_links "$file" || return 1
+  if ! is_managed_launcher_file "$file"; then
+    warn "已保留无托管标记的启动器：$file"
+    return 1
+  fi
+  rm -f -- "$file" || return 1
+  ok "已移除：$file"
+}
+
 mode_uninstall() {
-  local preserved_node_data="" installed_node_data=""
+  local -a tt_protected=()
+  local preserved_node_data="" tt_preserved_node_data="" installed_node_data=""
   local preserved_managed_data="$MANAGED_PLUGIN_DATA" preserved_cli_data="$CLI_PLUGIN_DATA"
   capture_preserved_data || die "无法读取或保存节点数据路径，已取消卸载。"
+  # 删除 TT 配置后再次卸载也不能误删已经识别的便携目录。
+  local protected
+  for protected in "${tt_protected[@]}"; do
+    if [ -d "$INSTALL_DIR" ] && is_same_or_subpath "$INSTALL_DIR" "$protected"; then
+      if [[ ! -e "$INSTALL_DIR/.agy-preserve-tt" ]]; then
+        (set -C; printf '%s\n' '保留 TauriTavern 程序和数据' > "$INSTALL_DIR/.agy-preserve-tt") ||
+          die "无法记录 TT 保护标记，已取消卸载。"
+      fi
+      break
+    fi
+  done
   step "卸载 Antigravity Tavern Plugin"
   local removed_any=0
   local was_running=0
@@ -1362,6 +2355,38 @@ mode_uninstall() {
   done
   if remove_path_if_present "$EXTERNAL_REGISTRY_FILE"; then removed_any=1; fi
 
+  # 3b. 仅在存在有效 tt-launcher.json 时清理本安装器托管的 TauriTavern 扩展与启动器（绝不盲删默认扩展目录）。
+  local tt_profile_status=""
+  tt_profile_status="$(get_tt_launcher_profile_status)"
+  if [ "$tt_profile_status" = "invalid" ]; then
+    warn "检测到损坏或无效的 tt-launcher.json，已跳过自动清理 TauriTavern 扩展目录，请手工核查。"
+  elif [ "$tt_profile_status" = "valid" ]; then
+    local tt_ext_saved="" tt_exe_saved="" tt_fw_rule=""
+    tt_ext_saved="$(read_tt_launcher_field ttExtDir 2>/dev/null || true)"
+    tt_exe_saved="$(read_tt_launcher_field ttExe 2>/dev/null || true)"
+    tt_fw_rule="$(read_tt_launcher_field firewallRule 2>/dev/null || true)"
+    if [ -n "$tt_ext_saved" ] && remove_tt_extension_if_managed "$tt_ext_saved"; then removed_any=1; fi
+    if [ -n "$tt_exe_saved" ]; then
+      local tt_app_dir="" tt_dir_canon=""
+      tt_app_dir="$(dirname "$tt_exe_saved")"
+      tt_dir_canon="$(canonicalize_path "$tt_app_dir" 2>/dev/null || printf '%s' "${tt_app_dir%/}")"
+      if [ -d "$tt_app_dir" ] && ! is_system_bin_dir "$tt_dir_canon"; then
+        if remove_managed_launcher "$tt_app_dir/start-tauritavern.sh"; then removed_any=1; fi
+        if remove_managed_launcher "$tt_app_dir/show-agy-pair.sh"; then removed_any=1; fi
+      fi
+    fi
+    if [ -n "$tt_fw_rule" ]; then
+      cleanup_recorded_node_firewall_rule "$tt_fw_rule" || true
+    fi
+    if remove_path_if_present "$(get_tt_launcher_profile_path)"; then removed_any=1; fi
+  fi
+  if remove_managed_launcher "$(get_tt_desktop_entry_path)"; then removed_any=1; fi
+  if [ -n "$INSTALL_DIR" ]; then
+    if remove_managed_launcher "$INSTALL_DIR/start-tavern.sh"; then removed_any=1; fi
+    if remove_managed_launcher "$INSTALL_DIR/start-tauritavern.sh"; then removed_any=1; fi
+    if remove_managed_launcher "$INSTALL_DIR/show-agy-pair.sh"; then removed_any=1; fi
+  fi
+
   # 4. 检测是否通过方式 1 独立安装了托管酒馆（默认保留；交互模式询问是否连同独立酒馆一起卸载）。
   local has_managed_st=0
   if [ -d "$MANAGED_PLUGIN_DATA/sillytavern" ] || [ -d "$MANAGED_PLUGIN_DATA/tavern-data" ]; then
@@ -1403,7 +2428,7 @@ mode_uninstall() {
         "$INSTALL_DIR"|"$INSTALL_DIR"/*) cd "$HOME" || true ;;
       esac
       if contains_preserved_data "$INSTALL_DIR"; then
-        warn "已保留包含用户数据的安装目录：$INSTALL_DIR"
+        warn "安装目录包含 TT 程序、用户数据或未托管启动器，仅清理已确认托管的文件，已保留：$INSTALL_DIR"
       elif remove_path_if_present "$INSTALL_DIR"; then
         removed_any=1
       fi
@@ -1583,9 +2608,18 @@ has_existing_st_bridge() {
   return 1
 }
 
+read_st_ui_version() {
+  local root="$1" data="${2:-$1/data}" dir version
+  for dir in "$data/default-user/extensions" "$root/public/scripts/extensions/third-party"; do
+    version="$(read_json_version_from_file "$dir/agy-tavern-bridge-ui/manifest.json")"
+    if [ -n "$version" ]; then printf '%s' "$version"; return 0; fi
+  done
+  return 0
+}
+
 mode_update() {
   resolve_client_mode
-  if [ -z "$ST_ROOT" ] && [ "$CLIENT_MODE" != "remote-only" ] && ! has_existing_st_bridge && has_existing_remote_node; then
+  if [ -z "$ST_ROOT" ] && [ "$CLIENT_MODE" != "remote-only" ] && ! has_existing_st_bridge && ! has_existing_tt_install && has_existing_remote_node; then
     info "检测到当前主机仅部署了远端运行节点（未安装 SillyTavern 桥接插件），自动切换为远端节点极速更新..."
     mode_node_update
     return 0
@@ -1603,15 +2637,36 @@ mode_update() {
   ensure_node
 
   step "正在检查本地版本与远程仓库最新版本..."
-  local local_ver="" local_sha="" local_label="" deployed_ver=""
+  local local_ver="" local_sha="" local_label="" deployed_ver="" deployed_tt_ver=""
   local_ver="$(read_json_version_from_file "$INSTALL_DIR/package.json")"
   if [ -z "$local_ver" ]; then
     local_ver="$(read_json_version_from_file "$INSTALL_DIR/plugin.json")"
   fi
   local_sha="$(git_short_commit "$INSTALL_DIR" "HEAD")"
   local_label="$(format_version_label "$local_ver" "$local_sha")"
-  if [ -f "$GLOBAL_PLUGIN_DIR/plugin.json" ]; then
+  local managed_root
+  if [ -n "$ST_ROOT" ]; then deployed_ver="$(read_st_ui_version "$ST_ROOT")"; fi
+  for managed_root in "$MANAGED_PLUGIN_DATA" "$CLI_PLUGIN_DATA"; do
+    [ -z "$deployed_ver" ] || break
+    deployed_ver="$(read_st_ui_version "$managed_root/sillytavern" "$managed_root/tavern-data")"
+  done
+  if [ -z "$deployed_ver" ] && [ -f "$GLOBAL_PLUGIN_DIR/plugin.json" ]; then
     deployed_ver="$(read_json_version_from_file "$GLOBAL_PLUGIN_DIR/plugin.json")"
+  fi
+  if [ -z "$deployed_ver" ] && [ -f "$EXTERNAL_REGISTRY_FILE" ]; then
+    local st_line=""
+    while IFS= read -r st_line || [ -n "$st_line" ]; do
+      st_line="${st_line%$'\r'}"
+      [ -n "$st_line" ] || continue
+      deployed_ver="$(read_st_ui_version "$st_line")"
+      [ -n "$deployed_ver" ] && break
+    done < "$EXTERNAL_REGISTRY_FILE"
+  fi
+  local tt_ext_cand=""
+  tt_ext_cand="$(read_tt_launcher_field ttExtDir 2>/dev/null || true)"
+  [ -n "$tt_ext_cand" ] || tt_ext_cand="$(get_tt_default_extension_dir)"
+  if [ -n "$tt_ext_cand" ] && [ -f "$tt_ext_cand/manifest.json" ]; then
+    deployed_tt_ver="$(read_json_version_from_file "$tt_ext_cand/manifest.json")"
   fi
 
   local fetch_ok=0 upstream_ref="" remote_ver="" remote_sha="" remote_label="未知" behind_count=0
@@ -1641,7 +2696,10 @@ mode_update() {
   printf '\n'
   info "本地仓库版本：${local_label}"
   if [ -n "$deployed_ver" ]; then
-    info "当前已部署版本：v${deployed_ver}"
+    info "当前已部署版本（ST / 桌面内置）：v${deployed_ver}"
+  fi
+  if [ -n "$deployed_tt_ver" ]; then
+    info "当前已部署版本（TauriTavern）：v${deployed_tt_ver}"
   fi
   if [ "$remote_label" != "未知" ]; then
     if [ "$behind_count" -gt 0 ]; then
@@ -1659,6 +2717,8 @@ mode_update() {
   elif [ -n "$remote_ver" ] && [ -n "$local_ver" ] && [ "$remote_ver" != "$local_ver" ]; then
     has_update=1
   elif [ -n "$deployed_ver" ] && [ -n "$local_ver" ] && [ "$deployed_ver" != "$local_ver" ]; then
+    has_update=1
+  elif [ -n "$deployed_tt_ver" ] && [ -n "$local_ver" ] && [ "$deployed_tt_ver" != "$local_ver" ]; then
     has_update=1
   fi
 
@@ -1806,6 +2866,34 @@ mode_update() {
     ok "已完成外部酒馆插件更新：$st_dir（请重启该酒馆使其生效）。"
     updated_any=1
   done
+
+  # 4. 已接入的本机 TauriTavern（同步最新前端扩展与启动脚本，保留自定义端口与路径）
+  local tt_ext_saved="" tt_node_data_saved="" tt_exe_saved=""
+  tt_ext_saved="$(read_tt_launcher_field ttExtDir 2>/dev/null || true)"
+  tt_node_data_saved="$(read_tt_launcher_field nodeDataDir 2>/dev/null || true)"
+  tt_exe_saved="$(read_tt_launcher_field ttExe 2>/dev/null || true)"
+  if [ -n "$tt_ext_saved" ]; then
+    step "正在同步 TauriTavern 前端扩展：$tt_ext_saved"
+    if [ "$CLIENT_MODE" = remote-only ]; then
+      install_tt_extension_assets "$tt_ext_saved"
+    elif [ -z "$(read_tt_launcher_field nodePort)" ] || [ -z "$tt_exe_saved" ]; then
+      # 首次从纯前端恢复完整模式时需要初始化本机节点。
+      TT_EXE="${TT_EXE:-$tt_exe_saved}"
+      TT_DATA_DIR="$tt_ext_saved"
+      resolve_tauritavern_exe
+      resolve_tt_node_port
+      resolve_tt_network_access "$TT_NODE_PORT"
+      mode_tauritavern
+    else
+      install_tt_extension_assets "$tt_ext_saved"
+      write_tt_companion_launchers "$tt_node_data_saved" "$tt_exe_saved"
+      if command -v pgrep >/dev/null 2>&1 && (pgrep -f "$INSTALL_DIR/dist/remote-node/index.mjs" >/dev/null 2>&1 || pgrep -f "scripts/launch-tt.mjs" >/dev/null 2>&1); then
+        warn "请关闭 TT 后重新运行 $INSTALL_DIR/start-tauritavern.sh 以加载新版节点与扩展。"
+      fi
+    fi
+    ok "已完成 TauriTavern 更新（请重启 TT 生效）。"
+    updated_any=1
+  fi
 
   local after_ver="" after_sha="" after_label=""
   after_ver="$(read_json_version_from_file "$INSTALL_DIR/package.json")"
@@ -2033,6 +3121,8 @@ resolve_node_data_dir() {
     raw="$AGY_REMOTE_NODE_DATA_DIR"
   elif raw="$(read_node_unit_data_dir 2>/dev/null)" && [ -n "$raw" ]; then
     :
+  elif raw="$(read_tt_launcher_field nodeDataDir 2>/dev/null)" && [ -n "$raw" ]; then
+    :
   else
     raw="$HOME/.agy-tavern-node"
   fi
@@ -2133,6 +3223,61 @@ confirm_node_autostart() {
   esac
 }
 
+read_node_lan_ip() {
+  local detected="${1:-}"
+  local prompt=""
+  if [ -n "$detected" ]; then
+    prompt="本机局域网 IP：${detected}（直接回车确认；若 WSL2 / 多网卡 / PVE 检测不准，可改填本机其他局域网 IPv4）: "
+  else
+    prompt="请输入本机局域网 IPv4 地址: "
+  fi
+  while true; do
+    printf '%s' "$prompt" >&2
+    local val=""
+    read -r val || val=""
+    val="$(printf '%s' "$val" | tr -d '[:space:]')"
+    if [ -z "$val" ] && [ -n "$detected" ]; then
+      printf '%s' "$detected"
+      return 0
+    fi
+    if awk -F. 'NF != 4 {exit 1} {for(i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i>255) exit 1}' <<< "$val"; then
+      printf '%s' "$val"
+      return 0
+    fi
+    warn "请输入有效的 IPv4 地址（例如 192.168.1.100）。"
+  done
+}
+
+detect_lan_cidr_for_ip() {
+  local target="${1:-}"
+  [ -n "$target" ] || return 1
+  # 仅信任与所选地址精确匹配、且整个网段都属于 RFC1918 的网卡前缀。
+  ip -o -4 addr show 2>/dev/null | awk -v target="$target" '
+    $3 == "inet" && split($4, addr, "/") == 2 && addr[1] == target {
+      if (split(target, oct, "[.]") != 4 || addr[2] !~ /^[0-9]+$/) exit 1
+      prefix = addr[2] + 0
+      minPrefix = 33
+      if (oct[1] == 10) minPrefix = 8
+      if (oct[1] == 172 && oct[2] >= 16 && oct[2] <= 31) minPrefix = 12
+      if (oct[1] == 192 && oct[2] == 168) minPrefix = 16
+      if (prefix < minPrefix || prefix > 32) exit 1
+      for (i = 1; i <= 4; i++) {
+        if (oct[i] !~ /^[0-9]+$/ || oct[i] > 255) exit 1
+        bits = i * 8 - prefix
+        block = 2 ^ (bits < 0 ? 0 : bits > 8 ? 8 : bits)
+        oct[i] = int(oct[i] / block) * block
+      }
+      network = oct[1] "." oct[2] "." oct[3] "." oct[4] "/" prefix
+      matches++
+    }
+    END { if (matches != 1) exit 1; print network }
+  '
+}
+
+lan_rich_rule() {
+  printf "rule family='ipv4' source address='%s' port port='%s' protocol='tcp' accept" "$1" "$2"
+}
+
 resolve_node_network_topology() {
   local node_port="${1:-18767}"
   local vpn_ip="" lan_ip=""
@@ -2210,6 +3355,10 @@ resolve_node_network_topology() {
         HOST="0.0.0.0"
       fi
       local target_lan="${lan_ip:-127.0.0.1}"
+      if [ -z "$NODE_PUBLIC_ENDPOINT" ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+        target_lan="$(read_node_lan_ip "$lan_ip")"
+      fi
+      NODE_LAN_IP_SELECTED="$target_lan"
       NODE_PAIR_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-http://${target_lan}:${node_port}}"
       info "已选择局域网直连模式：监听 ${HOST}:${node_port}（配对地址：${NODE_PAIR_ENDPOINT}）"
       ;;
@@ -2282,11 +3431,14 @@ save_node_pair_meta() {
   if [ "$NODE_USE_TLS" -eq 1 ] && [ -n "$NODE_TLS_CERT" ] && [ -f "$NODE_TLS_CERT" ]; then
     cmd+=(--tls-cert "$NODE_TLS_CERT")
   fi
-  "${cmd[@]}" >/dev/null 2>&1 || true
+  if ! "${cmd[@]}" >/dev/null 2>&1; then
+    die "保存节点配对元数据失败，请检查节点构建产物与数据目录权限。"
+  fi
 }
 
 print_node_pairing_uri() {
   local node_port="${1:-18767}"
+  local target_client="${2:-sillytavern}"
   local node_data_dir=""
   node_data_dir="$(resolve_node_data_dir)"
   local cmd=(node "$INSTALL_DIR/dist/remote-node/index.mjs" --print-pairing --data-dir "$node_data_dir" --host "$HOST" --port "$node_port")
@@ -2311,7 +3463,12 @@ print_node_pairing_uri() {
     fi
     ok "一键配对串（仅在当前终端显示，不会写入任何日志文件）："
     printf '\n%s\n\n' "$pairing_uri"
-    if [ "$NODE_NET_MODE" = "proxy" ]; then
+    if [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 1 ] && try_copy_to_clipboard "$pairing_uri"; then
+      ok "已自动将配对串复制到系统剪贴板。"
+    fi
+    if [ "$target_client" = "tauritavern" ]; then
+      info "请复制上方整行 agy-node://v1/...，粘贴到 TauriTavern「AGY 控制台 -> 粘贴一键配对串 -> 保存并启用」。"
+    elif [ "$NODE_NET_MODE" = "proxy" ]; then
       info "反代 / SSH 隧道提示：在 SillyTavern「添加节点」粘贴此配对串后，将访问地址改为您的 https://<域名> 或本地转发端口即可。"
     else
       info "请复制上方整行 agy-node://v1/...，粘贴到 SillyTavern「高级设置 -> 添加节点 -> 粘贴一键配对串」。"
@@ -2349,6 +3506,9 @@ mode_node_pair() {
   local uri=""
   uri="$("${cmd[@]}")" || die "无法生成配对串"
   printf '\n%s\n\n' "$uri"
+  if try_copy_to_clipboard "$uri"; then
+    ok "已自动将配对串复制到系统剪贴板。"
+  fi
 }
 
 write_node_systemd_unit() {
@@ -2390,29 +3550,50 @@ EOF
 }
 
 configure_node_firewall() {
-  local port="$1" status="" answer="" manual=""
-  local elevate=() rule=()
+  local port="$1" status="" answer="" manual="" rule_spec=""
+  local elevate=() rule=() lan_cidr=""
+  LAST_APPLIED_FIREWALL_RULE=""
   case "$NODE_NET_MODE" in
     public) warn "若使用 GCP / 阿里云 / 腾讯云 / AWS，请在云平台安全组/VPC 防火墙放行 TCP $port" ;;
-    lan) ;;
+    lan)
+      if ! lan_cidr="$(detect_lan_cidr_for_ip "$NODE_LAN_IP_SELECTED")" || [ -z "$lan_cidr" ]; then
+        warn "无法确认可信局域网 CIDR，已跳过自动放行。请按实际来源网段手动放行 TCP $port。"
+        return 0
+      fi
+      ;;
     *) return 0 ;;
   esac
   if [ "$EUID" -ne 0 ]; then elevate=(sudo -n); fi
   if command -v ufw >/dev/null 2>&1; then
     if status="$(LC_ALL=C "${elevate[@]}" ufw status 2>/dev/null)"; then
-      if [[ "$status" == "Status: active"* ]]; then rule=(ufw allow "$port/tcp"); fi
+      if [[ "$status" == "Status: active"* ]]; then
+        if [ -n "$lan_cidr" ]; then
+          rule=(ufw allow from "$lan_cidr" to any port "$port" proto tcp)
+          rule_spec="ufw:from:${lan_cidr}:${port}"
+        else
+          rule=(ufw allow "$port/tcp")
+          rule_spec="ufw:port:${port}"
+        fi
+      fi
     else
-      warn "无法检查 ufw，如已启用请手动执行：sudo ufw allow $port/tcp"
+      warn "无法检查 ufw，请手动确认 TCP $port 的来源限制。"
     fi
   fi
   if [ "${#rule[@]}" -eq 0 ] && command -v firewall-cmd >/dev/null 2>&1; then
     if firewall-cmd --state 2>/dev/null | grep -qx running || systemctl is-active --quiet firewalld 2>/dev/null; then
-      rule=(firewall-cmd "--add-port=$port/tcp")
+      if [ -n "$lan_cidr" ]; then
+        rule=(firewall-cmd "--add-rich-rule=$(lan_rich_rule "$lan_cidr" "$port")")
+        rule_spec="firewalld:from:${lan_cidr}:${port}"
+      else
+        rule=(firewall-cmd "--add-port=$port/tcp")
+        rule_spec="firewalld:port:${port}"
+      fi
     fi
   fi
   [ "${#rule[@]}" -gt 0 ] || return 0
-  manual="sudo ${rule[*]}"
-  if [ "${rule[0]}" = firewall-cmd ]; then manual+=" && sudo ${rule[*]} --permanent"; fi
+  printf -v manual ' %q' "${rule[@]}"
+  manual="sudo$manual"
+  if [ "${rule[0]}" = firewall-cmd ]; then manual+=" && $manual --permanent"; fi
   if [ "$NON_INTERACTIVE" -eq 1 ] || [ ! -t 0 ]; then
     warn "如需放行，请手动执行：$manual"
     return 0
@@ -2425,10 +3606,50 @@ configure_node_firewall() {
   esac
   if "${elevate[@]}" "${rule[@]}" &&
       { [ "${rule[0]}" != firewall-cmd ] || "${elevate[@]}" "${rule[@]}" --permanent; }; then
+    LAST_APPLIED_FIREWALL_RULE="$rule_spec"
     ok "已放行 TCP $port"
   else
     warn "自动放行失败，请手动执行：$manual"
   fi
+}
+
+cleanup_recorded_node_firewall_rule() {
+  local spec="${1:-}"
+  [ -n "$spec" ] || return 0
+  local elevate=()
+  if [ "$EUID" -ne 0 ]; then elevate=(sudo -n); fi
+  case "$spec" in
+    ufw:from:*:*)
+      local rest="${spec#ufw:from:}"
+      local cidr="${rest%:*}"
+      local port="${rest##*:}"
+      if command -v ufw >/dev/null 2>&1 && [[ "$port" =~ ^[0-9]+$ ]]; then
+        "${elevate[@]}" ufw delete allow from "$cidr" to any port "$port" proto tcp >/dev/null 2>&1 || true
+      fi
+      ;;
+    ufw:port:*)
+      local port="${spec#ufw:port:}"
+      if command -v ufw >/dev/null 2>&1 && [[ "$port" =~ ^[0-9]+$ ]]; then
+        "${elevate[@]}" ufw delete allow "$port/tcp" >/dev/null 2>&1 || true
+      fi
+      ;;
+    firewalld:from:*:*)
+      local rest="${spec#firewalld:from:}"
+      local cidr="${rest%:*}" port="${rest##*:}"
+      if command -v firewall-cmd >/dev/null 2>&1 && [[ "$cidr" =~ ^[0-9.]+/[0-9]+$ && "$port" =~ ^[0-9]+$ ]]; then
+        local remove="--remove-rich-rule=$(lan_rich_rule "$cidr" "$port")"
+        "${elevate[@]}" firewall-cmd "$remove" >/dev/null 2>&1 || true
+        "${elevate[@]}" firewall-cmd "$remove" --permanent >/dev/null 2>&1 || true
+      fi
+      ;;
+    firewalld:port:*)
+      local port="${spec#firewalld:port:}"
+      if command -v firewall-cmd >/dev/null 2>&1 && [[ "$port" =~ ^[0-9]+$ ]]; then
+        "${elevate[@]}" firewall-cmd "--remove-port=$port/tcp" >/dev/null 2>&1 || true
+        "${elevate[@]}" firewall-cmd "--remove-port=$port/tcp" --permanent >/dev/null 2>&1 || true
+      fi
+      ;;
+  esac
 }
 
 enable_node_linger() {
@@ -2611,7 +3832,11 @@ mode_node_update() {
       die "重启 agy-tavern-node.service 失败，更新未完成，请手动检查：systemctl --user status agy-tavern-node.service"
     fi
   else
-    info "未检测到已启用的 systemd 服务（agy-tavern-node.service）；如使用手动进程运行，请自行重启以加载新版本。"
+    if command -v pgrep >/dev/null 2>&1 && pgrep -f "scripts/launch-tt.mjs" >/dev/null 2>&1; then
+      warn "检测到 TauriTavern 伴随远端节点正在运行，请关闭 TauriTavern 后重新运行 start-tauritavern.sh 以加载新版本。"
+    else
+      info "未检测到已启用的 systemd 服务（agy-tavern-node.service）；如使用手动进程运行，请自行重启以加载新版本。"
+    fi
   fi
 
   local cfg_path=""
@@ -2620,10 +3845,31 @@ mode_node_update() {
   ok "Remote ACP Node 更新完成"
 }
 
+is_install_dir_shared_with_tt() {
+  local target_dir="${1:-}"
+  [ -n "$target_dir" ] || return 1
+  if [ -f "$target_dir/start-tauritavern.sh" ]; then
+    return 0
+  fi
+  local tt_repo="" canonical_target="" canonical_tt=""
+  tt_repo="$(read_tt_launcher_field repoDir 2>/dev/null || true)"
+  if [ -n "$tt_repo" ]; then
+    canonical_target="$(canonicalize_path "$target_dir" 2>/dev/null || printf '%s' "${target_dir%/}")"
+    canonical_tt="$(canonicalize_path "$tt_repo" 2>/dev/null || printf '%s' "${tt_repo%/}")"
+    if [ "$canonical_target" = "$canonical_tt" ] || [ "${target_dir%/}" = "${tt_repo%/}" ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
 is_install_dir_shared_with_tavern() {
   local target_dir="${1:-}"
   [ -n "$target_dir" ] || return 1
   if [ -f "$target_dir/start-tavern.sh" ]; then
+    return 0
+  fi
+  if is_install_dir_shared_with_tt "$target_dir"; then
     return 0
   fi
   local canonical_target=""
@@ -2641,7 +3887,8 @@ is_install_dir_shared_with_tavern() {
 }
 
 mode_node_uninstall() {
-  local preserved_node_data="" installed_node_data=""
+  local -a tt_protected=()
+  local preserved_node_data="" tt_preserved_node_data="" installed_node_data=""
   local preserved_managed_data="$MANAGED_PLUGIN_DATA" preserved_cli_data="$CLI_PLUGIN_DATA"
   capture_preserved_data || die "无法读取或保存节点数据路径，已取消卸载。"
   step "卸载 Remote ACP Node（agy-tavern-node）"
@@ -2669,14 +3916,20 @@ mode_node_uninstall() {
   if [ -d "$INSTALL_DIR" ]; then
     if [ -f "$INSTALL_DIR/plugin.json" ] || [ -f "$INSTALL_DIR/scripts/setup-linux.sh" ]; then
       local preserve_reason=""
+      local shared_with_tt=0
+      if is_install_dir_shared_with_tt "$INSTALL_DIR"; then
+        shared_with_tt=1
+      fi
       if contains_preserved_data "$INSTALL_DIR"; then
         preserve_reason="安装目录包含节点或酒馆数据"
+      elif [ "$shared_with_tt" -eq 1 ]; then
+        preserve_reason="当前安装目录与 TauriTavern 伴随启动器共用（检测到 start-tauritavern.sh 或 tt-launcher.json）"
       elif is_install_dir_shared_with_tavern "$INSTALL_DIR"; then
         preserve_reason="当前安装目录与 SillyTavern 服务共用（检测到 start-tavern.sh 或酒馆 systemd 服务）"
       fi
 
       if [ -n "$preserve_reason" ]; then
-        if ! contains_preserved_data "$INSTALL_DIR/dist/remote-node" && remove_path_if_present "$INSTALL_DIR/dist/remote-node"; then
+        if [ "$shared_with_tt" -eq 0 ] && ! contains_preserved_data "$INSTALL_DIR/dist/remote-node" && remove_path_if_present "$INSTALL_DIR/dist/remote-node"; then
           removed_any=1
         fi
         warn "已保留安装目录 $INSTALL_DIR（原因：${preserve_reason}）。"
@@ -2732,6 +3985,15 @@ main() {
   if [ "$MODE" = "external" ]; then
     resolve_external_st_root
     confirm_external_enable_server_plugins "$ST_ROOT"
+  elif [ "$MODE" = "tauritavern" ]; then
+    resolve_client_mode
+    if [ "$CLIENT_MODE" != "remote-only" ] || [ -n "$TT_EXE" ] || [ -z "$TT_DATA_DIR" ]; then
+      resolve_tauritavern_exe
+    fi
+    if [ "$CLIENT_MODE" = full ]; then
+      resolve_tt_node_port
+      resolve_tt_network_access "$TT_NODE_PORT"
+    fi
   else
     resolve_standalone_port
   fi
@@ -2742,7 +4004,13 @@ main() {
   info "模式：$MODE"
   info "仓库：$REPO_URL"
   info "目录：$INSTALL_DIR"
-  if [ -n "$PORT" ]; then info "监听：$HOST:$PORT"; else info "监听：$HOST（端口由 Launcher 自动选择）"; fi
+  if [ "$MODE" = "tauritavern" ]; then
+    if [ "$CLIENT_MODE" = full ]; then info "节点监听：$HOST:$TT_NODE_PORT"; fi
+  elif [ -n "$PORT" ]; then
+    info "监听：$HOST:$PORT"
+  else
+    info "监听：$HOST（端口由 Launcher 自动选择）"
+  fi
   ensure_basic_tools
   ensure_node
   ensure_client_agy
@@ -2752,6 +4020,7 @@ main() {
     headless) mode_headless ;;
     systemd) mode_systemd ;;
     external) mode_external ;;
+    tauritavern) mode_tauritavern ;;
     *) die "未知模式：$MODE" ;;
   esac
   save_install_profile

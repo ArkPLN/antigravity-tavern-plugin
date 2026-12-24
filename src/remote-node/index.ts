@@ -13,6 +13,7 @@ import {
 } from '../shared/remote-node-protocol.js';
 import { createRemoteNodeServer } from './server.js';
 import type { RemoteNodeServerHandle } from './server.js';
+import { readTtInstanceMetadata, rotateTtBridgeCredentials } from './tt-bridge.js';
 
 export const REMOTE_NODE_CONFIG_FILE_NAME = 'node-config.json';
 export const REMOTE_NODE_PAIR_META_FILE_NAME = 'node-pair-meta.json';
@@ -27,6 +28,7 @@ export interface RemoteNodeCliOptions {
   printConfigPath: boolean;
   printPairing: boolean;
   savePairMeta: boolean;
+  rotateTtTokens: boolean;
   publicEndpoint?: string;
   nodeName?: string;
   envSecret?: string;
@@ -85,6 +87,7 @@ export function parseRemoteNodeCliArgs(
   let printConfigPath = false;
   let printPairing = false;
   let savePairMeta = false;
+  let rotateTtTokens = false;
   let publicEndpoint: string | undefined;
   let nodeName: string | undefined;
   const envSecret = (env['AGY_REMOTE_NODE_SECRET'] ?? '').trim() || undefined;
@@ -101,6 +104,10 @@ export function parseRemoteNodeCliArgs(
     }
     if (arg === '--save-pair-meta') {
       savePairMeta = true;
+      continue;
+    }
+    if (arg === '--rotate-tt-tokens') {
+      rotateTtTokens = true;
       continue;
     }
     if (arg === '--tls-cert' && i + 1 < argv.length) {
@@ -206,6 +213,7 @@ export function parseRemoteNodeCliArgs(
     printConfigPath,
     printPairing,
     savePairMeta,
+    rotateTtTokens,
     ...(publicEndpoint ? { publicEndpoint } : {}),
     ...(nodeName ? { nodeName } : {}),
     ...(envSecret ? { envSecret } : {}),
@@ -347,6 +355,19 @@ function findNodeRepoRoot(): string | undefined {
   return undefined;
 }
 
+function readExistingRemoteNodeSecret(dataDir: string): string {
+  const configPath = path.join(path.resolve(dataDir), REMOTE_NODE_CONFIG_FILE_NAME);
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<RemoteNodeConfigFile>;
+    if (typeof parsed.secret === 'string' && parsed.secret.trim().length >= 32) {
+      return parsed.secret.trim();
+    }
+  } catch {
+    // Missing or invalid config: rotation must not create or modify node-config.json.
+  }
+  return '';
+}
+
 export async function startRemoteNodeCli(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env,
@@ -354,7 +375,11 @@ export async function startRemoteNodeCli(
   options: { registerSignals?: boolean; stdoutWrite?: (line: string) => void } = {},
 ): Promise<StartRemoteNodeCliResult> {
   const cli = parseRemoteNodeCliArgs(argv, env);
-  const config = ensureRemoteNodeConfig(cli.dataDir, cli.envSecret);
+  let config: EnsureRemoteNodeConfigResult | null = cli.rotateTtTokens
+    ? null
+    : ensureRemoteNodeConfig(cli.dataDir, cli.envSecret);
+  const getConfig = (): EnsureRemoteNodeConfigResult =>
+    (config ??= ensureRemoteNodeConfig(cli.dataDir, cli.envSecret));
 
   if (cli.savePairMeta) {
     const useTls = Boolean(cli.tlsCertPath || cli.tlsKeyPath);
@@ -368,16 +393,42 @@ export async function startRemoteNodeCli(
       useTls,
       ...(cli.tlsCertPath ? { tlsCertPath: cli.tlsCertPath } : {}),
     });
+    if (!cli.printPairing && !cli.printConfigPath && !cli.rotateTtTokens) {
+      const resolved = getConfig();
+      return {
+        configPath: resolved.configPath,
+        created: resolved.created,
+        handle: null,
+      };
+    }
+  }
+
+  if (cli.rotateTtTokens) {
+    const secretForRotation =
+      (cli.envSecret ?? '').trim() || readExistingRemoteNodeSecret(cli.dataDir);
+    const rotated = rotateTtBridgeCredentials(cli.dataDir, secretForRotation);
+    const message = `tt-bridge credentials rotated (instanceId=${rotated.instanceId})`;
+    if (cli.printPairing) {
+      // Keep stdout pristine for the single pairing URI line; route the rotation
+      // notice to stderr instead of stdoutWrite/console.log.
+      process.stderr.write(`${message}\n`);
+    } else {
+      logger('info', message);
+      if (options.stdoutWrite) {
+        options.stdoutWrite(`${message}\n`);
+      }
+    }
     if (!cli.printPairing && !cli.printConfigPath) {
       return {
-        configPath: config.configPath,
-        created: config.created,
+        configPath: path.join(path.resolve(cli.dataDir), REMOTE_NODE_CONFIG_FILE_NAME),
+        created: false,
         handle: null,
       };
     }
   }
 
   if (cli.printPairing) {
+    const resolved = getConfig();
     const pairMeta = readRemoteNodePairMeta(cli.dataDir);
     let effectiveCertPath = cli.tlsCertPath;
     if (!effectiveCertPath && pairMeta?.useTls === true) {
@@ -411,7 +462,7 @@ export async function startRemoteNodeCli(
     const encoded = encodeRemoteNodePairingUri({
       name,
       endpoint,
-      secret: config.secret,
+      secret: resolved.secret,
       ...(caPem ? { caPem } : {}),
     });
     if (!encoded.ok) {
@@ -420,28 +471,30 @@ export async function startRemoteNodeCli(
     const writeOut = options.stdoutWrite ?? ((text: string) => process.stdout.write(text));
     writeOut(`${encoded.uri}\n`);
     return {
-      configPath: config.configPath,
-      created: config.created,
+      configPath: resolved.configPath,
+      created: resolved.created,
       handle: null,
     };
   }
 
   if (cli.printConfigPath) {
-    logger('info', `configPath=${config.configPath}`);
+    const resolved = getConfig();
+    logger('info', `configPath=${resolved.configPath}`);
     return {
-      configPath: config.configPath,
-      created: config.created,
+      configPath: resolved.configPath,
+      created: resolved.created,
       handle: null,
     };
   }
 
+  const resolvedConfig = getConfig();
   const handle = createRemoteNodeServer({
     repoRoot: findNodeRepoRoot(),
     runtimeDistDir: env.AGY_REMOTE_NODE_RUNTIME_DIST_DIR?.trim(),
     updateDeps: { env },
     host: cli.host,
     port: cli.port,
-    secret: config.secret,
+    secret: resolvedConfig.secret,
     dataDir: cli.dataDir,
     ...(cli.appDataDir ? { appDataDir: cli.appDataDir } : {}),
     ...(cli.tlsCertPath ? { tlsCertPath: cli.tlsCertPath } : {}),
@@ -453,11 +506,16 @@ export async function startRemoteNodeCli(
   // Redaction red line: NEVER print or log config.secret!
   logger(
     'info',
-    `agy-tavern-node listening on ${address.url} (config: ${config.configPath})`,
+    `agy-tavern-node listening on ${address.url} (config: ${resolvedConfig.configPath})`,
   );
 
   if (options.registerSignals !== false) {
+    let shuttingDown = false;
     const shutdown = (): void => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
       logger('info', 'shutting down agy-tavern-node...');
       void handle.close().finally(() => {
         process.exit(0);
@@ -465,11 +523,30 @@ export async function startRemoteNodeCli(
     };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
+    if (typeof process.send === 'function') {
+      process.on('message', (msg: unknown) => {
+        if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'agy:shutdown') {
+          shutdown();
+        }
+      });
+    }
+  }
+
+  if (process.send && process.connected) {
+    // The private channel identifies the listener before the first /tt/health
+    // request lazily initializes the bridge credentials and instance ID.
+    process.send({
+      type: 'agy-node-ready',
+      pid: process.pid,
+      host: address.host,
+      port: address.port,
+      instanceId: readTtInstanceMetadata(cli.dataDir),
+    });
   }
 
   return {
-    configPath: config.configPath,
-    created: config.created,
+    configPath: resolvedConfig.configPath,
+    created: resolvedConfig.created,
     handle,
   };
 }

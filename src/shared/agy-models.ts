@@ -16,6 +16,7 @@
  */
 import os from 'node:os';
 import { buildWindowsCmdInvocation } from './windows-cmd.js';
+import { sanitizeAgyChildEnv } from './agy-child-env';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -184,10 +185,10 @@ function runAgyModelsOnce(
         {
           timeout: timeoutMs,
           windowsHide: true,
-          env: {
+          env: sanitizeAgyChildEnv({
             ...env,
             [AGY_DISABLE_AUTO_UPDATE_ENV_KEY]: AGY_DISABLE_AUTO_UPDATE_ENV_VALUE,
-          },
+          }),
           ...(needsShell(bin, platform) ? { shell: true } : {}),
         },
         (error: Error | null, stdout: string) => {

@@ -237,6 +237,8 @@ export interface AcpClientOptions {
   agentName?: string | null;
   /** 非空时完整替代默认启动参数。 */
   args?: string[];
+  /** Gemini 配置根目录绝对路径或相对用户主目录的名称（默认 Windows/macOS 使用 .gemini-tavern 隔离桌面端全局插件/MCP，Linux 保持 .gemini）。 */
+  geminiDir?: string;
   /** 追加/覆盖的环境变量（缺省继承 process.env 并恒设 AGY_TAVERN_ACP_CHILD=1）。 */
   env?: Record<string, string | undefined>;
   /** 子进程工作目录。 */

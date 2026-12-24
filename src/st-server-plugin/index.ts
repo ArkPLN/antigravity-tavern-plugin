@@ -44,7 +44,7 @@ import {
 } from './bridge-log.js';
 import { buildChatKey } from './diff-engine.js';
 import { estimatePromptTextTokens } from '../shared/token-estimator.js';
-import { normalizeAcpChatKey } from './acp-handler.js';
+import { normalizeAcpChatKey, ledgerIdentity, splitChatIdentity } from './acp-handler.js';
 import {
   AcpModeController,
   BRIDGE_CONFIG_FILE_NAME,
@@ -64,9 +64,12 @@ import {
   resolveCompatAssistantPrefill,
   resolveInitialEngineMode,
   validateAcpPreferencesPatch,
+  checkLedgerChatExistence,
 } from './acp-mode-controller.js';
 import {
   buildAcpPromptsResponse,
+  enrichPromptsResponseWithLedger,
+  type AcpPromptFocus,
   emptyAcpPromptsResponse,
   isValidAcpSessionId,
   type AcpPromptsResponse,
@@ -112,6 +115,8 @@ import {
 } from './secrets-writer.js';
 import {
   createAcpUsageLedger,
+  isLedgerChatRef,
+  isLedgerLegacyLabel,
   normalizeUsagePeriod,
   OFFICIAL_QUOTA_AUTO_COOLDOWN_MS,
   type AcpQuotaRefreshResponse,
@@ -1324,6 +1329,7 @@ export function isCrossSiteRequest(req: unknown): boolean {
  */
 function rejectCrossSite(req: unknown, res: BridgeResponseLike): boolean {
   if (!isCrossSiteRequest(req)) return false;
+  setNoStore(res);
   sendJson(res, 403, {
     ok: false,
     error: { message: 'Cross-site request rejected', type: 'csrf_rejected' },
@@ -1979,6 +1985,7 @@ function emptyUsageDashboard(
     },
     records: [],
     totalRecordCount: 0,
+    periodRecordCount: 0,
     quota: { available: false, pools: [], fetchedAt: null, cooldownRemainingSec: 0 },
     ...(nodeScope ? { nodeScope } : {}),
     ...(activeNodeId ? { activeNodeId } : {}),
@@ -2106,6 +2113,10 @@ function jsonBodyMiddleware(
     }
 
     const bridgeRes = res as BridgeResponseLike;
+    const invalidJson = (message: string): void => {
+      setNoStore(bridgeRes);
+      sendJson(bridgeRes, 400, { error: { message, type: 'bridge_invalid_json' } });
+    };
     const declared = declaredContentLength(req);
 
     // ST 全局 body-parser 已解析：直接复用，但仍按声明长度强制 20MB 上限。
@@ -2135,9 +2146,7 @@ function jsonBodyMiddleware(
         next();
         return;
       }
-      sendJson(bridgeRes, 400, {
-        error: { message: 'Invalid JSON body.', type: 'bridge_invalid_json' },
-      });
+      invalidJson('Invalid JSON body.');
       return;
     }
 
@@ -2159,6 +2168,7 @@ function jsonBodyMiddleware(
       if (settled) return;
       settled = true;
       cleanup();
+      setNoStore(bridgeRes);
       sendJson(bridgeRes, status, { error: { message, type } });
       // 丢弃剩余上传数据，避免 keep-alive 连接被未读 body 污染。
       try {
@@ -2199,20 +2209,13 @@ function jsonBodyMiddleware(
           Buffer.concat(chunks).toString('utf8'),
         );
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          sendJson(bridgeRes, 400, {
-            error: {
-              message: 'JSON body must be an object.',
-              type: 'bridge_invalid_json',
-            },
-          });
+          invalidJson('JSON body must be an object.');
           return;
         }
         req.body = parsed;
         next();
       } catch {
-        sendJson(bridgeRes, 400, {
-          error: { message: 'Invalid JSON body.', type: 'bridge_invalid_json' },
-        });
+        invalidJson('Invalid JSON body.');
       }
     };
 
@@ -2240,15 +2243,18 @@ function buildSafeModePromptsResponse(
   pluginDataDir: string,
   sessionId: string,
   chatKey: string,
+  focus?: AcpPromptFocus,
 ): AcpPromptsResponse {
   try {
-    return buildAcpPromptsResponse({
+    const response = buildAcpPromptsResponse({
       engineMode: 'safe',
       sessionId,
       chatKey,
       pluginDataDir,
       tokenEstimator: estimatePromptTextTokens,
     });
+    return enrichPromptsResponseWithLedger(response,
+      ensureUsageLedger()?.getSessionRecords('local', response.sessionId ?? '') ?? [], focus);
   } catch {
     return emptyAcpPromptsResponse({ engineMode: 'safe', sessionId, chatKey });
   }
@@ -4284,6 +4290,7 @@ function probeStorageWritable(dir: string): boolean {
 
 export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): Promise<void> {
   const pluginDataDir = resolvePluginDataDir();
+  const safeActiveRefs = new Set<string>();
   const bootId = crypto.randomUUID();
   const tavernDataDir = resolveTavernDataDir(pluginDataDir);
   const storageWritable = probeStorageWritable(pluginDataDir);
@@ -5092,6 +5099,19 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       setNoStore(res);
       const period = readOptionalQuery(req as BridgeRequestLike, 'period');
       const nodeScopeParam = readOptionalQuery(req as BridgeRequestLike, 'nodeScope');
+      const limit = readOptionalQuery(req, 'limit');
+      const cursor = readOptionalQuery(req, 'cursor');
+      if ((limit && (!/^[1-9]\d*$/.test(limit) || !Number.isSafeInteger(Number(limit)))) ||
+          (cursor && (!/^\d+:\d+$/.test(cursor) || !cursor.split(':').every(v => Number.isSafeInteger(Number(v)))))) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_PAGE' });
+        return;
+      }
+      const page = {
+        includeRecords: readOptionalQuery(req, 'includeRecords') !== 'false',
+        chatRef: readOptionalQuery(req, 'chatRef'),
+        limit: limit ? Math.min(Number(limit), 1000) : undefined,
+        cursor,
+      };
       // P1 修复：本端点**绝不**同步等待 4.5s 的账号 PTY 探测超时（真机未登录
       // 容器首拍曾阻塞 4.52s）。这里只读纯内存快照：未探测过时仅后台
       // fire-and-forget 预热一次，本地用量账本统计立刻毫秒级返回。
@@ -5102,7 +5122,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const authenticated = currentAuthenticated();
       if (isAcpBranchActive()) {
         sendJson(res, 200, {
-          ...acpController!.getUsageDashboard(period, nodeScopeParam || undefined),
+          ...acpController!.getUsageDashboard(period, nodeScopeParam || undefined, page),
           accountLabel,
           authenticated,
           accountCooldownRemainingSec,
@@ -5119,6 +5139,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       sendJson(res, 200, {
         ...(ledger
           ? ledger.getDashboard(period, null, {
+              ...page,
               nodeScope: effectiveNodeScope,
               activeNodeId,
             })
@@ -5257,6 +5278,64 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       });
     }),
   );
+
+  router.post('/ui/acp/usage/archive-chat', guard((req, res) => {
+    setNoStore(res);
+    if (rejectCrossSite(req, res)) return;
+    const body = req.body ?? {};
+    const { chatRefs = [], legacyLabels = [] } = body;
+    if (typeof body !== 'object' || Array.isArray(body) ||
+        Object.keys(body).some(key => key !== 'chatRefs' && key !== 'legacyLabels') ||
+        !Array.isArray(chatRefs) || !Array.isArray(legacyLabels) ||
+        chatRefs.length + legacyLabels.length === 0 || chatRefs.length + legacyLabels.length > 50 ||
+        !chatRefs.every(isLedgerChatRef) || !legacyLabels.every(isLedgerLegacyLabel)) {
+      sendJson(res, 400, { ok: false, code: 'INVALID_CHAT_REFS' });
+      return;
+    }
+    const ledger = ensureUsageLedger();
+    if (!ledger) {
+      sendJson(res, 503, { ok: false, code: 'LEDGER_UNAVAILABLE' });
+      return;
+    }
+    const outcome = ledger.archiveChat({ chatRefs, legacyLabels });
+    sendJson(res, outcome.ok ? 200 : 500, outcome);
+  }));
+
+  for (const action of ['check-chat-existence', 'reconcile-deleted'] as const) {
+    router.post('/ui/acp/usage/' + action, guard((req, res) => {
+      setNoStore(res);
+      if (rejectCrossSite(req, res)) return;
+      const body = req.body ?? {};
+      const reconcile = action === 'reconcile-deleted';
+      const refs = body.chatRefs;
+      if (typeof body !== 'object' || Array.isArray(body) ||
+          Object.keys(body).some(key => key !== 'chatRefs' && !(reconcile && key === 'eventType')) ||
+          (body.eventType !== undefined && !['CHAT_DELETED', 'GROUP_CHAT_DELETED',
+            'CHARACTER_DELETED'].includes(body.eventType)) ||
+          ((!reconcile || refs !== undefined) && (!Array.isArray(refs) || !refs.length ||
+            refs.length > 50 || !Array.from(refs).every(isLedgerChatRef)))) {
+        sendJson(res, 400, { ok: false, code: 'INVALID_CHAT_REFS' });
+        return;
+      }
+      const ledger = ensureUsageLedger();
+      if (!ledger) {
+        sendJson(res, 503, { ok: false, code: 'LEDGER_UNAVAILABLE' });
+        return;
+      }
+      // 删除通知仅触发核验，不作为删除凭证。扫描到提交之间不让出事件循环。
+      const targets: string[] = reconcile ? ledger.getChatRefs() : [...new Set<string>(refs)];
+      const results = checkLedgerChatExistence(ledger, targets, req.user?.directories,
+        acpController?.protectedLedgerRefs() ?? safeActiveRefs, acpController?.engine.isBusy());
+      if (action === 'check-chat-existence') {
+        sendJson(res, 200, { ok: true, results });
+        return;
+      }
+      const missing = targets.filter(ref => results[ref] === 'missing');
+      const outcome = missing.length ? ledger.archiveMissingChats(missing)
+        : { ok: true, archivedCount: 0 };
+      sendJson(res, outcome.ok ? 200 : 500, outcome);
+    }));
+  }
 
   /** `POST /ui/acp/usage/clear`：清空本地账本（幂等，绝不触碰配置文件）。 */
   router.post(
@@ -6300,7 +6379,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         : '';
       // 安全模式：显式给了合法 sessionId 就照常读历史 transcript（只读）。
       const fallback: AcpPromptsResponse = sessionId
-        ? buildSafeModePromptsResponse(pluginDataDir, sessionId, requestedChatKey)
+        ? buildSafeModePromptsResponse(pluginDataDir, sessionId, requestedChatKey, {
+            focusRecordId: Number(readOptionalQuery(bridgeReq, 'focusRecordId')) || undefined,
+            focusTurnNumber: Number(readOptionalQuery(bridgeReq, 'focusTurnNumber')) || undefined,
+          })
         : emptyAcpPromptsResponse({ engineMode: 'safe', chatKey: requestedChatKey });
       sendJson(res, 200, fallback);
     }),
@@ -7278,11 +7360,19 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         acpController!.handleActiveChat(req as any, res as BridgeResponseLike);
         return;
       }
-      // 安全模式：只回执归一化后的聊天键，绝不改任何桥接状态。
+      // 安全模式仅在内存保留活跃聊天摘要供归档保护。
       const body = bodyOf(req);
       const chatKey = normalizeAcpChatKey(
         body.chatKey ?? buildChatKey(String(body.characterName ?? ''), String(body.chatId ?? '')),
       );
+      safeActiveRefs.clear();
+      const identity = ledgerIdentity(body);
+      const { characterName, chatId } = splitChatIdentity(chatKey);
+      const ledger = ensureUsageLedger();
+      for (const kind of ['character', 'group'] as const) {
+        const ref = ledger?.chatRefFor(identity ?? { kind, ownerId: characterName, chatId });
+        if (ref) safeActiveRefs.add(ref);
+      }
       sendJson(res, 200, { ok: true, engineMode: 'safe', chatKey });
     }),
   );

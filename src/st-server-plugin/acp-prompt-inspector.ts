@@ -24,12 +24,14 @@
  */
 import type { OutboundSegment } from './acp-handler.js';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
   DEFAULT_ACP_APP_DATA_DIR,
+  DEFAULT_ACP_GEMINI_DIR,
+  LEGACY_ACP_GEMINI_DIR,
   resolveDefaultAcpAppDataDirName,
+  resolveAcpGeminiRootDir,
 } from '../acp-driver/index.js';
 
 /* ------------------------------------------------------------------ *
@@ -103,6 +105,7 @@ function chunkMetadata(source: ChunkMetadata): ChunkMetadata {
 }
 
 export interface AcpPromptTurn extends ChunkMetadata, PromptMetadata {
+  sourceTurnNumber?: number;
   turnNumber: number;
   mode: 'full' | 'incremental';
   timestamp: string;
@@ -127,6 +130,7 @@ export interface AcpPromptTurn extends ChunkMetadata, PromptMetadata {
 
 /** GET /ui/acp/prompts 的响应体。 */
 export interface AcpPromptsResponse {
+  resolvedFocusTurnNumber?: number;
   ok: boolean;
   engineMode: 'acp' | 'safe';
   sessionId: string | null;
@@ -232,19 +236,11 @@ export interface AcpAppDataDirOptions {
   acpAppDataDir?: string | null;
   /** 插件数据目录（用于读取 bridge-config.json 的 acpAppDataDir）。 */
   pluginDataDir?: string | null;
-  /** 用户主目录（便于单测隔离；为空或未传时回落到 os.homedir()）。 */
+  /** 用户主目录（便于单测隔离；为空或未传时按 HOME / USERPROFILE 解析）。 */
   homeDir?: string | null;
-}
-
-/** 取解析用的主目录：显式注入优先，缺省回落 os.homedir()（异常一律返回空串）。 */
-function resolveHomeDir(homeDir: string | null | undefined): string {
-  const explicit = typeof homeDir === 'string' ? homeDir.trim() : '';
-  if (explicit) return explicit;
-  try {
-    return os.homedir();
-  } catch {
-    return '';
-  }
+  platform?: NodeJS.Platform;
+  /** 显式指定 Gemini 根目录名或绝对路径（缺省按 resolveAcpGeminiRootDir 解析）。 */
+  geminiDir?: string | null;
 }
 
 /**
@@ -252,18 +248,16 @@ function resolveHomeDir(homeDir: string | null | undefined): string {
  *
  * `agy acp --app-data-dir` 既接受短名（如 'antigravity-cli'），也接受绝对路径。
  * 短名（非绝对路径、不含 / 与 \、且不是 . / ..）一律解析到
- * `<homeDir>/.gemini/<name>`；其余（绝对路径或含分隔符的相对路径）原样返回，
+ * `<rootPath>/<name>`；其余（绝对路径或含分隔符的相对路径）原样返回，
  * 100% 兼容所有既有的绝对路径配置。
  */
-function normalizeAcpAppDataDirPath(raw: string, homeDir: string): string {
+function normalizeAcpAppDataDirPath(raw: string, rootPath: string): string {
   const value = typeof raw === 'string' ? raw.trim() : '';
   if (!value) return '';
   if (path.isAbsolute(value)) return value;
   if (value === '.' || value === '..') return value;
   if (value.includes('/') || value.includes('\\')) return value;
-  const home = typeof homeDir === 'string' ? homeDir.trim() : '';
-  if (!home) return value;
-  return path.join(home, '.gemini', value);
+  return path.join(rootPath, value);
 }
 
 /**
@@ -273,21 +267,23 @@ function normalizeAcpAppDataDirPath(raw: string, homeDir: string): string {
  * 1. 显式 options.acpAppDataDir；
  * 2. process.env.AGY_TAVERN_ACP_APP_DATA_DIR；
  * 3. <pluginDataDir>/bridge-config.json 的 acpAppDataDir；
- * 4. <homeDir>/.gemini/<resolveDefaultAcpAppDataDirName(homeDir)>。
+ * 4. <rootPath>/<resolveDefaultAcpAppDataDirName(homeDir)>。
  *
  * 前三级一律经 normalizeAcpAppDataDirPath 归一化：短名（如 antigravity-cli）解析到
- * <homeDir>/.gemini/<name>，绝对路径 / 含分隔符的相对路径原样返回（100% 兼容）。
+ * <rootPath>/<name>，绝对路径 / 含分隔符的相对路径原样返回（100% 兼容）。
  * 任何异常一律回落到下一级，绝不抛错。
  */
 export function resolveAcpAppDataDir(options: AcpAppDataDirOptions = {}): string {
-  const homeDir = resolveHomeDir(options.homeDir);
+  const { rootPath } = resolveAcpGeminiRootDir({
+    platform: options.platform, homeDir: options.homeDir?.trim() || undefined, geminiDir: options.geminiDir ?? undefined,
+  });
 
   const explicit =
     typeof options.acpAppDataDir === 'string' ? options.acpAppDataDir.trim() : '';
-  if (explicit) return normalizeAcpAppDataDirPath(explicit, homeDir);
+  if (explicit) return normalizeAcpAppDataDirPath(explicit, rootPath);
 
   const injected = String(process.env[ACP_APP_DATA_DIR_ENV] ?? '').trim();
-  if (injected) return normalizeAcpAppDataDirPath(injected, homeDir);
+  if (injected) return normalizeAcpAppDataDirPath(injected, rootPath);
 
   const pluginDataDir =
     typeof options.pluginDataDir === 'string' ? options.pluginDataDir.trim() : '';
@@ -297,11 +293,35 @@ export function resolveAcpAppDataDir(options: AcpAppDataDirOptions = {}): string
     );
     const configured =
       typeof config?.acpAppDataDir === 'string' ? config.acpAppDataDir.trim() : '';
-    if (configured) return normalizeAcpAppDataDirPath(configured, homeDir);
+    if (configured) return normalizeAcpAppDataDirPath(configured, rootPath);
   }
 
-  if (!homeDir) return DEFAULT_ACP_APP_DATA_DIR_NAME;
-  return path.join(homeDir, '.gemini', resolveDefaultAcpAppDataDirName(homeDir));
+  return path.join(rootPath, resolveDefaultAcpAppDataDirName(undefined, options.platform, rootPath));
+}
+
+/**
+ * 若主数据目录位于隔离的 Gemini 根目录下，返回对应的历史回退目录
+ * `<home>/.gemini/<name>`（以便隔离升级后仍能无缝查阅旧会话的 transcript_full.jsonl）。
+ */
+export function resolveAcpFallbackAppDataDir(
+  primaryAppDataDir: string, options: AcpAppDataDirOptions = {},
+): string | null {
+  const dir = typeof primaryAppDataDir === 'string' ? primaryAppDataDir.trim() : '';
+  if (!dir) return null;
+  const resolved = path.resolve(dir);
+  const appName = path.basename(resolved);
+  const parent = path.dirname(resolved);
+  const homeDir = options.homeDir?.trim() || undefined;
+  const root = resolveAcpGeminiRootDir({ homeDir, platform: options.platform, geminiDir: options.geminiDir ?? undefined });
+  if (!appName) return null;
+  // Also recognize isolated roots belonging to an injected test or alternate home.
+  const legacyRoot = path.relative(parent, root.rootPath) === ''
+    ? resolveAcpGeminiRootDir({ homeDir, geminiDir: LEGACY_ACP_GEMINI_DIR }).rootPath
+    : path.basename(parent) === DEFAULT_ACP_GEMINI_DIR
+      ? path.join(path.dirname(parent), LEGACY_ACP_GEMINI_DIR) : null;
+  if (!legacyRoot) return null;
+  const legacyDir = path.join(legacyRoot, appName);
+  return path.relative(legacyDir, resolved) === '' ? null : legacyDir;
 }
 
 /**
@@ -330,7 +350,7 @@ function isPathStrictlyInside(rootDir: string, targetPath: string): boolean {
  * 只有在 sessionId 合法**且**解析结果仍严格位于 <acpAppDataDir>/brain 之内时
  * 才返回路径，否则一律返回 null（绝不抛出、绝不半途返回拼接串）。
  */
-export function resolveAcpTranscriptPath(
+function resolveAcpTranscriptPathInDir(
   acpAppDataDir: string,
   sessionId: string,
 ): string | null {
@@ -351,6 +371,31 @@ export function resolveAcpTranscriptPath(
   }
 }
 
+export function resolveAcpTranscriptPath(
+  acpAppDataDir: string,
+  sessionId: string,
+): string | null {
+  const primary = resolveAcpTranscriptPathInDir(acpAppDataDir, sessionId);
+  if (!primary) return null;
+  try {
+    if (fs.existsSync(primary)) return primary;
+  } catch {
+    // Fall through to legacy directory lookup.
+  }
+  const fallbackDir = resolveAcpFallbackAppDataDir(acpAppDataDir);
+  if (fallbackDir) {
+    const fallback = resolveAcpTranscriptPathInDir(fallbackDir, sessionId);
+    if (fallback) {
+      try {
+        if (fs.existsSync(fallback)) return fallback;
+      } catch {
+        // Ignore fallback stat error.
+      }
+    }
+  }
+  return primary;
+}
+
 /** Resolve exact IDs first. Never select a session by recency on a prefix collision. */
 export function resolveAcpSessionIdPrefix(
   acpAppDataDir: string,
@@ -367,11 +412,14 @@ export function resolveAcpSessionIdPrefix(
     candidates.add(boundSessionId);
   }
   if (candidates.has(sessionIdOrPrefix)) return sessionIdOrPrefix;
-  if (dir && candidates.size < 2) {
+  const fallbackDir = dir ? resolveAcpFallbackAppDataDir(dir) : null;
+  const scanDirs = dir ? [dir, ...(fallbackDir ? [fallbackDir] : [])] : [];
+  for (const scanDir of scanDirs) {
+    if (candidates.size >= 2) break;
     try {
-      for (const entry of fs.readdirSync(path.join(dir, ACP_BRAIN_DIR_NAME))) {
+      for (const entry of fs.readdirSync(path.join(scanDir, ACP_BRAIN_DIR_NAME))) {
         if (!entry.startsWith(sessionIdOrPrefix)) continue;
-        const transcript = resolveAcpTranscriptPath(dir, entry);
+        const transcript = resolveAcpTranscriptPathInDir(scanDir, entry);
         if (!transcript) continue;
         try {
           if (fs.statSync(transcript).isFile()) candidates.add(entry);
@@ -1075,6 +1123,8 @@ function mergeRetryStepRecords(
     turn: {
       // 最终统一重编号；这里先保留首次尝试的轮号，保持数组顺序稳定。
       turnNumber: first.turn.turnNumber,
+      sourceTurnNumber: (first.fromMemory ? first : second.fromMemory ? second : success)
+        .turn.sourceTurnNumber,
       ...promptMetadata(sentSource.turn), ...chunkMetadata(sentSource.turn),
       mode: success.turn.mode,
       // 最终成功的时间戳（若成功侧缺失则回落到另一侧）。
@@ -1364,6 +1414,7 @@ function readAcpTranscriptRecords(
         ...(turn.sentSegments.some(s => s.purpose === 'impersonate')
           ? { hasImpersonatePrompt: true, impersonateSource: 'fallback' as const } : {}),
         presetTailCount: turn.sentSegments.filter(s => s.role === 'preset_tail').length,
+        sourceTurnNumber: turn.turnNumber,
         turnNumber: turn.turnNumber,
         mode: turn.mode === 'full' ? 'full' : 'incremental',
         timestamp: turn.timestamp,
@@ -1427,7 +1478,7 @@ export function readAcpTranscriptTurns(
  * 文件缺失 / 不可读时返回 0，绝不抛错。流式解析，正文仅在内存中保留相邻一条用于
  * 判重（绝不落盘、绝不写日志），调用结束即释放。
  */
-export function countAcpTranscriptTurns(transcriptPath: string): number {
+export function countAcpTranscriptTurns(transcriptPath: string, includeRetries = false): number {
   const filePath = typeof transcriptPath === 'string' ? transcriptPath.trim() : '';
   if (!filePath) return 0;
   let count = 0;
@@ -1484,7 +1535,7 @@ export function countAcpTranscriptTurns(transcriptPath: string): number {
         delta >= 0 &&
         delta <= RETRY_DEDUPE_WINDOW_MS &&
         !lastHadReply;
-      if (isRetryStep) {
+      if (isRetryStep && !includeRetries) {
         // 合并到上一轮：不增加计数，链尾更新为本次尝试。
         lastText = inputText;
         lastInputMs = inputMs;
@@ -1719,6 +1770,7 @@ export interface AcpPromptsBuildOptions {
 function turnFromTrace(trace: AcpPromptTurnTrace): AcpPromptTurn {
   return {
     ...chunkMetadata(trace), ...promptMetadata(trace),
+    sourceTurnNumber: trace.turnNumber,
     turnNumber: trace.turnNumber,
     mode: trace.mode,
     timestamp: trace.timestamp,
@@ -1754,12 +1806,13 @@ function mergeTurn(disk: AcpPromptTurn, memory: AcpPromptTurn): AcpPromptTurn {
   return {
     ...chunkMetadata(memory.chunkCount ? memory : disk),
     ...promptMetadata(memory.hasImpersonatePrompt === undefined ? disk : memory),
+    sourceTurnNumber: memory.sourceTurnNumber ?? memory.turnNumber,
     turnNumber: memory.turnNumber,
     mode: memory.mode,
     // 发送时间（RAM）与最终回复时间（磁盘）取较晚者，保留最终成功时间。
     timestamp: pickLaterTimestamp(memory.timestamp, disk.timestamp),
     model: memory.model || disk.model,
-    rawStTokens: memory.rawStTokens,
+    rawStTokens: memory.rawStTokens ?? disk.rawStTokens,
     sentTokens: memory.sentTokens > 0 ? memory.sentTokens : disk.sentTokens,
     actualInputTokens: memory.actualInputTokens ?? disk.actualInputTokens,
     cacheReadTokens: memory.cacheReadTokens ?? disk.cacheReadTokens,
@@ -1883,7 +1936,7 @@ export function buildAcpPromptsResponse(options: AcpPromptsBuildOptions): AcpPro
   // 重试步去重：磁盘已经去过重，但 RAM 绝对轮号与磁盘历史可能错位，仍可能
   // 留下 rawSt: null 的幽灵重复项，这里一并消除。
   const merged = new Map<number, AcpPromptTurnRecord>();
-  for (const record of diskRecords) merged.set(record.turn.turnNumber, record);
+  for (const record of diskRecords) merged.set(record.turn.sourceTurnNumber ?? record.turn.turnNumber, record);
   for (const trace of memoryTraces) {
     const memoryTurn = turnFromTrace(trace);
     const memoryRecord: AcpPromptTurnRecord = {
@@ -1899,9 +1952,11 @@ export function buildAcpPromptsResponse(options: AcpPromptsBuildOptions): AcpPro
     );
   }
   const ordered = [...merged.values()].sort(
-    (left, right) => left.turn.turnNumber - right.turn.turnNumber,
+    (left, right) => (left.turn.sourceTurnNumber ?? left.turn.turnNumber) -
+      (right.turn.sourceTurnNumber ?? right.turn.turnNumber),
   );
-  const turns = dedupeAdjacentRetrySteps(ordered, true).map((record) => record.turn);
+  const turns = dedupeAdjacentRetrySteps(ordered, true).slice(-ACP_PROMPT_MAX_TRANSCRIPT_TURNS)
+    .map(({ turn }, index) => ({ ...turn, turnNumber: index + 1 }));
 
   const hasMemory = memoryTraces.length > 0;
   const hasDisk = diskRecords.length > 0;
@@ -1956,4 +2011,104 @@ export function emptyAcpPromptsResponse(
     turns: [],
     ...(options.error ? { error: String(options.error) } : {}),
   };
+}
+
+export interface AcpPromptFocus {
+  focusRecordId?: number;
+  focusTurnNumber?: number;
+}
+
+export function mergeRemotePromptTurns(disk: AcpPromptTurn[], memory: AcpPromptTurn[]): AcpPromptTurn[] {
+  const merged = new Map<number, AcpPromptTurn>();
+  disk.forEach((turn, index) => merged.set(turn.sourceTurnNumber ?? turn.turnNumber ?? index + 1, turn));
+  for (const turn of memory) {
+    const source = turn.sourceTurnNumber ?? turn.turnNumber;
+    const remote = merged.get(source);
+    merged.set(source, remote ? mergeTurn(remote, turn) : turn);
+  }
+  return [...merged.entries()].sort(([a], [b]) => a - b).slice(-ACP_PROMPT_MAX_TRANSCRIPT_TURNS)
+    .map(([, turn], index) => ({ ...turn, turnNumber: index + 1 }));
+}
+
+/** 调用方按节点和完整会话取索引。绝不以时间距离替代来源轮号。 */
+export function enrichPromptsResponseWithLedger(
+  response: AcpPromptsResponse,
+  records: readonly import('../shared/protocol.js').AcpUsageLedgerRecord[],
+  focus?: AcpPromptFocus,
+): AcpPromptsResponse {
+  const { resolvedFocusTurnNumber: _previous, ...base } = response;
+  const counts = new Map<number, number>();
+  for (const turn of base.turns) {
+    const source = turn.sourceTurnNumber;
+    if (source) counts.set(source, (counts.get(source) ?? 0) + 1);
+  }
+  const byTurn = new Map<number, (typeof records)[number][]>();
+  for (const row of records) {
+    if (!row.sourceTurnNumber || !counts.has(row.sourceTurnNumber)) continue;
+    const group = byTurn.get(row.sourceTurnNumber) ?? [];
+    group.push(row);
+    byTurn.set(row.sourceTurnNumber, group);
+  }
+  let totalSavedTokens = 0;
+  const matchedRows: Array<((typeof records)[number] | undefined)> = [];
+  const turns = base.turns.map(turn => {
+    const source = turn.sourceTurnNumber;
+    const time = parseTimestampMs(turn.timestamp);
+    const candidates = source && counts.get(source) === 1 && time !== null
+      ? byTurn.get(source)?.filter(row => {
+          const start = row.turnStartedAt ?? row.ts - row.elapsedMs;
+          return start <= row.ts && time >= start - 5000 && time <= row.ts + 5000;
+        }) : undefined;
+    const row = candidates?.length === 1 ? candidates[0] : undefined;
+    matchedRows.push(row);
+    const raw = turn.rawStTokens ?? row?.rawStTokens ?? null;
+    if (raw !== null) totalSavedTokens += Math.max(0, raw - (row?.estimatedSentTokens ?? turn.sentTokens));
+    return raw === turn.rawStTokens ? turn : { ...turn, rawStTokens: raw };
+  });
+  const matches: number[] = [];
+  const focusRecordId = focus?.focusRecordId;
+  const focusTurnNumber = focus?.focusTurnNumber;
+  if (focusRecordId !== undefined) {
+    // focusRecordId 优先在账本记录中精确查找目标记录：只要求合法且唯一的来源轮号与时间
+    // 一致，不再要求前端传来的 focusTurnNumber（可能是账本步序）等于 sourceTurnNumber。
+    const target = records.find(row => row.id === focusRecordId);
+    if (target) {
+      const source = target.sourceTurnNumber;
+      if (typeof source === 'number' && Number.isSafeInteger(source) && source > 0 &&
+          counts.get(source) === 1) {
+        const targetTurn = base.turns.find(turn => turn.sourceTurnNumber === source);
+        if (targetTurn) {
+          const time = parseTimestampMs(targetTurn.timestamp);
+          const start = target.turnStartedAt ?? target.ts - target.elapsedMs;
+          if (time !== null && start <= target.ts &&
+              time >= start - 5000 && time <= target.ts + 5000) {
+            matches.push(targetTurn.turnNumber);
+          }
+        }
+      } else if (target.sourceTurnNumber === undefined &&
+          typeof focusTurnNumber === 'number' &&
+          Number.isSafeInteger(focusTurnNumber) && focusTurnNumber > 0) {
+        // 升级前老账本记录没有 sourceTurnNumber：仅当当前响应存在唯一对应展示轮次
+        // 且该轮次无来源轮号歧义时，按调用方给出的正整数 focusTurnNumber 安全回退。
+        const targetTurns = base.turns.filter(turn => turn.turnNumber === focusTurnNumber);
+        if (targetTurns.length === 1 && targetTurns[0]) {
+          const targetSource = targetTurns[0].sourceTurnNumber;
+          if (!targetSource || counts.get(targetSource) === 1) {
+            matches.push(targetTurns[0].turnNumber);
+          }
+        }
+      }
+    }
+  } else if (focusTurnNumber !== undefined) {
+    // 仅提供 focusTurnNumber 时保持原逻辑：该展示轮次必须存在唯一时间一致的账本行，
+    // 并按来源轮号或展示轮次匹配。
+    base.turns.forEach((turn, index) => {
+      if (matchedRows[index] &&
+          (focusTurnNumber === turn.sourceTurnNumber || focusTurnNumber === turn.turnNumber)) {
+        matches.push(turn.turnNumber);
+      }
+    });
+  }
+  return { ...base, turns, totalSavedTokens,
+    ...(matches.length === 1 ? { resolvedFocusTurnNumber: matches[0] } : {}) };
 }

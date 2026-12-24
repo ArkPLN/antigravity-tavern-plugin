@@ -13,6 +13,7 @@
  * 日志红线：绝不输出密钥、令牌或用户对话正文；令牌文件只做**存在性探测**，
  * 绝不读取、打印或复制其内容。
  */
+import { sanitizeAgyChildEnv } from '../shared/agy-child-env';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -46,6 +47,15 @@ export const DEFAULT_ACP_COMMAND = 'agy';
 /** 默认 app-data 目录名（隔离目录：与桌面版 agy 的登录态完全隔离）。 */
 export const DEFAULT_ACP_APP_DATA_DIR = 'antigravity-tavern-acp';
 
+/** 桌面端默认隔离的 Gemini 配置根目录名（屏蔽全局 ~/.gemini/config 插件、Skills 与 MCP 注入）。 */
+export const DEFAULT_ACP_GEMINI_DIR = '.gemini-tavern';
+
+/** agy 官方默认 Gemini 配置根目录名（无头 Linux / 历史目录）。 */
+export const LEGACY_ACP_GEMINI_DIR = '.gemini';
+
+/** 允许显式覆写 --gemini-dir 的环境变量键。 */
+export const ACP_GEMINI_DIR_ENV = 'AGY_TAVERN_GEMINI_DIR';
+
 /**
  * 无头 Linux（无系统密钥环）下 agy 自己的 app-data 目录名。
  *
@@ -61,15 +71,6 @@ export const HEADLESS_CLI_APP_DATA_DIR = 'antigravity-cli';
  * 红线：本模块只做存在性探测（fs.existsSync），绝不读取、打印或复制其内容。
  */
 export const AGY_OAUTH_TOKEN_FILE_NAME = 'antigravity-oauth-token';
-
-/** 判断路径是否存在（任何异常一律视为不存在，绝不抛错）。 */
-function pathExistsSafe(target: string): boolean {
-  try {
-    return fs.existsSync(target);
-  } catch {
-    return false;
-  }
-}
 
 /** 判断路径是否为存在的普通文件（用于 Windows PATH 探测，绝不抛错）。 */
 function isRegularFileSafe(target: string): boolean {
@@ -221,42 +222,137 @@ export function resolveAcpSpawnSpec(
 }
 
 /**
- * 解析缺省 app-data 目录名（唯一真相源）。
+ * 检测某个 agy app-data 目录中是否存在已落盘的登录令牌文件。
  *
- * 判定（严格）：仅当「无头 CLI 目录里存在 agy 登录令牌文件」且「桌面隔离目录里
- * 不存在该令牌文件」时，才沿用 agy 自己的 antigravity-cli（只有无头 Linux 才会把
- * 令牌落盘）；其余一切情况（Windows / macOS 桌面端、两者都不存在、两者都存在、
- * 或仅隔离目录存在）一律返回 DEFAULT_ACP_APP_DATA_DIR。
- *
- * @param homeDir 用户主目录；为空或未传时回落到 os.homedir()。
+ * 兼容：
+ * - 旧版 agy（<= 1.6.1）：`antigravity-oauth-token`
+ * - 新版 agy（>= 1.6.4）：`antigravity-oauth-token-unified`（忽略 0 字节 `*-session` 锁文件）
+ * - 仅 Linux 兼容未来后缀，桌面端严格限制为上述两个官方名称。
+ * 只检查目录项与元数据，绝不读取文件内容。
  */
-export function resolveDefaultAcpAppDataDirName(homeDir?: string): string {
-  let home = typeof homeDir === 'string' ? homeDir.trim() : '';
-  if (!home) {
+export function hasAgyAuthFile(dir: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (!dir) return false;
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+  const base = AGY_OAUTH_TOKEN_FILE_NAME;
+  for (const name of names) {
+    if (name !== base && name !== base + '-unified') {
+      if (platform !== 'linux' || !name.startsWith(base + '-') || name === base + '-' ||
+          /(?:[._-](?:session|bak|backup|tmp|temp|old|orig|swp)|~)$/i.test(name)) continue;
+    }
     try {
-      home = os.homedir();
+      const stat = fs.lstatSync(path.join(dir, name));
+      if (stat.isFile() && stat.size > 0) return true;
     } catch {
-      home = '';
+      // 目录项可能已被替换或移除，继续检查其余候选。
     }
   }
-  if (!home) return DEFAULT_ACP_APP_DATA_DIR;
-  const cliToken = path.join(
-    home,
-    '.gemini',
-    HEADLESS_CLI_APP_DATA_DIR,
-    AGY_OAUTH_TOKEN_FILE_NAME,
-  );
-  const isolatedToken = path.join(
-    home,
-    '.gemini',
-    DEFAULT_ACP_APP_DATA_DIR,
-    AGY_OAUTH_TOKEN_FILE_NAME,
-  );
+  return false;
+}
+
+/**
+ * 解析缺省 app-data 目录名（唯一真相源）。
+ *
+ * 判定：
+ * - 若隔离目录（`antigravity-tavern-acp`）存在独立落盘令牌，优先使用隔离目录；
+ * - 若 `antigravity-cli` 目录存在落盘令牌（兼容 `antigravity-oauth-token` 及 `1.6.4+` 的
+ *   `antigravity-oauth-token-unified` 等变体），沿用 `antigravity-cli`；
+ * - 在 Linux 平台上，即便尚未探测到已知令牌文件名（防止未来 `agy` 再次改名或换用数据库），
+ *   默认沿用 `agy login` / `agy usage` 所在的官方 `antigravity-cli` 目录，确保登录态永不脱节；
+ * - Windows / macOS 桌面端凭据存于系统凭据管理器，保持 `antigravity-tavern-acp` 桌面隔离。
+ *
+ * @param homeDir 未指定根目录时按子进程 HOME / USERPROFILE 解析。
+ * @param platform 运行平台，默认 process.platform。
+ * @param geminiRootDir 已解析的 Gemini 根目录（含自定义目录）。
+ */
+export function resolveDefaultAcpAppDataDirName(
+  homeDir?: string,
+  platform: NodeJS.Platform = process.platform,
+  geminiRootDir?: string,
+): string {
+  const root = geminiRootDir || resolveAcpGeminiRootDir({ homeDir, platform }).rootPath;
+  const cliDir = path.join(root, HEADLESS_CLI_APP_DATA_DIR);
+  const isolatedDir = path.join(root, DEFAULT_ACP_APP_DATA_DIR);
   // 只探测文件是否存在：绝不读取、绝不打印任何令牌内容。
-  if (pathExistsSafe(cliToken) && !pathExistsSafe(isolatedToken)) {
+  if (hasAgyAuthFile(isolatedDir, platform)) {
+    return DEFAULT_ACP_APP_DATA_DIR;
+  }
+  if (hasAgyAuthFile(cliDir, platform)) {
     return HEADLESS_CLI_APP_DATA_DIR;
   }
-  return DEFAULT_ACP_APP_DATA_DIR;
+  return platform === 'linux' ? HEADLESS_CLI_APP_DATA_DIR : DEFAULT_ACP_APP_DATA_DIR;
+}
+
+/** Resolve the CLI flag and inspector root against the same user home. */
+export function resolveAcpGeminiRootDir(options: {
+  geminiDir?: string;
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+} = {}): { dirName: string; rootPath: string; isLegacy: boolean } {
+  const env = options.env ?? process.env;
+  const home = path.resolve(options.homeDir?.trim() || env.HOME?.trim() ||
+    env.USERPROFILE?.trim() || os.homedir());
+  const value = options.geminiDir?.trim() || resolveDefaultAcpGeminiDirName({ ...options, homeDir: home });
+  const absolute = path.isAbsolute(value);
+  const rootPath = absolute ? path.resolve(value) : path.join(home, value);
+  return {
+    dirName: absolute ? path.basename(rootPath) : value,
+    rootPath,
+    isLegacy: absolute ? path.relative(path.join(home, LEGACY_ACP_GEMINI_DIR), rootPath) === ''
+      : value === LEGACY_ACP_GEMINI_DIR,
+  };
+}
+
+/**
+ * 解析缺省 `--gemini-dir` 目录名（唯一真相源）。
+ *
+ * - 显式设置 `AGY_TAVERN_GEMINI_DIR` 时原样采用（支持任意平台自定义或回退 `.gemini`）；
+ * - Windows / macOS 桌面端（凭据存于系统凭据管理器）且未命中无头文件令牌模式时，
+ *   默认使用 `.gemini-tavern`，彻底隔离桌面端全局 `~/.gemini/config` 里的插件、Skills 与 MCP；
+ * - Linux / Docker 及无头文件令牌模式保持 `.gemini`，避免影响落盘 OAuth 令牌。
+ */
+export function resolveDefaultAcpGeminiDirName(options?: {
+  platform?: NodeJS.Platform;
+  env?: Record<string, string | undefined>;
+  homeDir?: string;
+}): string {
+  const env = options?.env ?? process.env;
+  const explicit = typeof env?.[ACP_GEMINI_DIR_ENV] === 'string'
+    ? env[ACP_GEMINI_DIR_ENV]!.trim()
+    : '';
+  if (explicit) return explicit;
+  const platform = options?.platform ?? process.platform;
+  if (platform !== 'win32' && platform !== 'darwin') {
+    return LEGACY_ACP_GEMINI_DIR;
+  }
+  let home = typeof options?.homeDir === 'string' ? options.homeDir.trim() : '';
+  if (!home) {
+    const envHome =
+      (typeof env?.HOME === 'string' ? env.HOME.trim() : '') ||
+      (typeof env?.USERPROFILE === 'string' ? env.USERPROFILE.trim() : '');
+    if (envHome) {
+      home = envHome;
+    } else {
+      try {
+        home = os.homedir();
+      } catch {
+        home = '';
+      }
+    }
+  }
+  if (home) {
+    const cliDir = path.join(home, LEGACY_ACP_GEMINI_DIR, HEADLESS_CLI_APP_DATA_DIR);
+    const isolatedDir = path.join(home, LEGACY_ACP_GEMINI_DIR, DEFAULT_ACP_APP_DATA_DIR);
+    if (hasAgyAuthFile(cliDir, platform) || hasAgyAuthFile(isolatedDir, platform)) {
+      return LEGACY_ACP_GEMINI_DIR;
+    }
+  }
+  return DEFAULT_ACP_GEMINI_DIR;
 }
 
 /** 透传给子进程的隔离标记（宿主据此识别子进程来源）。 */
@@ -551,21 +647,11 @@ export class AcpClient {
   private async connect(): Promise<void> {
     if (this.child) this.teardown('restart');
     const command = String(this.options.command ?? DEFAULT_ACP_COMMAND);
-    // 显式传入非空 appDataDir 时严格原样使用；未传入时才探测缺省目录
-    // （无头 Linux 沿用 agy 自己的 antigravity-cli，其余一律用隔离目录）。
-    const explicitAppDataDir =
-      typeof this.options.appDataDir === 'string' ? this.options.appDataDir.trim() : '';
-    const appDataDir =
-      explicitAppDataDir !== '' ? explicitAppDataDir : resolveDefaultAcpAppDataDirName();
     const customArgs = this.options.args;
     const agentName = this.options.agentName === undefined
       ? ACP_NARRATIVE_AGENT_NAME
       : this.options.agentName?.trim();
     const useAgent = !customArgs?.length && !this.disableAgentArgFallback && !!agentName;
-    const args = customArgs?.length
-      ? customArgs.map((item) => String(item))
-      : ['acp', '--stdio', '--app-data-dir', appDataDir];
-    if (useAgent) args.push('--agent', agentName);
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
       if (typeof value === 'string') env[key] = value;
@@ -580,13 +666,23 @@ export class AcpClient {
       }
     }
     env[ACP_CHILD_ENV_FLAG] = '1';
+    const resolved = resolveAcpGeminiRootDir({ geminiDir: this.options.geminiDir, env });
+    const appDataDir = this.options.appDataDir?.trim() ||
+      resolveDefaultAcpAppDataDirName(undefined, process.platform, resolved.rootPath);
+    const args = customArgs?.length
+      ? customArgs.map((item) => String(item))
+      : ['acp', '--stdio', '--app-data-dir', appDataDir];
+    if (!customArgs?.length && !resolved.isLegacy && resolved.rootPath) {
+      args.push('--gemini-dir', resolved.rootPath);
+    }
+    if (useAgent) args.push('--agent', agentName);
 
     let child: ChildProcessWithoutNullStreams;
     try {
       const spawnSpec = resolveAcpSpawnSpec(command, args, { env });
       child = spawn(spawnSpec.command, spawnSpec.args, {
         cwd: this.options.cwd,
-        env,
+        env: sanitizeAgyChildEnv(env),
         windowsHide: this.options.windowsHide !== false,
         ...(spawnSpec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         stdio: ['pipe', 'pipe', 'pipe'],

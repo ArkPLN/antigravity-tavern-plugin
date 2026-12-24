@@ -1,0 +1,123 @@
+/*
+ * Antigravity Tavern Bridge (TauriTavern) —— 前端扩展样式。
+ *
+ * 通过 scripts/ui-css.mjs 复用共享 ACP 状态栏 / 环形进度圈 / 5-Tab 控制台 /
+ * 提示词编排 / 提示词查看器样式（src/shared/ui/acp.css），零 ST 安全模式锁框选择器。
+ */
+
+/* @include-acp hidden */
+
+/* @include-acp status */
+
+/* @include-acp rings */
+
+/* @include-acp mobile */
+
+/* @include-acp modals */
+
+/* @include-acp layers */
+
+/* ------------------------------------------------------------------ *
+ * TauriTavern 扩展抽屉与恢复横幅极简样式（#agy-tt-ext-menu-root）
+ * ------------------------------------------------------------------ */
+
+#agy-tt-ext-menu-root {
+  margin: 6px 0;
+}
+
+#agy-tt-ext-menu-root [hidden],
+#agy-tt-ext-menu-root .agy-tt-notice:empty {
+  display: none !important;
+}
+
+#agy-tt-ext-menu-root .agy-tt-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 2px 2px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+#agy-tt-ext-menu-root .agy-tt-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+#agy-tt-ext-menu-root .agy-tt-muted {
+  opacity: 0.78;
+  font-size: 12px;
+}
+
+#agy-tt-ext-menu-root .agy-tt-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid rgba(45, 212, 191, 0.68);
+  background: linear-gradient(180deg, rgba(13, 148, 136, 0.88), rgba(15, 118, 110, 0.88));
+  color: #ccfbf1;
+}
+
+#agy-tt-ext-menu-root .agy-tt-badge[data-agy-tt-connected='false'] {
+  background: rgba(251, 191, 36, 0.2);
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+#agy-tt-ext-menu-root .agy-tt-badge[data-agy-tt-external='true'] {
+  background: linear-gradient(180deg, rgba(217, 119, 6, 0.92), rgba(180, 83, 9, 0.92));
+  color: #fff7ed;
+  border-color: rgba(245, 158, 11, 0.86);
+}
+
+#agy-tt-ext-menu-root .agy-tt-btn {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 10px;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  color: var(--SmartThemeBodyColor, #e5e7eb);
+  background: var(--SmartThemeBlurTintColor, rgba(255, 255, 255, 0.06));
+  border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.16));
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+#agy-tt-ext-menu-root .agy-tt-btn:hover:enabled {
+  background: var(--SmartThemeQuoteColor, rgba(255, 255, 255, 0.12));
+}
+
+#agy-tt-ext-menu-root .agy-tt-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+#agy-tt-ext-menu-root .agy-tt-notice,
+#agy-tt-ext-menu-root .agy-tt-recovery {
+  padding: 5px 9px;
+  border-radius: 8px;
+  color: #fde68a;
+  font-size: 12px;
+  background: rgba(251, 191, 36, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  overflow-wrap: anywhere;
+}
+
+#agy-tt-ext-menu-root .agy-tt-recovery {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
