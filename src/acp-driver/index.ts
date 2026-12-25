@@ -29,12 +29,16 @@ export {
   buildPermissionDenial,
   extractSanitizedUpstreamCode,
   hasAgyAuthFile,
+  isSameFilesystemPath,
   isThirdPartySystemNoticeChunk,
   parseCreatedSessionResult,
   parseSessionUpdateNotification,
+  resolveAcpCliDirConfig,
   resolveDefaultAcpAppDataDirName,
   resolveDefaultAcpGeminiDirName,
   resolveAcpGeminiRootDir,
+  type ResolveAcpCliDirConfigOptions,
+  type ResolvedAcpCliDirConfig,
 } from './acp-client.js';
 export {
   ACP_AGENTS_DIR_NAME,

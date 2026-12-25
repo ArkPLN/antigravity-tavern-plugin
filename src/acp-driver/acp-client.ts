@@ -355,6 +355,179 @@ export function resolveDefaultAcpGeminiDirName(options?: {
   return DEFAULT_ACP_GEMINI_DIR;
 }
 
+/** 拆分已规范化的绝对路径段（剥除末尾空段，保留根/UNC 前缀）。 */
+function splitResolvedPathSegments(resolvedPath: string): string[] {
+  const segs = resolvedPath.split(path.sep);
+  while (segs.length > 1 && segs[segs.length - 1] === '') {
+    segs.pop();
+  }
+  return segs;
+}
+
+function sameResolvedPath(
+  resolvedA: string,
+  resolvedB: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform === 'win32') {
+    return resolvedA.toLowerCase() === resolvedB.toLowerCase();
+  }
+  return resolvedA === resolvedB;
+}
+
+/**
+ * 判断两个文件系统路径是否指向同一位置（支持显式指定 `platform` 以准确控制大小写敏感性，
+ * 并在字面路径不同时向上回溯解析符号链接/Junction，兼容目标子目录尚未创建的场景）。
+ */
+export function isSameFilesystemPath(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const resolvedA = path.resolve(a);
+  const resolvedB = path.resolve(b);
+  if (sameResolvedPath(resolvedA, resolvedB, platform)) {
+    return true;
+  }
+  const realA = tryRealpathNearestParent(resolvedA);
+  const realB = tryRealpathNearestParent(resolvedB);
+  if (!realA || !realB) {
+    return false;
+  }
+  return sameResolvedPath(path.resolve(realA), path.resolve(realB), platform);
+}
+
+/**
+ * 若 `targetPath` 严格位于 `rootDir` 内部，返回保留原始大小写的相对子路径；否则返回 `null`。
+ * 使用按段比对避免 Unicode 大小写长度变化引发的切片偏差。
+ */
+function extractRelativeSubpath(
+  rootDir: string,
+  targetPath: string,
+  platform: NodeJS.Platform,
+): string | null {
+  const rootSegs = splitResolvedPathSegments(path.resolve(rootDir));
+  const targetSegs = splitResolvedPathSegments(path.resolve(targetPath));
+  if (targetSegs.length <= rootSegs.length) {
+    return null;
+  }
+  const caseInsensitive = platform === 'win32';
+  for (let i = 0; i < rootSegs.length; i += 1) {
+    const a = caseInsensitive ? rootSegs[i]!.toLowerCase() : rootSegs[i]!;
+    const b = caseInsensitive ? targetSegs[i]!.toLowerCase() : targetSegs[i]!;
+    if (a !== b) {
+      return null;
+    }
+  }
+  const relSegs = targetSegs.slice(rootSegs.length);
+  if (relSegs.length === 0) return null;
+  const rel = relSegs.join(path.sep);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('..' + path.sep)) {
+    return null;
+  }
+  return rel;
+}
+
+/** 向上回溯到最近存在的目录解析符号链接（目标子目录尚未创建时也能解析父级软链）。 */
+function tryRealpathNearestParent(targetPath: string): string | null {
+  let cursor = path.resolve(targetPath);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return null;
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function relativeSubpathInside(
+  rootDir: string,
+  targetPath: string,
+  platform: NodeJS.Platform,
+): string | null {
+  const direct = extractRelativeSubpath(rootDir, targetPath, platform);
+  if (direct) return direct;
+  const realRoot = tryRealpathNearestParent(rootDir);
+  const realTarget = tryRealpathNearestParent(targetPath);
+  if (!realRoot || !realTarget) return null;
+  return extractRelativeSubpath(realRoot, realTarget, platform);
+}
+
+export interface ResolveAcpCliDirConfigOptions {
+  appDataDir?: string;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  geminiDir?: string;
+  /** 未显式传入 `appDataDir` 时是否回退读取 `env.AGY_TAVERN_ACP_APP_DATA_DIR`（默认 `true`）。 */
+  includeEnv?: boolean;
+}
+
+export interface ResolvedAcpCliDirConfig {
+  appDataDir?: string;
+  geminiDir?: string;
+}
+
+/**
+ * 将用户配置或环境变量中的 `appDataDir` 解析为适合传给官方 `agy` CLI 的目录参数组合。
+ *
+ * 官方 `agy` CLI（如 1.5.29）会把 `--app-data-dir` 拼接到 `<geminiDir>` 之下作为子目录名；
+ * 若把 `<geminiDir>/<subpath>` 的完整绝对路径直接传给 `--app-data-dir`，会拼出嵌套套娃目录
+ * （如 `~/.gemini/home/user/.gemini/antigravity-cli`）导致找不到登录凭证。
+ *
+ * 规则：
+ * - 未显式配置 -> `{}`（由 `AcpClient` 自动采用缺省短目录名与平台默认 `--gemini-dir`）；
+ * - 非绝对路径（短名或相对路径）-> 原样返回 `{ appDataDir }`；
+ * - 位于当前活跃 `<geminiDir>` 根目录之下（单级或多级子目录，含软链兜底）-> 折叠为相对子路径；
+ * - 活跃根非 `.gemini`（如 Windows/macOS 默认 `.gemini-tavern`）且绝对路径位于历史 `<home>/.gemini`
+ *   之下 -> 折叠为相对子路径并同时返回 `geminiDir: '.gemini'`，避免与 `--gemini-dir .gemini-tavern` 冲突；
+ * - 位于上述两者之外的外部自定义绝对路径 -> 保持原样透传以兼容既有契约。
+ */
+export function resolveAcpCliDirConfig(
+  options: ResolveAcpCliDirConfigOptions = {},
+): ResolvedAcpCliDirConfig {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const raw =
+    (typeof options.appDataDir === 'string' ? options.appDataDir.trim() : '') ||
+    (options.includeEnv !== false && typeof env.AGY_TAVERN_ACP_APP_DATA_DIR === 'string'
+      ? env.AGY_TAVERN_ACP_APP_DATA_DIR.trim()
+      : '');
+  if (!raw) return {};
+  if (!path.isAbsolute(raw)) return { appDataDir: raw };
+
+  const activeRoot = resolveAcpGeminiRootDir({
+    env,
+    platform,
+    homeDir: options.homeDir,
+    geminiDir: options.geminiDir,
+  }).rootPath;
+  const relActive = relativeSubpathInside(activeRoot, raw, platform);
+  if (relActive) {
+    return { appDataDir: relActive };
+  }
+
+  const legacyRoot = resolveAcpGeminiRootDir({
+    env,
+    platform,
+    homeDir: options.homeDir,
+    geminiDir: LEGACY_ACP_GEMINI_DIR,
+  }).rootPath;
+  if (!isSameFilesystemPath(legacyRoot, activeRoot, platform)) {
+    const relLegacy = relativeSubpathInside(legacyRoot, raw, platform);
+    if (relLegacy) {
+      return { appDataDir: relLegacy, geminiDir: LEGACY_ACP_GEMINI_DIR };
+    }
+  }
+
+  return { appDataDir: raw };
+}
+
 /** 透传给子进程的隔离标记（宿主据此识别子进程来源）。 */
 export const ACP_CHILD_ENV_FLAG = 'AGY_TAVERN_ACP_CHILD';
 

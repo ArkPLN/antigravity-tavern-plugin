@@ -7163,23 +7163,25 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
    * 安全模式仍由协调器承担（逐字节不变）。
    */
   /**
-   * 进入酒馆网页（建立 ACP SSE 连接）时，按 10 分钟冷却静默校验一次官方额度。
+   * 进入酒馆网页（建立 ACP SSE 连接）时，按 15 分钟冷却静默校验一次官方额度。
    *
    * - 零定时器、零阻塞：首帧 `HELLO` 依然 0ms 立即推送磁盘缓存快照；
-   * - 10 分钟内重复刷新网页 / 多标签页同时打开直接命中冷却与单飞锁（零子进程）；
+   * - 15 分钟内重复刷新网页 / 断连重连 / 多标签页同时打开直接命中冷却与单飞锁（零子进程、零远端请求）；
    * - 刷新成功后 `refreshOfficialQuota` 自动 `broadcastStatus()` 无感更新状态栏双环。
    */
   const triggerPageOpenQuotaRefreshIfNeeded = (): void => {
-    if (isAcpDisabledByEnv() || !isAcpBranchActive()) return;
-    if (!canUseLocalAgy() && !getActiveRemoteNodeInfo()) return;
+    if (bridgePaused || isAcpDisabledByEnv() || !isAcpBranchActive()) return;
+    const activeRemote = getActiveRemoteNodeInfo();
+    if (!canUseLocalAgy() && !activeRemote) return;
     const controller = acpController;
     if (!controller) return;
     void controller
       .refreshOfficialQuota({ minIntervalMs: OFFICIAL_QUOTA_AUTO_COOLDOWN_MS })
       .then(async (refreshed) => {
-        recordQuotaRefresh(refreshed);
-        if (!refreshed.cooldown && refreshed.ok && refreshed.refreshed && refreshed.quota?.available) {
-          if (canUseLocalAgy() && !currentAccountLabel()) {
+        if (refreshed.cooldown === true) return;
+        recordQuotaRefresh(refreshed, activeRemote?.id);
+        if (refreshed.ok && refreshed.refreshed && refreshed.quota?.available) {
+          if (!activeRemote && canUseLocalAgy() && !currentAccountLabel()) {
             try {
               const manager = ensureAuthManager();
               if (manager) await manager.refreshAccountEmail({ bypassCooldown: true });

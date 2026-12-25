@@ -84,8 +84,8 @@ import type {
 export const MAX_LEDGER_RECORDS = 500;
 /** 官方额度手动查询的最小冷却时间（毫秒，30 秒）。 */
 export const OFFICIAL_QUOTA_COOLDOWN_MS = 30_000;
-/** 进入网页时自动静默刷新官方额度的冷却时间（毫秒，10 分钟）。 */
-export const OFFICIAL_QUOTA_AUTO_COOLDOWN_MS = 10 * 60 * 1000;
+/** 进入网页时自动静默刷新官方额度的冷却时间（毫秒，15 分钟）。 */
+export const OFFICIAL_QUOTA_AUTO_COOLDOWN_MS = 15 * 60 * 1000;
 /** 官方额度 CLI 的默认超时（毫秒）。 */
 export const OFFICIAL_QUOTA_TIMEOUT_MS = 30_000;
 /** 账本持久化文件名（位于 `<dataDir>` 下）。 */

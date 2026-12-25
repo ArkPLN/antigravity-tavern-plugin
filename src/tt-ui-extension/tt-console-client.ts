@@ -162,6 +162,7 @@ export interface TtConsoleHostBridge {
   testNode(nodeId: string): Promise<NodeTestResult | null>;
   freshSession(chatKey?: string, model?: string): Promise<{ ok: boolean; sessionId?: string; message?: string }>;
   onAccountOrQuotaUpdated?(patch: ReturnType<typeof mergeTtAccount>): void;
+  onQuotaRefreshAttempt?(nodeId: string): void;
   onPreferencesApplied?(prefs: AcpPreferencesResponse): void;
   onUsageMutated?(): void;
 }
@@ -299,10 +300,16 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
   }
 
   let mutationSeq = 0, statusSeq = 0, quotaSeq = 0;
+  let quotaInFlight: {
+    auth: TtConsoleActiveAuth;
+    epoch: number | undefined;
+    promise: Promise<AcpQuotaRefreshResponse>;
+  } | null = null;
   function beginAccountRequest(a: TtConsoleActiveAuth) {
     const seq = ++mutationSeq;
     statusSeq++;
     quotaSeq++;
+    quotaInFlight = null;
     // A concurrent read may discover a different account, but cannot cancel a write.
     return () => seq === mutationSeq && isCurrent(a);
   }
@@ -312,6 +319,7 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
     if (merged.reset || mutation) {
       statusSeq++;
       quotaSeq++;
+      quotaInFlight = null;
     } else if (merged.authenticated || (merged.quota?.available && !merged.quota.error)) {
       // Fresh positive auth/quota evidence supersedes any older in-flight auth status probe.
       statusSeq++;
@@ -1355,27 +1363,44 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
           quota: { ...EMPTY_QUOTA, error: '当前未连接可用节点。' },
         };
       }
-      const seq = ++quotaSeq;
       const epoch = host.getAccountEpoch?.();
-      const stale = { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA };
-      try {
-        const res = await activeAuth.client.refreshQuota(host.getSignal());
-        if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
-        if (!res.ok) return { ...res, activeNodeId: activeAuth.nodeId };
-        const merged = applyEvidence(res);
-        return { ...merged, activeNodeId: activeAuth.nodeId };
-      } catch (error) {
-        if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
-        return {
-          ok: false,
-          refreshed: false,
-          cooldown: false,
-          quota: {
-            ...EMPTY_QUOTA,
-            error: describeClientError(error, '刷新官方额度失败。'),
-          },
-        };
+      if (
+        quotaInFlight &&
+        quotaInFlight.auth === activeAuth &&
+        quotaInFlight.epoch === epoch
+      ) {
+        return quotaInFlight.promise;
       }
+      host.onQuotaRefreshAttempt?.(activeAuth.nodeId);
+      const seq = ++quotaSeq;
+      const stale = { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA };
+      const task = (async (): Promise<AcpQuotaRefreshResponse> => {
+        try {
+          const res = await activeAuth.client.refreshQuota(host.getSignal());
+          if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
+          if (!res.ok) return { ...res, activeNodeId: activeAuth.nodeId };
+          const merged = applyEvidence(res);
+          return { ...merged, activeNodeId: activeAuth.nodeId };
+        } catch (error) {
+          if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
+          return {
+            ok: false,
+            refreshed: false,
+            cooldown: false,
+            quota: {
+              ...EMPTY_QUOTA,
+              error: describeClientError(error, '刷新官方额度失败。'),
+            },
+          };
+        }
+      })();
+      const entry = { auth: activeAuth, epoch, promise: task };
+      quotaInFlight = entry;
+      const settle = () => {
+        if (quotaInFlight === entry) quotaInFlight = null;
+      };
+      task.then(settle, settle);
+      return task;
     },
 
     /* ---------------------------------------------------------------- *
