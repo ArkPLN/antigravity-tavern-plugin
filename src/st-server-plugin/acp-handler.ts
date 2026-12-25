@@ -39,8 +39,10 @@ import { sanitizePromptSourceHints } from '../shared/protocol.js';
 import { LOCAL_NODE_ID } from '../shared/remote-node-protocol.js';
 import {
   ACP_AGENTS_MD_FILE_NAME,
+  AcpProtocolError,
   DEFAULT_ACP_MODEL_ID,
   clearTailDispatch,
+  detectInlineUpstreamErrorCode,
   normalizeAcpContextUsage,
   syncWorkspaceAgentsMd,
   writeTailDispatch,
@@ -1828,6 +1830,9 @@ export class AcpChatEngine {
    */
   private readonly autoCleanLockByChat = new Set<string>();
 
+  /** 预约在下一轮前自动重建干净会话的原因（如 `zero_thought_guard` 或 `inline_upstream_error:...`）。 */
+  private readonly pendingAutoResetByChat = new Map<string, string>();
+
   /**
    * `chatKey` -> 距上一次保活刷新的增量轮数。
    *
@@ -3131,6 +3136,7 @@ export class AcpChatEngine {
       // 账本回填上一档会话的旧 lastTurnAt，直到下一轮新对话真正完成。
       this.freshlyClearedChats.add(sk);
       this.autoCleanLockByChat.delete(sk);
+      this.pendingAutoResetByChat.delete(sk);
       // Manual fresh session 作废该 chatKey 的「⚡ 立刻保活」预约：旧上下文的
       // 预约绝不允许挂到刚建好的干净会话上（与 incrementalTurnsSinceKeepAlive
       // 的清理口径完全一致）。
@@ -3323,11 +3329,21 @@ export class AcpChatEngine {
     let preTurnReset = false;
     /** 本轮是否由 `autoCleanOnDirty` 自动换新触发（决定冷却锁在本轮结束后是否保留）。 */
     let autoCleanedThisTurn = false;
+    const pendingResetReason =
+      sessionPolicy === 'stateless'
+        ? null
+        : (this.pendingAutoResetByChat.get(scopedChatKey) ??
+          this.detectPersistedZeroThoughtReset(
+            this.manager,
+            chatKey,
+            effectiveModel || this.safeSelectedModel(),
+          ));
     if (sessionPolicy === 'stateless') {
       // 每轮无状态：回收上一轮临时会话 → 清空 Diff 基线 → 下一轮 ensureSession
       // 必然 `session/new` 并发完整 messages（保留真流式正文 / 思维链 / 打断）。
       await this.resetSessionBeforeTurn(chatKey, modelForRequest);
       this.autoCleanLockByChat.delete(scopedChatKey);
+      this.pendingAutoResetByChat.delete(scopedChatKey);
       preTurnReset = true;
       this.recordDiagnostic({
         level: 'info',
@@ -3336,6 +3352,24 @@ export class AcpChatEngine {
         meta: {
           model: effectiveModel || this.safeSelectedModel(),
           ...(isSwipeTurn ? { swipe: true } : {}),
+        },
+      });
+    } else if (pendingResetReason) {
+      this.pendingAutoResetByChat.delete(scopedChatKey);
+      await this.resetSessionBeforeTurn(chatKey, modelForRequest);
+      this.autoCleanLockByChat.delete(scopedChatKey);
+      preTurnReset = true;
+      this.recordDiagnostic({
+        level: 'info',
+        category: 'session',
+        summary:
+          pendingResetReason === 'zero_thought_guard' ||
+          pendingResetReason === 'zero_thought_guard_persisted'
+            ? '防 429 保护：上轮推理模型原生思维链为 0，本轮已自动重建干净 ACP 会话'
+            : '上轮命中上游内联告警，本轮已自动重建干净 ACP 会话',
+        meta: {
+          model: effectiveModel || this.safeSelectedModel(),
+          reason: pendingResetReason,
         },
       });
     } else if (this.diffStates.has(scopedChatKey)) {
@@ -4127,6 +4161,43 @@ export class AcpChatEngine {
           return { ok: true, streamed: true, chatKey, textLength: 0 };
         }
 
+        const inlineErrorCode = detectInlineUpstreamErrorCode(result);
+        if (inlineErrorCode) {
+          const inlineErr = new AcpProtocolError(
+            '上游内联告警（' + inlineErrorCode + '）',
+            'ACP_INLINE_UPSTREAM_ERROR',
+            { upstreamCode: inlineErrorCode },
+          );
+          const classified = this.recordAndClassifyError(
+            inlineErr,
+            modelId,
+            { sessionId: ensuredSessionId, streamed: true, inlineWarning: true },
+            true,
+          );
+          if (classified.errorType === 'acp_auth_required') {
+            this.notifyAuthInvalidated();
+          }
+          this.pendingAutoResetByChat.set(scopedChatKey, 'inline_upstream_error:' + inlineErrorCode);
+          recordDebugTurnEnd({
+            stopReason: 'error',
+            generatedText: '',
+            errorCode: classified.errorCode,
+          });
+          if (!clientClosed() && !res.writableEnded && res.destroyed !== true) {
+            const stopChunk: Record<string, unknown> = {
+              id,
+              object: 'chat.completion.chunk',
+              created,
+              model: modelId,
+              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            };
+            this.writeSseChunk(res, 'data: ' + JSON.stringify(stopChunk) + '\n\n');
+            this.writeSseChunk(res, 'data: [DONE]\n\n');
+            res.end();
+          }
+          return { ok: true, streamed: true, chatKey, textLength: 0 };
+        }
+
         this.recordPromptTrace(promptTrace, result, ensuredSessionId, turnNodeId);
         this.clearAgyCliUpdateRequired(pinnedTurn?.nodeId);
         if (clientClosed()) {
@@ -4149,6 +4220,7 @@ export class AcpChatEngine {
         res.end();
 
         finishTurn(result);
+        this.observeZeroThoughtGuard(scopedChatKey, modelId, result);
         const elapsedMs = measureElapsed();
         this.appendUsageLedger({
           nodeId: turnNodeId,
@@ -4218,10 +4290,44 @@ export class AcpChatEngine {
         this.handleCancelledResult({ res, diff, result, chatKey, streamed: false });
         return { ok: true, streamed: false, chatKey, textLength: 0 };
       }
+      const inlineErrorCode = detectInlineUpstreamErrorCode(result);
+      if (inlineErrorCode) {
+        const inlineErr = new AcpProtocolError(
+          '上游内联告警（' + inlineErrorCode + '）',
+          'ACP_INLINE_UPSTREAM_ERROR',
+          { upstreamCode: inlineErrorCode },
+        );
+        const classified = this.recordAndClassifyError(
+          inlineErr,
+          modelId,
+          { sessionId: ensuredSessionId, streamed: false, inlineWarning: true },
+          true,
+        );
+        if (classified.errorType === 'acp_auth_required') {
+          this.notifyAuthInvalidated();
+        }
+        this.pendingAutoResetByChat.set(scopedChatKey, 'inline_upstream_error:' + inlineErrorCode);
+        recordDebugTurnEnd({
+          stopReason: 'error',
+          generatedText: '',
+          errorCode: classified.errorCode,
+        });
+        if (!clientClosed() && !res.writableEnded && res.destroyed !== true) {
+          this.writeError(
+            res,
+            classified.httpStatus,
+            classified.errorType,
+            classified.userMessage,
+            classified.errorCode,
+          );
+        }
+        return { ok: true, streamed: false, chatKey, textLength: 0 };
+      }
       this.recordPromptTrace(promptTrace, result, ensuredSessionId, turnNodeId);
       this.clearAgyCliUpdateRequired(pinnedTurn?.nodeId);
       if (clientClosed()) return { ok: true, streamed: false, chatKey, textLength: 0 };
       finishTurn(result);
+      this.observeZeroThoughtGuard(scopedChatKey, modelId, result);
       const elapsedMs = measureElapsed();
       this.appendUsageLedger({
         nodeId: turnNodeId,
@@ -5961,6 +6067,64 @@ export class AcpChatEngine {
       this.onAuthInvalidated?.();
     } catch {
       // 上层联动失败绝不影响错误返回本身。
+    }
+  }
+
+  /**
+   * 推理模型零思维链自动防护：当本轮 Gemini 4 推理档位产出正文但原生思维链为 0 时，
+   * 预约下轮自动重建干净 ACP 会话，避免继续复用该轨迹导致上游连续 429。
+   */
+  private isReasoningModelExpectingThought(modelId: string): boolean {
+    const id = String(modelId ?? '').trim().toLowerCase();
+    return /^gemini-4-/.test(id) && !/-low$/.test(id);
+  }
+
+  private detectPersistedZeroThoughtReset(
+    target: AcpManagerLike,
+    chatKey: string,
+    fallbackModelId: string,
+  ): string | null {
+    try {
+      const session = target.getStatus(chatKey)?.session;
+      if (!session?.sessionId || !session.lastUsage) return null;
+      const sessionModel = String(session.modelId ?? fallbackModelId ?? '').trim();
+      if (!this.isReasoningModelExpectingThought(sessionModel)) return null;
+      const thoughtTokens = Number(session.lastUsage.thoughtTokens ?? 0);
+      const outputTokens = Number(session.lastUsage.outputTokens ?? 0);
+      if (thoughtTokens === 0 && outputTokens > 0) {
+        return 'zero_thought_guard_persisted';
+      }
+    } catch {
+      // 只读探测失败绝不影响主流程。
+    }
+    return null;
+  }
+
+  private observeZeroThoughtGuard(
+    scopedChatKey: string,
+    modelId: string,
+    result: AcpPromptResult,
+  ): void {
+    const expectsThought = this.isReasoningModelExpectingThought(modelId);
+    const thoughtTokens = Number(result.usage?.thoughtTokens ?? 0);
+    const outputTokens = Number(result.usage?.outputTokens ?? 0);
+    const hasThoughtText = (result.thought ?? '').trim().length > 0;
+    if (
+      expectsThought &&
+      !hasThoughtText &&
+      thoughtTokens === 0 &&
+      (outputTokens > 0 || (result.text ?? '').trim().length >= 80)
+    ) {
+      this.pendingAutoResetByChat.set(scopedChatKey, 'zero_thought_guard');
+      this.recordDiagnostic({
+        level: 'warn',
+        category: 'session',
+        summary:
+          '本轮推理模型原生思维链为 0（可能由预设压制 <think> 引起），已预约下轮自动换新会话以防上游 429',
+        meta: { model: modelId, outputTokens },
+      });
+    } else {
+      this.pendingAutoResetByChat.delete(scopedChatKey);
     }
   }
 

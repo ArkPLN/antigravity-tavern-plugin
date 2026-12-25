@@ -27,6 +27,7 @@ export {
   LEGACY_ACP_GEMINI_DIR,
   THIRD_PARTY_NOTICE_MARKER,
   buildPermissionDenial,
+  detectInlineUpstreamErrorCode,
   extractSanitizedUpstreamCode,
   hasAgyAuthFile,
   isThirdPartySystemNoticeChunk,

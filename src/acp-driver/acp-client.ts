@@ -1632,3 +1632,43 @@ function describeErrorCode(error: unknown): string {
 function hasOwn(target: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(target, key);
 }
+
+const INLINE_UPSTREAM_WARNING_RE =
+  /^⚠\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*(\d{3})\)\s*:/;
+
+/**
+ * 检测官方 `agy` 在内部重试耗尽后，通过普通 `agent_message_chunk` +
+ * `stopReason: 'end_turn'` 伪装返回的上游错误告警（例如
+ * `⚠ RESOURCE_EXHAUSTED (code 429): ...`）。
+ *
+ * 严格收口，避免误伤正常正文：仅当无有效 token 用量、无思维链且整段文本
+ * 极短并以官方 `⚠ <REASON> (code <HTTP>):` 开头时才命中。
+ */
+export function detectInlineUpstreamErrorCode(result: {
+  text?: string;
+  thought?: string;
+  stopReason?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    totalTokens?: number;
+  };
+}): string | null {
+  const stopReason = String(result?.stopReason ?? '').trim();
+  if (stopReason === 'cancelled') return null;
+  const usage = result?.usage;
+  const hasUsageTokens =
+    Boolean(usage) &&
+    ((usage?.outputTokens ?? 0) > 0 ||
+      (usage?.inputTokens ?? 0) > 0 ||
+      (usage?.totalTokens ?? 0) > 0);
+  if (hasUsageTokens) return null;
+  if ((result?.thought ?? '').trim().length > 0) return null;
+  const trimmed = (result?.text ?? '').trim();
+  if (!trimmed || trimmed.length > 400) return null;
+  const match = INLINE_UPSTREAM_WARNING_RE.exec(trimmed);
+  if (!match) return null;
+  const sanitized = extractSanitizedUpstreamCode({ message: trimmed });
+  if (sanitized) return sanitized;
+  return `${match[2]} ${match[1]}`;
+}
