@@ -1032,6 +1032,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       selectedModel: status.selectedModel,
       busy: status.busy,
       acpAvailable: probe.acpAvailable,
+      lastTurnError: runtimeRef.controller.getLastTurnError(),
     });
   };
 
@@ -1179,7 +1180,11 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       tickets.set(result.ticketToken, { clientId: runtimeRef.clientId, expiresAt: result.ticket.expiresAt });
       runtimeRef.pendingTickets++;
     }
-    sendTtJson(res, 200, result);
+    sendTtJson(res, 200, {
+      ...result,
+      runtimeGeneration: runtimeRef.runtimeGeneration,
+      turnErrorSeq: runtimeRef.controller.getLastTurnErrorSeq(),
+    });
   };
 
   const handleUiFreshSession = async (
