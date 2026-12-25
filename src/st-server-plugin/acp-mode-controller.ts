@@ -22,6 +22,7 @@ import {
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
   cleanupStaleTailDispatches,
   ensureAcpNarrativeWorkspace,
+  resolveAcpCliDirConfig,
   syncWorkspaceAgentsMd,
   type NarrativeToolGuardrailMode,
 } from '../acp-driver/index.js';
@@ -875,6 +876,16 @@ export class AcpModeController {
   private modelSwitchSequence = 0;
   /** 当前活跃远端节点的最近一次按需官方额度快照（切节点时立即清空，绝不跨节点混用）。 */
   private remoteQuotaSnapshot: OfficialQuotaSnapshot | null = null;
+  /** 当前活跃远端节点最近一次发起官方额度刷新的本机时间戳（毫秒，含失败，切节点/登出时清零）。 */
+  private remoteQuotaLastAttemptAt = 0;
+  /** 当前活跃远端节点最近一次成功刷新官方额度的本机时间戳（毫秒，绝不混用远端时钟）。 */
+  private remoteQuotaLastSuccessAt = 0;
+  /** 当前活跃远端节点飞行中的额度刷新 Promise（同节点同代际并发单飞去重）。 */
+  private remoteQuotaInFlight: {
+    sequence: number;
+    targetId: string;
+    promise: Promise<AcpQuotaRefreshResponse>;
+  } | null = null;
   private readonly resolveBridgeSecretId: () => string;
   /** 对外暴露的 `/v1` 端口提供者（缺省恒 `0` = 沿用 ST 端口）。 */
   private readonly resolveV1Port: (fallbackPort: number) => number;
@@ -1198,6 +1209,9 @@ export class AcpModeController {
   clearActiveRemoteQuotaCache(): void {
     this.modelSwitchSequence += 1;
     this.remoteQuotaSnapshot = null;
+    this.remoteQuotaLastAttemptAt = 0;
+    this.remoteQuotaLastSuccessAt = 0;
+    this.remoteQuotaInFlight = null;
   }
 
   clearAccountRuntimeState(nodeId?: string): void {
@@ -1335,43 +1349,104 @@ export class AcpModeController {
       const sequence = this.modelSwitchSequence;
       const targetId = this.nodeRouter.getActiveNodeId();
       const stillActive = () => sequence === this.modelSwitchSequence && this.nodeRouter?.getActiveNodeId() === targetId;
-      try {
-        const remoteResult = await this.nodeRouter.refreshActiveRemoteQuota();
-        const result = normalizeRemoteQuotaRefresh(remoteResult);
-        if (stillActive()) {
-          this.remoteQuotaSnapshot = result.quota;
-          if (result.ok && result.refreshed) this.broadcastStatus();
-          if (result.ok && !result.cooldown && result.quota?.available === true &&
-              this.nodeRouter.getStatus().availableModels.length === 0) {
-            const router = this.nodeRouter;
-            void router.getAvailableModels(false).then(models => {
-              if (!this.disposed && stillActive() && models.length > 0) {
-                this.broadcastModelsUpdated(models.map(m => ({ id: m.modelId, label: m.name })), Date.now());
-              }
-            }).catch(() => {});
+
+      // 同节点同代际并发请求复用同一个飞行中 Promise，避免多页签 / 重连并发重复打远端。
+      if (
+        this.remoteQuotaInFlight &&
+        this.remoteQuotaInFlight.sequence === sequence &&
+        this.remoteQuotaInFlight.targetId === targetId
+      ) {
+        return this.remoteQuotaInFlight.promise;
+      }
+
+      // 自动刷新冷却校验：严格仅使用 ST 本机时钟，绝不混用远端节点的 fetchedAt
+      // （远端时钟略快于宿主机时会导致 elapsed < 0 进而绕过 15 分钟冷却）。
+      if (options?.bypassCooldown !== true) {
+        const customMinInterval =
+          typeof options?.minIntervalMs === 'number' &&
+          Number.isFinite(options.minIntervalMs) &&
+          options.minIntervalMs > 0
+            ? options.minIntervalMs
+            : null;
+        if (customMinInterval !== null) {
+          const lastBaseline = Math.max(
+            this.remoteQuotaLastAttemptAt,
+            this.remoteQuotaLastSuccessAt,
+          );
+          if (lastBaseline > 0) {
+            const elapsed = Date.now() - lastBaseline;
+            if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < customMinInterval) {
+              return {
+                ok: true,
+                refreshed: false,
+                cooldown: true,
+                quota: this.getActiveOfficialQuotaSnapshot(),
+                accountLabel: this.getActiveRemoteAccountLabel(),
+              };
+            }
           }
         }
-        return {
-          ...result,
-          accountLabel: this.getActiveRemoteAccountLabel(),
-        };
-      } catch (error) {
-        const code = describeControllerErrorCode(error);
-        const failedQuota: OfficialQuotaSnapshot = {
-          available: false,
-          pools: [],
-          fetchedAt: Date.now(),
-          cooldownRemainingSec: 0,
-          error: code,
-        };
-        if (stillActive()) this.remoteQuotaSnapshot = failedQuota;
-        return {
-          ok: false,
-          refreshed: false,
-          cooldown: false,
-          quota: failedQuota,
-        };
       }
+
+      // 发起远端查询前即记录尝试时间：无论成败都进入自动刷新冷却，杜绝离线/异常重连死循环。
+      this.remoteQuotaLastAttemptAt = Date.now();
+      const router = this.nodeRouter;
+      const task = (async (): Promise<AcpQuotaRefreshResponse> => {
+        try {
+          const remoteResult = await router.refreshActiveRemoteQuota();
+          const result = normalizeRemoteQuotaRefresh(remoteResult);
+          if (stillActive()) {
+            this.remoteQuotaSnapshot = result.quota;
+            if (result.ok && result.refreshed) {
+              this.remoteQuotaLastSuccessAt = Date.now();
+              this.broadcastStatus();
+            }
+            if (result.ok && !result.cooldown && result.quota?.available === true &&
+                router.getStatus().availableModels.length === 0) {
+              void router.getAvailableModels(false).then(models => {
+                if (!this.disposed && stillActive() && models.length > 0) {
+                  this.broadcastModelsUpdated(models.map(m => ({ id: m.modelId, label: m.name })), Date.now());
+                }
+              }).catch(() => {});
+            }
+          }
+          return {
+            ...result,
+            accountLabel: this.getActiveRemoteAccountLabel(),
+          };
+        } catch (error) {
+          const code = describeControllerErrorCode(error);
+          const previous = stillActive() ? this.remoteQuotaSnapshot : null;
+          const failedQuota: OfficialQuotaSnapshot = {
+            available: previous?.available === true,
+            pools: previous?.pools
+              ? previous.pools.map((pool) => ({
+                  pool: pool.pool,
+                  fiveHour: pool.fiveHour ? { ...pool.fiveHour } : null,
+                  weekly: pool.weekly ? { ...pool.weekly } : null,
+                }))
+              : [],
+            fetchedAt: previous?.fetchedAt ?? null,
+            cooldownRemainingSec: 0,
+            error: code,
+          };
+          if (stillActive()) this.remoteQuotaSnapshot = failedQuota;
+          return {
+            ok: false,
+            refreshed: false,
+            cooldown: false,
+            quota: failedQuota,
+          };
+        }
+      })();
+
+      const entry = { sequence, targetId, promise: task };
+      this.remoteQuotaInFlight = entry;
+      const settle = (): void => {
+        if (this.remoteQuotaInFlight === entry) this.remoteQuotaInFlight = null;
+      };
+      task.then(settle, settle);
+      return task;
     }
     const result = await this.usageLedger.refreshOfficialQuota(options);
     if (result.refreshed) {
@@ -3655,10 +3730,17 @@ export function createAcpModeController(
   const dir = String(pluginDataDir ?? '').trim();
   if (!dir) throw new TypeError('createAcpModeController 需要合法的 pluginDataDir');
   const acpConfig = readAcpRuntimeConfig(dir);
-  // `AcpSessionManager` 只读 `clientOptions.{appDataDir, command, args}`：
+  // `AcpSessionManager` 只读 `clientOptions.{appDataDir, geminiDir, command, args}`：
   // 绝不能把三项平铺在顶层（那样参数会被静默丢弃，子进程仍走默认命令）。
   const acpClientOptions: Record<string, unknown> = {};
-  if (acpConfig.acpAppDataDir) acpClientOptions.appDataDir = acpConfig.acpAppDataDir;
+  if (acpConfig.acpAppDataDir) {
+    const cliDir = resolveAcpCliDirConfig({
+      appDataDir: acpConfig.acpAppDataDir,
+      includeEnv: false,
+    });
+    if (cliDir.appDataDir) acpClientOptions.appDataDir = cliDir.appDataDir;
+    if (cliDir.geminiDir) acpClientOptions.geminiDir = cliDir.geminiDir;
+  }
   if (acpConfig.acpCommand) acpClientOptions.command = acpConfig.acpCommand;
   if (acpConfig.acpArgs) acpClientOptions.args = acpConfig.acpArgs;
 

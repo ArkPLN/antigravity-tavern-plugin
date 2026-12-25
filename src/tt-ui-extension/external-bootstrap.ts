@@ -149,6 +149,9 @@ const ONLINE_HEALTH_POLL_LOOPBACK_MS = 1_000;
 const FOCUS_LOOPBACK_PROBE_COOLDOWN_MS = 500;
 const HOST_ONLINE_RECOVERY_COOLDOWN_MS = 3_000;
 const HOST_ONLINE_RECOVERY_RETRY_DELAY_MS = 2_000;
+export const TT_QUOTA_AUTO_COOLDOWN_MS = 15 * 60 * 1000;
+export const QUOTA_AUTO_COOLDOWN_STORAGE_KEY = 'agy-tavern-bridge-tt:quota-auto-cooldown';
+const QUOTA_AUTO_COOLDOWN_MAX_NODES = 64;
 const ROUTE_INPUT_DEBOUNCE_IDS = new Set([
   'custom_api_url_text', 'custom_model_id', 'openai_custom_api_format', 'custom_api_format',
 ]);
@@ -384,6 +387,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   let unknownAuthRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let unknownAuthRetries = 0;
   let quotaRefreshing = false, quotaSeq = 0;
+  const quotaAutoAttemptByNode = new Map<string, number>();
+  let quotaAutoAttemptLoaded = false;
   let restoreConsoleTabOnInspectorClose: ConsoleTab | null = null;
 
   const toolPromptSyncState = createToolPromptMacroSyncState();
@@ -602,8 +607,94 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     clearUnknownAuthRetryTimer();
   }
 
+  function ensureQuotaAutoAttemptsLoaded(): void {
+    if (quotaAutoAttemptLoaded) return;
+    quotaAutoAttemptLoaded = true;
+    try {
+      const raw = storage?.getItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { v?: unknown; nodes?: Record<string, unknown> } | null;
+      if (!parsed || parsed.v !== 1 || !parsed.nodes || typeof parsed.nodes !== 'object' || Array.isArray(parsed.nodes)) {
+        return;
+      }
+      for (const [nodeId, value] of Object.entries(parsed.nodes)) {
+        if (typeof nodeId === 'string' && nodeId.trim() && typeof value === 'number' && Number.isFinite(value) && value > 0) {
+          quotaAutoAttemptByNode.set(nodeId, Math.trunc(value));
+        }
+      }
+    } catch {
+      // Malformed or unavailable storage must never break runtime.
+    }
+  }
+
+  function persistQuotaAutoAttempts(): void {
+    if (!storage) return;
+    try {
+      const ts = now();
+      const entries: [string, number][] = [];
+      for (const [nodeId, at] of quotaAutoAttemptByNode.entries()) {
+        if (!Number.isFinite(at) || at <= 0) {
+          quotaAutoAttemptByNode.delete(nodeId);
+          continue;
+        }
+        const elapsed = ts - at;
+        if (Number.isFinite(elapsed) && elapsed >= TT_QUOTA_AUTO_COOLDOWN_MS) {
+          quotaAutoAttemptByNode.delete(nodeId);
+          continue;
+        }
+        entries.push([nodeId, at]);
+      }
+      if (entries.length === 0) {
+        storage.removeItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
+        return;
+      }
+      entries.sort((a, b) => b[1] - a[1]);
+      const kept = entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES);
+      const nodes: Record<string, number> = {};
+      for (const [nodeId, at] of kept) nodes[nodeId] = at;
+      storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
+    } catch {
+      // Storage quota / privacy mode errors are non-fatal.
+    }
+  }
+
+  function readQuotaAutoAttemptAt(nodeId: string): number {
+    if (!nodeId) return 0;
+    ensureQuotaAutoAttemptsLoaded();
+    return quotaAutoAttemptByNode.get(nodeId) ?? 0;
+  }
+
+  function recordQuotaAutoAttempt(nodeId: string, ts: number = now()): void {
+    if (!nodeId || !Number.isFinite(ts) || ts <= 0) return;
+    ensureQuotaAutoAttemptsLoaded();
+    quotaAutoAttemptByNode.set(nodeId, Math.trunc(ts));
+    persistQuotaAutoAttempts();
+  }
+
+  function clearQuotaAutoCooldown(nodeId: string): void {
+    if (!nodeId) return;
+    ensureQuotaAutoAttemptsLoaded();
+    if (!quotaAutoAttemptByNode.delete(nodeId)) return;
+    persistQuotaAutoAttempts();
+  }
+
+  /**
+   * 仅基于 TT 本机时钟 `now()` 判断自动额度刷新是否处于 15 分钟冷却期内，
+   * 绝不混用远端节点返回的 `fetchedAt`（防止跨主机时钟偏移绕过冷却）。
+   */
+  function isQuotaAutoRefreshInCooldown(nodeId: string): boolean {
+    const lastAttemptAt = readQuotaAutoAttemptAt(nodeId);
+    if (lastAttemptAt <= 0) return false;
+    const elapsed = now() - lastAttemptAt;
+    return Number.isFinite(elapsed) && elapsed >= 0 && elapsed < TT_QUOTA_AUTO_COOLDOWN_MS;
+  }
+
   function applyAccount(patch: ReturnType<typeof mergeTtAccount>) {
     if (patch.reset) {
+      if (!patch.quota?.available || Boolean(patch.quota.error)) {
+        const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
+        if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
+      }
       advanceAccountEpoch();
       if (!patch.authenticated && patch.authState === 'unauthenticated') {
         modelSeq++;
@@ -2436,6 +2527,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       consoleModal?.invalidatePromptLayers();
       delete view.nodeTests[nodeId];
       delete view.nodeTestPending[nodeId];
+      clearQuotaAutoCooldown(nodeId);
       usageSync.cancelDelayedRetry(nodeId);
       if (!result.activeNodeId) {
         clearRuntimeAuth();
@@ -2707,7 +2799,16 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     ) {
       return;
     }
-    if (!force && cachedQuota?.available && !cachedQuota.error) return;
+    if (!force) {
+      if (isQuotaAutoRefreshInCooldown(a.nodeId)) return;
+      // 若首次连接时 `/tt/ui/status` 已直接带回有效额度快照且尚无本机记录，复用并启动 15 分钟冷却。
+      if (readQuotaAutoAttemptAt(a.nodeId) === 0 && cachedQuota?.available && !cachedQuota.error) {
+        recordQuotaAutoAttempt(a.nodeId);
+        return;
+      }
+    }
+    // 发起前即以 TT 本机时钟记录尝试时间：无论成败都进入 15 分钟自动冷却，杜绝断连重连死循环。
+    recordQuotaAutoAttempt(a.nodeId);
     const request = ++quotaSeq;
     quotaRefreshing = true;
     statusBar.setQuotaState(cachedQuota, { loading: true, selectedModel: view.selectedModel });
@@ -2796,6 +2897,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       view.loading = false;
       view.busy = false;
       view.health = undefined;
+      clearQuotaAutoCooldown(currentAuth.nodeId);
       resetNodeRuntimeCaches();
       invalidateTurnGate();
     },
@@ -2865,6 +2967,9 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       onAccountOrQuotaUpdated: (patch) => {
         applyAccount(patch);
         render();
+      },
+      onQuotaRefreshAttempt: (nodeId) => {
+        recordQuotaAutoAttempt(nodeId);
       },
       onPreferencesApplied: () => {
         render();

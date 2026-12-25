@@ -392,7 +392,7 @@ export function explainAcpErrorCode(rawCode: string): string {
     upper.includes('QUOTA_EXHAUSTED') ||
     upper.includes('RATE_LIMIT')
   ) {
-    return '官方模型 5 小时或每周剩余额度可能已耗尽，或短时间内触发上游限流；建议打开「用量统计」核对剩余额度、切换其他模型池或更换账号。';
+    return '官方模型 5 小时或每周剩余额度可能已耗尽，或短时间内触发上游限流；若在状态栏或「用量统计」确认仍有剩余额度，也可能是当前提示词、预设或设定中的特定内容触发了上游安全外审或风控路由导致返回 429，建议排查最近新增的内容，或切换其他模型池/账号重试。';
   }
   if (isAuthInvalidCode(upper)) {
     return '官方账号登录态已过期或已失效（上游返回 401 / UNAUTHENTICATED）；建议前往「控制中心」点击「网页登录」重新登录。';

@@ -16,6 +16,7 @@ import {
   HEADLESS_CLI_APP_DATA_DIR,
   LEGACY_ACP_GEMINI_DIR,
   hasAgyAuthFile,
+  isSameFilesystemPath,
   AcpClient,
   AcpProtocolError,
   DEFAULT_ACP_MODEL_ID,
@@ -28,7 +29,9 @@ import {
   normalizeAcpChatKey,
   normalizeAcpModelId,
   normalizeAcpSessionId,
+  resolveAcpCliDirConfig,
   resolveAcpGeminiRootDir,
+  resolveDefaultAcpAppDataDirName,
 } from '../acp-driver/index.js';
 import type {
   AcpLogger,
@@ -114,6 +117,27 @@ export const MAX_SESSION_OWNERS = 2048;
 
 const TURN_CANCEL_PATH_RE = /^\/node\/v1\/turns\/([^/]+)\/cancel$/;
 const TRANSCRIPT_PATH_RE = /^\/node\/v1\/transcript\/([^/]+)$/;
+
+export interface ResolveRemoteCliAppDataDirOptions {
+  appDataDir?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  geminiDir?: string;
+}
+
+/**
+ * Resolve the `--app-data-dir` CLI flag value forwarded to `agy acp` / `agy -p "/usage"`.
+ *
+ * Delegates to the shared driver resolver {@link resolveAcpCliDirConfig} so active-root
+ * subdirectories, legacy `.gemini` paths, multi-level subpaths, and symlinked homes all collapse
+ * consistently without creating nested directories.
+ */
+export function resolveRemoteCliAppDataDir(
+  options: ResolveRemoteCliAppDataDirOptions = {},
+): string | undefined {
+  return resolveAcpCliDirConfig(options).appDataDir;
+}
 
 export interface RemoteNodeServerOptions {
   host?: string;
@@ -543,13 +567,17 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const resolveRemoteAppDataDir = () => path.resolve(resolveAcpAppDataDir({
     acpAppDataDir: configuredAppDataDir,
   }));
-  const officialDir = path.resolve(
-    resolveAcpGeminiRootDir({ geminiDir: LEGACY_ACP_GEMINI_DIR }).rootPath, HEADLESS_CLI_APP_DATA_DIR,
+  const resolveRemoteCliConfig = () => resolveAcpCliDirConfig({
+    appDataDir: configuredAppDataDir,
+  });
+  const resolveRemoteCliDir = () => resolveRemoteCliConfig().appDataDir;
+  const isOfficialDir = (dir: string) => isSameFilesystemPath(
+    dir,
+    path.join(
+      resolveAcpGeminiRootDir({ geminiDir: LEGACY_ACP_GEMINI_DIR }).rootPath,
+      HEADLESS_CLI_APP_DATA_DIR,
+    ),
   );
-  const isOfficialDir = (dir: string) =>
-    process.platform === 'win32'
-      ? path.resolve(dir).toLowerCase() === officialDir.toLowerCase()
-      : path.relative(officialDir, path.resolve(dir)) === '';
   // Windows / macOS default `.gemini-tavern/antigravity-tavern-acp` shares the OS credential store
   // with `agy login --status` / `agy usage`; an explicit appDataDir (option or env var), Linux
   // isolated dir, or an on-disk token file in a non-official dir represents an isolated account.
@@ -563,9 +591,12 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
   const usesOfficialDir = () => !usesIsolatedAccount();
   const execUsageCli = () => {
-    const appDataDir = resolveRemoteAppDataDir();
     const run = options.execUsageCli ?? execOfficialQuotaCli;
-    return run(usesIsolatedAccount() ? { appDataDir } : undefined);
+    if (!usesIsolatedAccount()) return run(undefined);
+    const appDataDir =
+      resolveRemoteCliDir() ??
+      resolveDefaultAcpAppDataDirName(undefined, process.platform, resolveAcpGeminiRootDir().rootPath);
+    return run({ appDataDir });
   };
 
   const agentHostDir = path.join(dataDir, 'acp-agent-host');
@@ -579,12 +610,15 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
   const transportFactory =
     options.transportFactory ??
-    (() =>
-      new AcpClient({
+    (() => {
+      const cliDir = resolveRemoteCliConfig();
+      return new AcpClient({
         cwd: agentHostDir,
         logger,
-        appDataDir: resolveRemoteAppDataDir(),
-      }));
+        ...(cliDir.appDataDir ? { appDataDir: cliDir.appDataDir } : {}),
+        ...(cliDir.geminiDir ? { geminiDir: cliDir.geminiDir } : {}),
+      });
+    });
 
   let transport: AcpTransport | null = options.transport ?? null;
   let lastConnectionEpoch = -1;

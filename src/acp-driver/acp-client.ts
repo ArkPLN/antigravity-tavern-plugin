@@ -39,6 +39,7 @@ import {
   type AcpSessionModels,
   type AcpSetModelInput,
   type AcpStreamCallbacks,
+  type AcpUsageStats,
 } from './types.js';
 
 /** 默认启动命令。 */
@@ -355,6 +356,179 @@ export function resolveDefaultAcpGeminiDirName(options?: {
   return DEFAULT_ACP_GEMINI_DIR;
 }
 
+/** 拆分已规范化的绝对路径段（剥除末尾空段，保留根/UNC 前缀）。 */
+function splitResolvedPathSegments(resolvedPath: string): string[] {
+  const segs = resolvedPath.split(path.sep);
+  while (segs.length > 1 && segs[segs.length - 1] === '') {
+    segs.pop();
+  }
+  return segs;
+}
+
+function sameResolvedPath(
+  resolvedA: string,
+  resolvedB: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform === 'win32') {
+    return resolvedA.toLowerCase() === resolvedB.toLowerCase();
+  }
+  return resolvedA === resolvedB;
+}
+
+/**
+ * 判断两个文件系统路径是否指向同一位置（支持显式指定 `platform` 以准确控制大小写敏感性，
+ * 并在字面路径不同时向上回溯解析符号链接/Junction，兼容目标子目录尚未创建的场景）。
+ */
+export function isSameFilesystemPath(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const resolvedA = path.resolve(a);
+  const resolvedB = path.resolve(b);
+  if (sameResolvedPath(resolvedA, resolvedB, platform)) {
+    return true;
+  }
+  const realA = tryRealpathNearestParent(resolvedA);
+  const realB = tryRealpathNearestParent(resolvedB);
+  if (!realA || !realB) {
+    return false;
+  }
+  return sameResolvedPath(path.resolve(realA), path.resolve(realB), platform);
+}
+
+/**
+ * 若 `targetPath` 严格位于 `rootDir` 内部，返回保留原始大小写的相对子路径；否则返回 `null`。
+ * 使用按段比对避免 Unicode 大小写长度变化引发的切片偏差。
+ */
+function extractRelativeSubpath(
+  rootDir: string,
+  targetPath: string,
+  platform: NodeJS.Platform,
+): string | null {
+  const rootSegs = splitResolvedPathSegments(path.resolve(rootDir));
+  const targetSegs = splitResolvedPathSegments(path.resolve(targetPath));
+  if (targetSegs.length <= rootSegs.length) {
+    return null;
+  }
+  const caseInsensitive = platform === 'win32';
+  for (let i = 0; i < rootSegs.length; i += 1) {
+    const a = caseInsensitive ? rootSegs[i]!.toLowerCase() : rootSegs[i]!;
+    const b = caseInsensitive ? targetSegs[i]!.toLowerCase() : targetSegs[i]!;
+    if (a !== b) {
+      return null;
+    }
+  }
+  const relSegs = targetSegs.slice(rootSegs.length);
+  if (relSegs.length === 0) return null;
+  const rel = relSegs.join(path.sep);
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('..' + path.sep)) {
+    return null;
+  }
+  return rel;
+}
+
+/** 向上回溯到最近存在的目录解析符号链接（目标子目录尚未创建时也能解析父级软链）。 */
+function tryRealpathNearestParent(targetPath: string): string | null {
+  let cursor = path.resolve(targetPath);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cursor);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return null;
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function relativeSubpathInside(
+  rootDir: string,
+  targetPath: string,
+  platform: NodeJS.Platform,
+): string | null {
+  const direct = extractRelativeSubpath(rootDir, targetPath, platform);
+  if (direct) return direct;
+  const realRoot = tryRealpathNearestParent(rootDir);
+  const realTarget = tryRealpathNearestParent(targetPath);
+  if (!realRoot || !realTarget) return null;
+  return extractRelativeSubpath(realRoot, realTarget, platform);
+}
+
+export interface ResolveAcpCliDirConfigOptions {
+  appDataDir?: string;
+  env?: Record<string, string | undefined>;
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  geminiDir?: string;
+  /** 未显式传入 `appDataDir` 时是否回退读取 `env.AGY_TAVERN_ACP_APP_DATA_DIR`（默认 `true`）。 */
+  includeEnv?: boolean;
+}
+
+export interface ResolvedAcpCliDirConfig {
+  appDataDir?: string;
+  geminiDir?: string;
+}
+
+/**
+ * 将用户配置或环境变量中的 `appDataDir` 解析为适合传给官方 `agy` CLI 的目录参数组合。
+ *
+ * 官方 `agy` CLI（如 1.5.29）会把 `--app-data-dir` 拼接到 `<geminiDir>` 之下作为子目录名；
+ * 若把 `<geminiDir>/<subpath>` 的完整绝对路径直接传给 `--app-data-dir`，会拼出嵌套套娃目录
+ * （如 `~/.gemini/home/user/.gemini/antigravity-cli`）导致找不到登录凭证。
+ *
+ * 规则：
+ * - 未显式配置 -> `{}`（由 `AcpClient` 自动采用缺省短目录名与平台默认 `--gemini-dir`）；
+ * - 非绝对路径（短名或相对路径）-> 原样返回 `{ appDataDir }`；
+ * - 位于当前活跃 `<geminiDir>` 根目录之下（单级或多级子目录，含软链兜底）-> 折叠为相对子路径；
+ * - 活跃根非 `.gemini`（如 Windows/macOS 默认 `.gemini-tavern`）且绝对路径位于历史 `<home>/.gemini`
+ *   之下 -> 折叠为相对子路径并同时返回 `geminiDir: '.gemini'`，避免与 `--gemini-dir .gemini-tavern` 冲突；
+ * - 位于上述两者之外的外部自定义绝对路径 -> 保持原样透传以兼容既有契约。
+ */
+export function resolveAcpCliDirConfig(
+  options: ResolveAcpCliDirConfigOptions = {},
+): ResolvedAcpCliDirConfig {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const raw =
+    (typeof options.appDataDir === 'string' ? options.appDataDir.trim() : '') ||
+    (options.includeEnv !== false && typeof env.AGY_TAVERN_ACP_APP_DATA_DIR === 'string'
+      ? env.AGY_TAVERN_ACP_APP_DATA_DIR.trim()
+      : '');
+  if (!raw) return {};
+  if (!path.isAbsolute(raw)) return { appDataDir: raw };
+
+  const activeRoot = resolveAcpGeminiRootDir({
+    env,
+    platform,
+    homeDir: options.homeDir,
+    geminiDir: options.geminiDir,
+  }).rootPath;
+  const relActive = relativeSubpathInside(activeRoot, raw, platform);
+  if (relActive) {
+    return { appDataDir: relActive };
+  }
+
+  const legacyRoot = resolveAcpGeminiRootDir({
+    env,
+    platform,
+    homeDir: options.homeDir,
+    geminiDir: LEGACY_ACP_GEMINI_DIR,
+  }).rootPath;
+  if (!isSameFilesystemPath(legacyRoot, activeRoot, platform)) {
+    const relLegacy = relativeSubpathInside(legacyRoot, raw, platform);
+    if (relLegacy) {
+      return { appDataDir: relLegacy, geminiDir: LEGACY_ACP_GEMINI_DIR };
+    }
+  }
+
+  return { appDataDir: raw };
+}
+
 /** 透传给子进程的隔离标记（宿主据此识别子进程来源）。 */
 export const ACP_CHILD_ENV_FLAG = 'AGY_TAVERN_ACP_CHILD';
 
@@ -431,6 +605,138 @@ export function isThirdPartySystemNoticeChunk(chunkText: unknown): boolean {
   );
   if (!hasPrefix) return false;
   return chunkText.includes(THIRD_PARTY_NOTICE_MARKER);
+}
+
+/* ------------------------------------------------------------------ *
+ * agy 1.6.4+ 执行器内联上游错误识别（伪装成普通正文 + end_turn）
+ * ------------------------------------------------------------------ */
+
+/** 执行器内联上游错误的脱敏错误码（`AcpProtocolError.code`）。 */
+export const ACP_ERROR_INLINE_UPSTREAM = 'ACP_INLINE_UPSTREAM_ERROR';
+
+/** 合法内联上游告警（trim 后）的最大长度上限。 */
+const INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH = 400;
+/** 原始流式前缀缓冲的绝对字符上限（为首尾少量空白/换行留余量）。 */
+const INLINE_UPSTREAM_WARNING_MAX_RAW_LENGTH = 460;
+/** 首段纯空白（例如 `\n` / `\n\n`）允许暂存的最大字符数，防止长缩进文本被延迟。 */
+const INLINE_UPSTREAM_WARNING_LEADING_WS_MAX = 16;
+/** `agy 1.6.4+` 内联错误前缀严格正则：`⚠ RESOURCE_EXHAUSTED (code 429): ...`。 */
+const INLINE_UPSTREAM_WARNING_RE =
+  /^⚠\uFE0F?\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*([45]\d{2})\)\s*:/;
+
+/**
+ * 判断流式首包已累计的正文片段是否**仍然可能**是 `agy` 执行器内联上游错误的前缀。
+ *
+ * 设计红线（保证正常对话 0ms 零延迟）：
+ * - 首字不是空白或 `⚠` → 立即返回 `false`；
+ * - 中文跑团文本如 `⚠ 警告：前方高能` 在 `⚠ ` 之后不是 ASCII 大写字母 `[A-Z]` → 立即返回 `false`；
+ * - 只有逐字节贴合 `^\s*⚠\uFE0F?\s+[A-Z][A-Z0-9_]{2,48}\s*\(code\s*[45]\d{2}\)\s*:` 且
+ *   总长未超限时才返回 `true`，供 `AcpClient.prompt()` 暂存至回合结束或失配瞬间放行。
+ */
+export function couldBeInlineUpstreamWarningPrefix(raw: string): boolean {
+  if (typeof raw !== 'string') return false;
+  if (raw.length === 0) return true;
+  if (raw.length > INLINE_UPSTREAM_WARNING_MAX_RAW_LENGTH) return false;
+
+  let i = 0;
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === raw.length) {
+    return raw.length <= INLINE_UPSTREAM_WARNING_LEADING_WS_MAX;
+  }
+
+  if (raw[i] !== '⚠') return false;
+  i += 1;
+  if (i < raw.length && raw[i] === '\uFE0F') i += 1;
+  if (i === raw.length) return true;
+
+  const wsStart = i;
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === wsStart) return false;
+  if (i === raw.length) return true;
+
+  if (!/[A-Z]/.test(raw[i]!)) return false;
+  const reasonStart = i;
+  i += 1;
+  while (i < raw.length && /[A-Z0-9_]/.test(raw[i]!)) i += 1;
+  const reasonLen = i - reasonStart;
+  if (reasonLen > 49) return false;
+  if (i === raw.length) return true;
+  if (reasonLen < 3) return false;
+
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === raw.length) return true;
+
+  if (raw[i] !== '(') return false;
+  i += 1;
+  if (i === raw.length) return true;
+
+  const codeLiteral = 'code';
+  const remForCode = raw.slice(i, i + 4);
+  if (remForCode.length < 4) return codeLiteral.startsWith(remForCode);
+  if (remForCode !== codeLiteral) return false;
+  i += 4;
+  if (i === raw.length) return true;
+
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === raw.length) return true;
+
+  const d0 = raw[i]!;
+  if (d0 !== '4' && d0 !== '5') return false;
+  i += 1;
+  if (i === raw.length) return true;
+  if (!/\d/.test(raw[i]!)) return false;
+  i += 1;
+  if (i === raw.length) return true;
+  if (!/\d/.test(raw[i]!)) return false;
+  i += 1;
+  if (i === raw.length) return true;
+
+  if (raw[i] !== ')') return false;
+  i += 1;
+  if (i === raw.length) return true;
+
+  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
+  if (i === raw.length) return true;
+
+  if (raw[i] !== ':') return false;
+  return raw.trim().length <= INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH;
+}
+
+/**
+ * 识别 `agy 1.6.4+` 将重试耗尽的上游错误包装成普通正文 + `stopReason: 'end_turn'` 的场景。
+ *
+ * 极保守四重守卫（绝不误杀正常模型回复或技术讨论中引用的错误文本）：
+ * 1. 正文非空且 trim 后长度 ≤ 400；
+ * 2. 本轮无任何思维链文本（`thought` 为空）；
+ * 3. 本轮无任何大于 0 的 `usage` token 计数；
+ * 4. 严格匹配 `^⚠\uFE0F?\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*([45]\d{2})\)\s*:`。
+ *
+ * 命中时返回脱敏上游错误码（例如 `'429 RESOURCE_EXHAUSTED'`），未命中返回空串。
+ */
+export function detectInlineUpstreamErrorCode(
+  text: unknown,
+  thought?: unknown,
+  usage?: AcpUsageStats,
+): string {
+  if (typeof text !== 'string') return '';
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH) return '';
+  if (typeof thought === 'string' && thought.trim().length > 0) return '';
+  const hasUsageTokens = Boolean(
+    usage &&
+      ((typeof usage.inputTokens === 'number' && usage.inputTokens > 0) ||
+        (typeof usage.outputTokens === 'number' && usage.outputTokens > 0) ||
+        (typeof usage.thoughtTokens === 'number' && usage.thoughtTokens > 0) ||
+        (typeof usage.totalTokens === 'number' && usage.totalTokens > 0)),
+  );
+  if (hasUsageTokens) return '';
+  const match = INLINE_UPSTREAM_WARNING_RE.exec(trimmed);
+  if (!match) return '';
+  const reasonCode = match[1]!.toUpperCase();
+  const httpCode = match[2]!;
+  const sanitized = extractSanitizedUpstreamCode({ code: httpCode, reason: reasonCode });
+  if (sanitized && sanitized.includes(' ')) return sanitized;
+  return `${httpCode} ${reasonCode}`;
 }
 
 
@@ -1266,22 +1572,49 @@ export class AcpClient {
     let firstTokenAt: number | null = null;
     /** 最近一次 `usage_update` 归一化后的上下文占用。 */
     let lastContextUsage: AcpContextUsage | null = null;
+    /**
+     * 首包内联上游错误前缀缓冲：仅在尚未收到思维链且未放行正文前激活。
+     * 首字失配时 0ms 放行，避免对正常对话引入任何延迟；命中内联告警时彻底拦截，
+     * 防止脏错误文本透传进 SSE 气泡后再返回伪 `end_turn`。
+     */
+    let bufferingInlineWarning = true;
+    let pendingContentBuffer = '';
     const markFirstToken = (): void => {
       // 只记录首次：后续增量绝不覆盖 ttft。
       if (firstTokenAt === null) firstTokenAt = Date.now();
+    };
+    const flushPendingContent = (): void => {
+      bufferingInlineWarning = false;
+      if (!pendingContentBuffer) return;
+      const flushed = pendingContentBuffer;
+      pendingContentBuffer = '';
+      markFirstToken();
+      callbacks.onContentDelta?.(flushed);
     };
     const aggregated: AcpStreamCallbacks = {
       onThoughtDelta: (delta) => {
         if (settled || cancelled) return;
         // 空增量不算首字。
-        if (typeof delta === 'string' && delta.length > 0) markFirstToken();
+        if (typeof delta === 'string' && delta.length > 0) {
+          if (bufferingInlineWarning) flushPendingContent();
+          markFirstToken();
+        }
         thoughtText += delta;
         callbacks.onThoughtDelta?.(delta);
       },
       onContentDelta: (delta) => {
         if (settled || cancelled) return;
-        if (typeof delta === 'string' && delta.length > 0) markFirstToken();
+        if (typeof delta !== 'string' || delta.length === 0) return;
         chunkText += delta;
+        if (bufferingInlineWarning) {
+          pendingContentBuffer += delta;
+          if (couldBeInlineUpstreamWarningPrefix(pendingContentBuffer)) {
+            return;
+          }
+          flushPendingContent();
+          return;
+        }
+        markFirstToken();
         callbacks.onContentDelta?.(delta);
       },
       onUsageUpdate: (usage) => {
@@ -1348,11 +1681,31 @@ export class AcpClient {
       const stopReason = upstreamStopReason || (cancelled ? 'cancelled' : 'unknown');
       // 上游回 cancelled 或本地已触发打断，都视为取消轮次（两处口径必须一致）。
       const cancelledRound = cancelled || stopReason === 'cancelled';
+      const normalizedUsage = normalizeAcpUsageStats(record.usage);
+      if (!cancelledRound) {
+        const inlineUpstreamCode = detectInlineUpstreamErrorCode(
+          chunkText,
+          thoughtText,
+          normalizedUsage,
+        );
+        if (inlineUpstreamCode) {
+          pendingContentBuffer = '';
+          bufferingInlineWarning = false;
+          throw new AcpProtocolError(
+            'ACP 上游内联错误 (' + inlineUpstreamCode + ') · session/prompt',
+            ACP_ERROR_INLINE_UPSTREAM,
+            { upstreamCode: inlineUpstreamCode },
+          );
+        }
+      }
+      if (bufferingInlineWarning && !cancelledRound) {
+        flushPendingContent();
+      }
       return {
         text: chunkText,
         thought: thoughtText,
         stopReason,
-        usage: normalizeAcpUsageStats(record.usage),
+        usage: normalizedUsage,
         sessionId: normalized,
         cancelled: cancelledRound,
         ...buildTimingFields(Date.now()),
@@ -1631,44 +1984,4 @@ function describeErrorCode(error: unknown): string {
 
 function hasOwn(target: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(target, key);
-}
-
-const INLINE_UPSTREAM_WARNING_RE =
-  /^⚠\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*(\d{3})\)\s*:/;
-
-/**
- * 检测官方 `agy` 在内部重试耗尽后，通过普通 `agent_message_chunk` +
- * `stopReason: 'end_turn'` 伪装返回的上游错误告警（例如
- * `⚠ RESOURCE_EXHAUSTED (code 429): ...`）。
- *
- * 严格收口，避免误伤正常正文：仅当无有效 token 用量、无思维链且整段文本
- * 极短并以官方 `⚠ <REASON> (code <HTTP>):` 开头时才命中。
- */
-export function detectInlineUpstreamErrorCode(result: {
-  text?: string;
-  thought?: string;
-  stopReason?: string;
-  usage?: {
-    inputTokens?: number;
-    outputTokens?: number;
-    totalTokens?: number;
-  };
-}): string | null {
-  const stopReason = String(result?.stopReason ?? '').trim();
-  if (stopReason === 'cancelled') return null;
-  const usage = result?.usage;
-  const hasUsageTokens =
-    Boolean(usage) &&
-    ((usage?.outputTokens ?? 0) > 0 ||
-      (usage?.inputTokens ?? 0) > 0 ||
-      (usage?.totalTokens ?? 0) > 0);
-  if (hasUsageTokens) return null;
-  if ((result?.thought ?? '').trim().length > 0) return null;
-  const trimmed = (result?.text ?? '').trim();
-  if (!trimmed || trimmed.length > 400) return null;
-  const match = INLINE_UPSTREAM_WARNING_RE.exec(trimmed);
-  if (!match) return null;
-  const sanitized = extractSanitizedUpstreamCode({ message: trimmed });
-  if (sanitized) return sanitized;
-  return `${match[2]} ${match[1]}`;
 }
