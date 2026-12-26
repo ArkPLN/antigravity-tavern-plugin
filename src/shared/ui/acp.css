@@ -4961,7 +4961,7 @@
   width: 100vw;
   height: 100vh;
   height: 100dvh;
-  z-index: 2147483010;
+  z-index: 2147483600; /* 须高于 Prompt Inspector 的遮罩和停靠栏。 */
   display: flex;
   align-items: center;
   justify-content: center;

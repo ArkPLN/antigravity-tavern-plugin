@@ -1606,8 +1606,6 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
         if (turnErrorBaselineGeneration !== intentGeneration) {
           turnErrorBaselineGeneration = intentGeneration;
           lastSeenTurnErrorSeq = intent.turnErrorSeq;
-        } else if (intent.turnErrorSeq > lastSeenTurnErrorSeq) {
-          lastSeenTurnErrorSeq = intent.turnErrorSeq;
         }
       }
       if (view.offline) {

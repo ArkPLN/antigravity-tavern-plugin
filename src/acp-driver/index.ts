@@ -29,6 +29,7 @@ export {
   THIRD_PARTY_NOTICE_MARKER,
   buildPermissionDenial,
   couldBeInlineUpstreamWarningPrefix,
+  createInlineUpstreamWarningStreamBuffer,
   detectInlineUpstreamErrorCode,
   extractSanitizedUpstreamCode,
   hasAgyAuthFile,

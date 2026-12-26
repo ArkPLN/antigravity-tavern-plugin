@@ -6,7 +6,7 @@
  *
  * 设计红线：
  * - 零第三方依赖、纯原生 DOM API（`textContent` 逐字渲染，零 `innerHTML` 拼装）；
- * - **绝不设任何自动关闭定时器**，且点击暗色遮罩也不关闭，必须由用户主动点按钮关闭；
+ * - **绝不设任何自动关闭定时器**，且点击暗色遮罩也不关闭，用户可点按钮或按 Escape 关闭；
  * - 绝不调用 `window.alert` / `window.confirm`；
  * - Safari 16 语法兼容，全部文案零方位词。
  */
@@ -100,17 +100,16 @@ export function buildTurnErrorAlertCopy(event: AcpTurnErrorEvent): TurnErrorAler
   return {
     kind: 'rate_or_moderation_429',
     badge: '429 拦截 / 限流提醒',
-    title: '本轮生成失败：上游返回 429（外审风控或额度限流）',
-    happened:
-      '本轮请求在上游连续退避重试后仍返回 ' + code + '，本次生成已中止。',
+    title: '本轮生成失败：上游返回 429',
+    happened: '上游返回 ' + code + '，本次生成已中止。仅凭错误码无法确定具体原因。',
     reasons: [
       {
-        lead: '触发上游内容外审或风控路由（即使账号仍有剩余额度）：',
-        body: '实测表明，即使账号额度充足，当本轮提示词、社区预设、世界书或对话正文里包含命中上游外审/风控的词句时，上游同样会直接返回 429 RESOURCE_EXHAUSTED。',
+        lead: '可能触发上游内容外审或风控路由：',
+        body: '即使账号仍有剩余额度，本轮输入、预设、世界书或对话内容也可能触发审查。',
       },
       {
-        lead: '官方额度耗尽或短时并发限流：',
-        body: '当前所选模型池的 5 小时 / 每周额度已用尽，或短时间内连续请求过于密集触发限流。',
+        lead: '可能是额度耗尽或短时限流：',
+        body: '当前模型池的 5 小时或每周额度可能已用尽，短时间内请求过于密集也可能触发限流。',
       },
     ],
     actions: [
@@ -119,8 +118,8 @@ export function buildTurnErrorAlertCopy(event: AcpTurnErrorEvent): TurnErrorAler
         body: '可在状态栏直接查看当前模型池剩余额度，或点击「打开用量统计」查看详情。',
       },
       {
-        lead: '若仍有剩余额度（大概率命中外审）：',
-        body: '请排查并精简或改写本轮输入、预设规则、角色卡或世界书中最近新增的敏感/破限词句后再发；原文本重复发送或换新会话通常仍会被拦截。',
+        lead: '若仍有剩余额度：',
+        body: '可稍后重试。若问题持续，可检查并精简本轮输入、预设规则、角色卡或世界书中最近新增的内容。',
       },
       {
         lead: '若额度已耗尽或遇短时限流：',
@@ -155,6 +154,7 @@ export function createTurnErrorAlertModal(
   const doc = options.doc ?? globalThis.document;
   let disposed = false;
   let open = false;
+  let previousFocus: HTMLElement | null = null;
 
   const backdrop = createEl(doc, 'div', 'agy-turn-alert-backdrop agy-hidden');
   backdrop.id = TURN_ERROR_ALERT_MODAL_ID;
@@ -240,13 +240,49 @@ export function createTurnErrorAlertModal(
   };
 
   const close = (): void => {
+    doc.removeEventListener('keydown', onKeyDown, true);
     open = false;
     backdrop.dataset.open = 'false';
     backdrop.classList.add('agy-hidden');
+    const target = previousFocus;
+    previousFocus = null;
+    if (target && target.isConnected !== false) target.focus?.();
+  };
+
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (!open) return;
+    if (event.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      close();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    event.preventDefault?.();
+    const buttons = Array.from(card.querySelectorAll('button')).filter((button) => {
+      if (button.disabled || button.hidden || button.isConnected === false) return false;
+      const style = doc.defaultView?.getComputedStyle(button);
+      return style?.display !== 'none' && style?.visibility !== 'hidden';
+    });
+    if (!buttons.length) return;
+    const index = buttons.findIndex((button) => button === doc.activeElement);
+    const next = event.shiftKey
+      ? (index <= 0 ? buttons.length - 1 : index - 1)
+      : (index + 1) % buttons.length;
+    buttons[next]?.focus?.();
   };
 
   const show = (event: AcpTurnErrorEvent): void => {
     if (disposed) return;
+    if (!open) {
+      doc.addEventListener('keydown', onKeyDown, true);
+      const active = doc.activeElement;
+      const ElementType = doc.defaultView?.HTMLElement;
+      if (active && (!ElementType || active instanceof ElementType) &&
+          'focus' in active && typeof active.focus === 'function' && !backdrop.contains?.(active)) {
+        previousFocus = active as HTMLElement;
+      }
+    }
     const copy = buildTurnErrorAlertCopy(event);
     backdrop.dataset.kind = copy.kind;
     badgeEl.textContent = copy.badge;
@@ -278,6 +314,7 @@ export function createTurnErrorAlertModal(
     open = true;
     backdrop.dataset.open = 'true';
     backdrop.classList.remove('agy-hidden');
+    ackBtn.focus?.();
   };
 
   const onCloseClick = (): void => close();
