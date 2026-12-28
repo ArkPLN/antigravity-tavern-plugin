@@ -1,3 +1,4 @@
+import { normalizeLanAccess } from '../shared/ui/acp-normalizers.js';
 /**
  * 同源 SSE + HTTP POST 客户端（严禁 WebSocket）。
  *
@@ -52,6 +53,8 @@ import {
   type AcpAuthStatusResponse,
   type AcpRemoteNodePublicItem,
   type AcpNodesStateResponse,
+  type AcpLocalNodeUpdatePayload,
+  type AcpLocalNodeSettingsResponse,
   type AcpNodeMutatePayload,
   type AcpNodeTestPayload,
   type AcpNodeTestResponse,
@@ -64,6 +67,9 @@ import {
   type AcpSessionRefreshHint,
   type AcpKeepAliveConfig,
   type AcpCacheFreshnessInfo,
+  type NodePromptProfileResponse,
+  type NodePromptProfileSnapshot,
+  type NodePromptProfileUpdateRequest,
   type AcpPreferencesPatch,
   type AcpPreferencesResponse,
   type AcpKeepAliveNowRequest,
@@ -122,6 +128,7 @@ import {
   normalizeAcpRemoteNodePublicItem,
   createEmptyAcpNodesState,
   normalizeAcpNodesStateResponse,
+  normalizeLocalNode,
   normalizeAcpNodeTestResponse,
   normalizeAcpLogsResponse,
   normalizeAcpLogsClearResponse,
@@ -3530,6 +3537,68 @@ export class BridgeClient {
     }
   }
 
+  async getNodePromptProfile(nodeId?: string): Promise<NodePromptProfileResponse> {
+    const query = typeof nodeId === 'string' && nodeId.trim()
+      ? '?nodeId=' + encodeURIComponent(nodeId.trim())
+      : '';
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/prompt-profile' + query,
+        { method: 'GET' },
+        { acceptErrorBody: true, timeoutMs: 8_000 },
+      );
+      const errObj = response?.error as { code?: unknown; message?: unknown } | string | undefined;
+      const errorCode = typeof errObj === 'object' && errObj ? String(errObj.code ?? '').trim() : '';
+      const error =
+        typeof errObj === 'string'
+          ? errObj.trim()
+          : typeof errObj === 'object' && errObj
+            ? String(errObj.message ?? '').trim()
+            : '';
+      return {
+        ok: response?.ok === true,
+        promptProfile: (response?.promptProfile as NodePromptProfileSnapshot | null | undefined) ?? null,
+        ...(errorCode ? { errorCode } : {}),
+        ...(error ? { error } : {}),
+      };
+    } catch (error) {
+      return { ok: false, error: formatBridgeRequestError(error) };
+    }
+  }
+
+  async updateNodePromptProfile(
+    patch: NodePromptProfileUpdateRequest,
+  ): Promise<NodePromptProfileResponse> {
+    try {
+      const response = await requestJson<Record<string, unknown>>(
+        '/ui/acp/prompt-profile',
+        {
+          method: 'POST',
+          body: JSON.stringify(patch ?? {}),
+        },
+        { acceptErrorBody: true, timeoutMs: 20_000 },
+      );
+      const errObj = response?.error as { code?: unknown; message?: unknown } | string | undefined;
+      const errorCode = typeof errObj === 'object' && errObj ? String(errObj.code ?? '').trim() : '';
+      const error =
+        typeof errObj === 'string'
+          ? errObj.trim()
+          : typeof errObj === 'object' && errObj
+            ? String(errObj.message ?? '').trim()
+            : '';
+      return {
+        ok: response?.ok === true,
+        promptProfile: (response?.promptProfile as NodePromptProfileSnapshot | null | undefined) ?? null,
+        processRestarted: response?.processRestarted === true,
+        sessionResetRequired: response?.sessionResetRequired === true,
+        ...(errorCode ? { errorCode } : {}),
+        ...(error ? { error } : {}),
+      };
+    } catch (error) {
+      return { ok: false, error: formatBridgeRequestError(error) };
+    }
+  }
+
   /**
    * 读取提示词编排配置（`GET /ui/acp/prompt-layers`）。
    *
@@ -4106,25 +4175,7 @@ export class BridgeClient {
         { method: 'GET' },
         { acceptErrorBody: true, timeoutMs: 6_000 },
       );
-      return {
-        ok: response?.ok === true,
-        supported: response?.supported === true,
-        enabled: response?.enabled === true,
-        hasPassword: response?.hasPassword === true,
-        username:
-          typeof response?.username === 'string' && response.username.trim()
-            ? response.username.trim()
-            : 'user',
-        host: typeof response?.host === 'string' ? response.host : '127.0.0.1',
-        port: Number.isFinite(Number(response?.port)) ? Number(response.port) : 0,
-        lanUrls: Array.isArray(response?.lanUrls)
-          ? response.lanUrls.filter((item): item is string => typeof item === 'string')
-          : [],
-        loopbackClient: response?.loopbackClient !== false,
-        ...(typeof response?.message === 'string' && response.message.trim()
-          ? { message: response.message.trim() }
-          : {}),
-      };
+      return normalizeLanAccess(response ?? {});
     } catch (error) {
       return {
         ok: false,
@@ -4149,27 +4200,7 @@ export class BridgeClient {
         { method: 'POST', body: JSON.stringify(payload ?? {}) },
         { acceptErrorBody: true, timeoutMs: 15_000 },
       );
-      const message = String(response?.message ?? '').trim();
-      const error = String(response?.error ?? '').trim();
-      return {
-        ok: response?.ok === true,
-        supported: response?.supported === true,
-        enabled: response?.enabled === true,
-        hasPassword: response?.hasPassword === true,
-        username:
-          typeof response?.username === 'string' && response.username.trim()
-            ? response.username.trim()
-            : 'user',
-        host: typeof response?.host === 'string' ? response.host : '127.0.0.1',
-        port: Number.isFinite(Number(response?.port)) ? Number(response.port) : 0,
-        lanUrls: Array.isArray(response?.lanUrls)
-          ? response.lanUrls.filter((item): item is string => typeof item === 'string')
-          : [],
-        loopbackClient: response?.loopbackClient !== false,
-        restarting: response?.restarting === true,
-        ...(error ? { error } : {}),
-        ...(message ? { message } : {}),
-      };
+      return normalizeLanAccess(response ?? {});
     } catch (error) {
       return {
         ok: false,
@@ -4477,6 +4508,29 @@ export class BridgeClient {
   }
 
   /** 读取运行节点列表与活跃节点状态（`GET /ui/acp/nodes`，绝不含明文密钥）。 */
+  private async localNodeRequest(method: 'GET' | 'PUT' | 'POST', payload?: AcpLocalNodeUpdatePayload): Promise<AcpLocalNodeSettingsResponse> {
+    try {
+      const data = await requestJson<Record<string, unknown>>(
+        '/ui/acp/local-node' + (method === 'POST' ? '/rotate-secret' : ''),
+        { method, ...(method === 'GET' ? {} : { body: JSON.stringify(payload ?? {}) }) },
+        { acceptErrorBody: true, timeoutMs: 10_000 },
+      );
+      const localNode = normalizeLocalNode(data?.localNode);
+      if (data?.ok === true && localNode) return { ok: true, localNode };
+      return {
+        ok: false,
+        ...(typeof data?.errorCode === 'string' ? { errorCode: data.errorCode } : {}),
+        error: typeof data?.error === 'string' ? data.error : '本地节点请求失败。',
+      };
+    } catch {
+      return { ok: false, error: '无法连接本地节点，请稍后重试。' };
+    }
+  }
+
+  getLocalNodeSettings() { return this.localNodeRequest('GET'); }
+  updateLocalNodeSettings(payload: AcpLocalNodeUpdatePayload) { return this.localNodeRequest('PUT', payload); }
+  rotateLocalNodeSecret() { return this.localNodeRequest('POST'); }
+
   async getAcpNodes(): Promise<AcpNodesStateResponse> {
     try {
       const response = await requestJson<Record<string, unknown>>(
@@ -4693,6 +4747,19 @@ export class BridgeClient {
     }
   }
 
+  async supportsPairingReset(id: string) {
+    const result = await requestJson<{ health?: { capabilities?: { pairingReset?: boolean } } }>(
+      '/ui/acp/nodes/' + encodeURIComponent(id) + '/test', { method: 'POST', body: '{}' }, { timeoutMs: 10000 });
+    return result.health?.capabilities?.pairingReset === true;
+  }
+
+  async resetAcpNodePairing(id: string) {
+    const result = await requestJson<{ ok: boolean; message?: string }>(
+      '/ui/acp/nodes/' + encodeURIComponent(id) + '/pairing/reset',
+      { method: 'POST', body: '{}' }, { acceptErrorBody: true, timeoutMs: 60000 });
+    return { ok: result.ok === true, error: result.message };
+  }
+
   /** 按需导出已保存远端节点的配对串（`POST /ui/acp/nodes/:id/pairing`）。 */
   async exportAcpNodePairing(id: string): Promise<AcpNodePairingExportResponse> {
     const cleanId = String(id ?? '').trim();
@@ -4724,6 +4791,7 @@ export class BridgeClient {
           id: resId,
           pairingUri,
           hasCaPem: response?.hasCaPem === true,
+          ...(typeof response?.loopbackOnly === 'boolean' ? { loopbackOnly: response.loopbackOnly } : {}),
         };
       }
       const errObj =

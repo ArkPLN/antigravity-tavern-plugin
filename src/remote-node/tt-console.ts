@@ -1,3 +1,4 @@
+import { resolveUsageAccounting } from '../shared/usage-accounting.js';
 import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import type { AcpUsageLedgerRecord } from '../shared/protocol.js';
@@ -30,7 +31,7 @@ export function createTtLedger(dir: string, logger: (message: string) => void) {
     ...ledger,
     append(input) {
       const record = ledger.append(input);
-      highWatermark = record.id;
+      highWatermark = Math.max(highWatermark, record.id);
       return record;
     },
     clear() {
@@ -80,7 +81,8 @@ function publicRecord(row: AcpUsageLedgerRecord, sessionId: string | null) {
   return {
     id: row.id, ts: row.ts, model: row.modelId, inputTokens: row.inputTokens,
     cachedInputTokens: row.cachedReadTokens, cachedWriteTokens: row.cachedWriteTokens,
-    outputTokens: row.outputTokens,
+    outputTokens: row.outputTokens, visibleOutputTokens: resolveUsageAccounting(row).visibleOutputTokens,
+    outcome: row.outcome ?? 'completed', turnId: row.turnId, usageMissing: row.usageMissing,
     thoughtTokens: row.thoughtTokens, totalTokens: row.totalTokens, cacheHitRate: row.cacheHitRate,
     contextUsed: row.contextUsed ?? null, contextSize: row.contextSize ?? null,
     ttftMs: row.ttftMs, generationMs: row.generationMs, durationMs: row.elapsedMs,
@@ -171,9 +173,10 @@ function applyConfig(rt: ConsoleRuntime, body: Record<string, unknown>, res: Ser
   if (!(typeof revision === 'string' && revision.trim() && revision.length <= 256) && !Number.isSafeInteger(revision))
     return rejectTt(res, 400, 'invalid_revision');
   const c = rt.controller;
+  const store = c.getPromptLayersStore();
   const effective = () => ({
     ok: true, revision, runtimeGeneration: rt.runtimeGeneration,
-    promptLayers: { ...c.getPromptLayersPayload(), ok: true },
+    promptLayers: { ...c.getPromptLayersPayload(), ...(store ? { config: store.getConfig() } : {}), ok: true },
     preferences: {
       ok: true, engineMode: 'acp', compatAssistantPrefill: c.getCompatAssistantPrefill(),
       acpSessionPolicy: c.getSessionPolicy(), acpAutoCleanOnDirty: c.getAutoCleanOnDirty(),
@@ -202,7 +205,6 @@ function applyConfig(rt: ConsoleRuntime, body: Record<string, unknown>, res: Ser
       writableEnded: false, status(code) { status = code; return this; },
       json(value) { result = value; }, writeHead() {}, write() { return false; }, end() {},
     };
-    const store = c.getPromptLayersStore();
     const previous = promptLayers ? store?.getConfig() : undefined;
     if (promptLayers) {
       const config = 'config' in promptLayers ? promptLayers.config : promptLayers;

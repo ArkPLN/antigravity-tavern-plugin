@@ -99,7 +99,7 @@ command -v agy docker
 - **选 `6`（远端运行节点 `agy-tavern-node`）且未说明组网方式**：**务必追问组网模式**（可用 `ask_question` 单选），因为非交互默认 `auto` 在无 VPN 时 Linux 会回退 `proxy`（仅绑 `127.0.0.1` 外机连不上），Windows/Docker 会回退明文 `lan`（不适用公网 VPS）：
   - `vpn`（Tailscale / WireGuard / ZeroTier 私网直连）
   - `lan`（家庭局域网 / NAS / PVE 内网直连）
-  - `public`（公网 VPS 自签 HTTPS 直连；探测不到公网 IP 时加 `-NodePublicIp` / `--node-public-ip`）
+  - `public`（公网 VPS 自签 HTTPS 直连；探测不到公网 IP 时加 `-NodePublicIp` / `--node-public-ip`；注：内置自签证书仅原版 ST 开箱可用，TT 跨公网请改选 `vpn` 或 `proxy`）
   - `proxy`（已有反代 / SSH 隧道，仅绑 `127.0.0.1`）
   拿到后**必须显式传入** `-NodeNetMode` / `--node-net-mode`。
 
@@ -180,7 +180,7 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalk
 | **6.** 独立远端运行节点容器 | `node-enable --node-net-mode <vpn\|lan\|public\|proxy> --non-interactive`（**必须显式传 `--node-net-mode`**；可选 `--node-port` / `--node-public-ip`） |
 | **更新 / 状态 / 卸载** | 酒馆：`bash agy-bridge/docker-setup.sh update\|status\|uninstall`<br>节点：`bash ~/.agy-tavern-node-docker/docker-setup.sh node-update\|node-pair\|node-uninstall` |
 
-**说明**：不改用户既有 `docker-compose.yml` 与 `config/config.yaml`，新增文件统一在 `<ST目录>/agy-bridge/`；完整模式支持网页热更，`--remote-only` 为 `:ro` 只读挂载需宿主机 `update`；ST 1.19+ 默认 `whitelistMode: true`，遇 403 按 M5 指引用户调白名单或开密码认证。
+**说明**：不改用户既有 `docker-compose.yml`，默认不改 `config/config.yaml`（非交互模式绝不改写 `config.yaml`；交互模式仅在遇到 403 白名单拦截时询问是否备份后调整），新增文件统一在 `<ST目录>/agy-bridge/`；完整模式支持网页热更，`--remote-only` 为 `:ro` 只读挂载需宿主机 `update`；ST 1.19+ 默认 `whitelistMode: true`，遇 403 按 M5 指引用户调白名单或开密码认证。
 
 ---
 
@@ -212,7 +212,7 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalk
 - **Windows `-Mode desktop`**：`agy plugin validate "$HOME\.gemini\config\plugins\antigravity-tavern-plugin"` 退出码 `0` + `Test-Path "$HOME\antigravity-tavern-plugin\启动酒馆-浏览器模式.bat"` 为真 + 已打印访问地址。
 - **Windows `-Mode cli`**：`agy --version` 正常 + `Test-Path "$HOME\antigravity-tavern-plugin\启动酒馆.bat"` 为真 + 已打印访问地址。
 - **Windows `-Mode external`**：`agy --version` 正常 + `<ST根目录>\plugins\agy-tavern-bridge\index.mjs` 与 `<ST根目录>\public\scripts\extensions\third-party\agy-tavern-bridge-ui\index.js` 落位 + 核查 `enableServerPlugins: true`（未开按 M2 处理）；仅在酒馆已重启运行时探 `http://127.0.0.1:<st-port>/api/plugins/agy-tavern-bridge/health` 确认 `"ok": true`。
-- **TauriTavern（Windows / Linux）**：确认目标 TT 扩展目录存在 `agy-tavern-bridge-tt/manifest.json` 与 `index.js`；完整模式核验伴生启动器与配对查看脚本已生成（Windows `<TT目录>` 或只读回退 `$HOME\antigravity-tavern-plugin\` 下的 `启动TauriTavern(含AGY).bat` 与 `查看AGY配对串.bat`；Linux `<插件目录>/start-tauritavern.sh`、`show-agy-pair.sh` 与 `~/.local/share/applications/agy-tauritavern.desktop`）。
+- **TauriTavern（Windows / Linux）**：确认目标 TT 扩展目录存在 `agy-tavern-bridge-tt/manifest.json`、`index.js` 与 `style.css`；完整模式核验伴生启动器与配对查看脚本已生成（Windows `<TT目录>` 或只读回退 `$HOME\antigravity-tavern-plugin\` 下的 `启动TauriTavern(含AGY).bat` 与 `查看AGY配对串.bat`；Linux `<插件目录>/start-tauritavern.sh`、`show-agy-pair.sh` 与 `~/.local/share/applications/agy-tauritavern.desktop`）。
 - **Linux `systemd`**：`systemctl --user is-active agy-tavern.service` 输出 `active`，且 `curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:<st-port>/` 为 `200`、`/api/plugins/agy-tavern-bridge/health` 含 `"ok": true`（不打印任何密钥）。
 - **Linux `headless`（或无 systemd 降级）**：`agy --version` 正常、`~/antigravity-tavern-plugin/start-tavern.sh` 可执行 + 已打印地址；**勿 `curl` 未启动端口**，勿擅自后台拉起进程。
 - **Linux `external`**：核验 `agy --version`、前后端文件落位及 `enableServerPlugins: true`；仅在酒馆已重启运行时探 `/health`。
@@ -259,7 +259,8 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalk
 - 接入已有 SillyTavern（external）：按你原有方式启动或重启 SillyTavern 后访问上方地址。
 
 首次使用步骤：
-打开酒馆 → 点击右上角「控制中心」→ 点击「网页登录」→ 用你本人的 Google 账号完成授权即可开始对话（接口会自动配置并连接）。
+打开酒馆 → 点击底部状态栏「控制台」→「控制中心」→「网页登录」→ 用你本人的 Google 账号完成授权即可开始对话（接口会自动配置并连接）。
+（可选 · 仅 Windows：插件目录已同步生成 启动本机节点.bat / 停止本机节点.bat；如需将本机节点共享给手机 TT 且关掉电脑酒馆后不断连，可先双击启动独立本机节点，重开酒馆会自动复用。）
 ```
 
 ### B. 纯酒馆前后端插件模式（免本机 `agy`）
@@ -276,7 +277,7 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalk
 - 接入已有 SillyTavern：按你原有方式启动或重启 SillyTavern 后访问上方地址（如刚开启 enableServerPlugins，请先重启一次酒馆）。
 
 配对远端节点步骤：
-打开酒馆 → 右上角「控制中心」→「账号登录」→「高级设置」→「运行节点」→ 点击「+ 添加远端节点」，粘贴远端节点生成的 agy-node://v1/... 配对串并保存启用即可。
+打开酒馆 → 底部状态栏「控制台 → 控制中心 → 高级设置 → 运行节点」→ 点击「+ 添加远端节点」，粘贴远端节点生成的 agy-node://v1/... 配对串并保存启用即可。
 ```
 
 ### C. 远端运行节点模式（`agy-tavern-node`）
@@ -289,7 +290,7 @@ Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/Stalk
    - Windows：双击插件目录（默认 %USERPROFILE%\antigravity-tavern-plugin\）内的「查看AGY配对串.bat」（自动复制到剪贴板），或在 PowerShell 运行 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$HOME\antigravity-tavern-plugin\scripts\setup-windows.ps1" -Pair
    - Linux / WSL2：bash ~/antigravity-tavern-plugin/scripts/setup-linux.sh --mode node --pair
    - Docker / NAS：bash ~/.agy-tavern-node-docker/docker-setup.sh node-pair
-2. 在你的酒馆（原版 ST 或 TT）控制台打开「控制中心 → 账号登录 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴配对串并保存启用；
+2. 在你的酒馆（原版 ST 或 TT）控制台打开「控制中心 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴配对串并保存启用；
 3. 启用后可在酒馆控制台点击「网页登录」完成该节点的 Google 账号授权；
 4. （仅 Windows 提醒）非交互安装默认未自动放行防火墙；若局域网/公网连不上，请手动放行对应 TCP 端口（默认 18767）。
 ```
@@ -317,7 +318,7 @@ TauriTavern 前端扩展已安装完成（未安装本机 agy，不影响你原�
 
 后续步骤：
 1. 照常重启 TauriTavern（无需伴生启动器）；
-2. 点击底部状态栏「控制台 → 控制中心 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴远端节点生成的 agy-node://v1/... 配对串保存并启用即可对话。
+2. 点击底部状态栏「控制台 → 控制中心 → 高级设置 → 运行节点 → + 添加远端节点」，粘贴远端节点（`agy-tavern-node`）或电脑端原版 ST 控制台「本机节点 → 编辑」导出的局域网共享 `agy-node://v1/...` 配对串保存并启用即可对话。
 ```
 
 ### 附：必附《ACP 模式核心使用指南》（独立文档，零额外审批优先读本地）

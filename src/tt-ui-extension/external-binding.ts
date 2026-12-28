@@ -121,6 +121,7 @@ export interface PairResultLike {
 }
 
 export interface AddAndActivateNodeInput {
+  commitReset?: () => Promise<'confirmed' | 'unknown'>;
   pairing: NodePairingInput;
   pairResult: PairResultLike;
   note?: string;
@@ -551,13 +552,42 @@ class Operation {
     return this.host.ownsConnection(url) && active(secrets) === id;
   }
 
-  async remove(target: string, restore: string | null) {
+  async removeNodeSecret(tx: BindingRecord) {
+    const restored = tx.bridgeSecretId && tx.originalSnapshot && tx.targetV1Url
+      ? deriveRestoreSnapshot(tx.originalSnapshot, tx.targetV1Url) : null;
+    const url = restored?.endpoint.custom_url?.original;
+    const restoreFirst = restored && (restored.api.chat_completion_source?.original !== 'custom' ||
+      !String(url ?? '').trim());
+    if (restoreFirst) this.host.restoreConnection(restored);
+    const otherPluginIds = new Set(this.baseNodesValue.filter(n => n.id !== tx.targetNodeId)
+      .map(n => n.bridgeSecretId));
+    if (tx.previousBinding) otherPluginIds.add(tx.previousBinding.bridgeSecretId);
+    await this.remove(tx.bridgeSecretId ?? tx.pendingDeleteSecretId!, restored?.activeSecret?.original ?? null,
+      otherPluginIds);
+    this.idle();
+    if (restored && !restoreFirst) this.host.restoreConnection(restored);
+  }
+
+  async remove(target: string, restore: string | null, otherPluginIds?: ReadonlySet<string>) {
     const list = await this.read();
     this.idle();
     const plan = classifySecretDeletion(list, target, restore);
     if (plan.action === 'absent') return;
-    if (plan.action === 'pause') throw new UnsafeCleanup(
-      'Deleting the Bridge key would activate an unknown secret. Select a trusted Custom secret and retry.');
+    if (plan.action === 'pause') {
+      // Restoration can be skipped if the user changed routes. Check the live destination.
+      const route = this.host.readCurrentRoute(null, null);
+      const custom = route.chatCompletionSource === 'custom' && !!route.customUrl.trim();
+      if (!otherPluginIds || (custom && list.some(s => s.id !== target && !otherPluginIds.has(s.id)))) {
+        throw new UnsafeCleanup(
+          '删除桥接密钥后可能会自动激活其他未确认的自定义 API 密钥；为防误发请求，请先在 TauriTavern API 设置中选择目标密钥，再点击「重试」。');
+      }
+      const after = await this.wait(this.host.deleteCustomSecret(target));
+      const selected = active(after);
+      if (after.some(s => s.id === target) || (custom && selected && !otherPluginIds.has(selected))) {
+        throw new Error('Unexpected secret activation');
+      }
+      return;
+    }
     const keep = plan.action === 'rotate' ? plan.id : plan.keep;
     if (plan.action === 'rotate') {
       const rotated = await this.wait(this.host.rotateCustomSecret(plan.id));
@@ -800,9 +830,7 @@ class Operation {
       }
       await this.saveTx(current);
       this.idle();
-      await this.remove(tx.bridgeSecretId, snapshot.activeSecret?.original ?? null);
-      this.idle();
-      this.host.restoreConnection(deriveRestoreSnapshot(snapshot, tx.targetV1Url));
+      await this.removeNodeSecret(tx);
       this.host.removeBridgeProfile();
       const nodesAfter = this.baseNodesValue.filter(n => n.id !== tx.targetNodeId);
       const finalBinding = emptyBinding(tx.txId, this.seq);
@@ -1101,7 +1129,7 @@ export class ExternalBinding {
     return this.saveCredentials(input, { nodeId, activate: options.activate === true });
   }
 
-  private saveCredentials({ pairing, pairResult, note, allowInsecurePublicHttp, timeoutMs, signal }: AddAndActivateNodeInput,
+  private saveCredentials({ pairing, pairResult, commitReset, note, allowInsecurePublicHttp, timeoutMs, signal }: AddAndActivateNodeInput,
     edit?: { nodeId: string; activate: boolean }) {
     return this.exclusive<AddAndActivateResult>(async (op, before) => {
       op.idle();
@@ -1138,6 +1166,10 @@ export class ExternalBinding {
         throw new TtBindingError('INSTANCE_CONFLICT', '存在多个本地节点占用同一实例 ID，请先清理重复节点。');
       }
       const existing = existingMatches[0] ?? null;
+      if (commitReset) {
+        if (!edit?.activate || !existing || existing.endpoint !== normalized.endpoint) throw new TtBindingError('INVALID_PAIRING');
+        this.requireMatchingNodeToken(existing);
+      }
       for (const n of nodesBefore) {
         if (existing && n.id === existing.id) continue;
         if (normalizeNodeEndpoint(n.endpoint) === normalized.endpoint && n.instanceId !== normalized.instanceId) {
@@ -1218,6 +1250,8 @@ export class ExternalBinding {
       const forbiddenValues: readonly string[] = [normalized.secret, normalized.uiToken];
       return this.host.withConnectionValidationSuspended('agy-tt-bind', async () => {
         await this.verifyPreparedRoute(op, routeBefore, signal);
+        const stagedTokenId = 'reset:' + txId;
+        let preserveStaged = false;
         try {
             op.idle();
             signal?.throwIfAborted();
@@ -1236,7 +1270,8 @@ export class ExternalBinding {
             tx = { ...tx, stage: 'AWAITING_APPROVAL' };
             await op.saveTx(tx);
             op.idle();
-            const probe = await op.wait(this.host.probeChatCompletionsStatus({
+            // The staged device key becomes valid only after server commit.
+            const probe = commitReset ? { ok: true as const } : await op.wait(this.host.probeChatCompletionsStatus({
               customUrl: normalized.v1Url, expectedV1Url: normalized.v1Url, secretId: stagedId, timeoutMs, signal,
             }));
             op.check();
@@ -1274,8 +1309,21 @@ export class ExternalBinding {
             const boundStore: TtExtensionStoreV2 = {
               schemaVersion: 2, nodes: nodesAfter, activeNodeId: targetNodeId, binding: bound,
             };
+            if (commitReset) {
+              // Keep COMMITTING and both keys durable until a response or authenticated probe resolves the outcome.
+              if (!saveToken(stagedTokenId).stored ||
+                  readNodeToken(stagedTokenId, this.options.storage)?.uiToken !== normalized.uiToken) {
+                throw new Error('Unable to stage device token');
+              }
+              const outcome = await commitReset();
+              preserveStaged = true;
+              if (outcome === 'unknown' || !saveToken(targetNodeId).stored) throw new TtBindingError('RECOVERY_REQUIRED');
+            }
             await op.saveStore(boundStore);
+            if (commitReset) tryDeleteNodeToken(stagedTokenId, this.options.storage);
           } catch (error) {
+            if (preserveStaged) throw error;
+            if (commitReset) tryDeleteNodeToken(stagedTokenId, this.options.storage);
             op.check();
             if (error instanceof UnsafeCleanup) await op.recovery(tx, error);
             else await op.rollbackCredential(tx);
@@ -1287,7 +1335,7 @@ export class ExternalBinding {
         const liveStore = cloneJson(op.expectedStore!);
         const liveNode = liveStore.nodes.find(n => n.id === targetNodeId);
         if (!liveNode) throw new Error('Committed node record missing');
-        const tokenResult = saveToken(targetNodeId);
+        const tokenResult = commitReset ? { stored: true, error: undefined } : saveToken(targetNodeId);
         const result: AddAndActivateResult = {
           store: liveStore,
           record: cloneJson(liveStore.binding),
@@ -1662,10 +1710,7 @@ export class ExternalBinding {
         await this.host.withConnectionValidationSuspended('agy-tt-delete', async () => {
           try {
             op.idle();
-            const restore = tx.originalSnapshot?.activeSecret?.original ?? null;
-            await op.remove(target.bridgeSecretId, restore);
-            op.idle();
-            this.host.restoreConnection(deriveRestoreSnapshot(tx.originalSnapshot!, target.v1Url));
+            await op.removeNodeSecret(tx);
             const nodesAfter = nodesBefore.filter(n => n.id !== target.id);
             this.host.removeBridgeProfile();
             const finalBinding = emptyBinding(txId, op.seq);
@@ -1700,8 +1745,7 @@ export class ExternalBinding {
         await this.host.withConnectionValidationSuspended('agy-tt-delete', async () => {
           try {
             op.idle();
-            await op.remove(target.bridgeSecretId, null);
-            op.idle();
+            await op.removeNodeSecret(tx);
             const nodesAfter = nodesBefore.filter(n => n.id !== target.id);
             const finalStore = this.buildInactiveDeleteResult(op, tx, storeBefore, nodesAfter);
             await op.saveStore(finalStore);
@@ -1762,6 +1806,38 @@ export class ExternalBinding {
         binding = store.binding;
       }
 
+      // A lost commit response must never cause blind removal of the only valid device key.
+      if (binding.stage === 'COMMITTING' && binding.operation === 'update_credentials' && binding.stagedSecretId) {
+        const slot = 'reset:' + binding.txId;
+        const staged = readNodeToken(slot, this.options.storage);
+        if (staged) {
+          const target = store.nodes.find(n => n.id === binding.targetNodeId);
+          if (!target || validateStoredNodeToken(staged, { ...target, clientId: this.options.clientId })) {
+            return { status: 'recovery_required' };
+          }
+          const probe = new TtNodeClient({ endpoint: target.endpoint, clientId: staged.clientId,
+            uiToken: staged.uiToken, fetchImpl: this.options.fetchImpl });
+          try {
+            if ((await probe.getHealth(signal)).instanceId !== target.instanceId) return { status: 'instance_mismatch' };
+            await probe.getAuthStatus(signal);
+            op.check();
+            const next = { ...target, bridgeSecretId: binding.stagedSecretId };
+            const promoted: BindingRecord = { ...binding, stage: 'BOUND', opSeq: op.seq,
+              bridgeSecretId: next.bridgeSecretId, stagedSecretId: null, pendingDeleteSecretId: target.bridgeSecretId,
+              previousBinding: null, operationSnapshot: null };
+            writeNodeToken(target.id, staged, this.options.storage);
+            await op.saveStore({ ...store, activeNodeId: target.id, binding: promoted,
+              nodes: store.nodes.map(n => n.id === target.id ? next : n) });
+            store = cloneJson(op.expectedStore!);
+            binding = store.binding;
+          } catch (error) {
+            if (!(error instanceof ExternalBridgeError && error.status === 401)) return { status: 'node_offline' };
+            // The staged token was never activated. Fall through to the normal credential rollback.
+          }
+          tryDeleteNodeToken(slot, this.options.storage);
+        }
+      }
+
       // Compatibility recovery: a durable BOUND commit with pending cleanup persisted as COMMITTING.
       if (binding.stage === 'COMMITTING' && binding.pendingDeleteSecretId && binding.targetNodeId) {
         const node = store.nodes.find(n => n.id === binding.targetNodeId);
@@ -1803,7 +1879,7 @@ export class ExternalBinding {
               try {
                 signal?.throwIfAborted();
                 op.idle();
-                if (binding.pendingDeleteSecretId) await op.remove(binding.pendingDeleteSecretId, null);
+                if (binding.pendingDeleteSecretId) await op.removeNodeSecret(binding);
                 op.idle();
                 const nodesAfter = store.nodes.filter(n => n.id !== binding.targetNodeId);
                 const finalStore = this.buildInactiveDeleteResult(op, binding, store, nodesAfter);

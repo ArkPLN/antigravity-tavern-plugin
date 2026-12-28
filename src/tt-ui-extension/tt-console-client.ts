@@ -1,10 +1,14 @@
+import { normalizeLanAccess } from '../shared/ui/acp-normalizers.js';
+import type { LanAccessUpdateRequest, LanAccessUpdateResponse } from '../shared/ui/acp-types.js';
 import {
   getCompiledStats,
   normalizePromptLayersConfig,
+  normalizeToolPromptItems,
   type AcpPromptLayersApiPayload,
   type AcpPromptLayersChatOverrideRequest,
   type AcpPromptLayersConfig,
   type PromptLayersScope,
+  type ToolPromptItem,
   type ToolPromptSyncRequest,
   type ToolPromptSyncResponse,
 } from '../shared/prompt-layers';
@@ -34,9 +38,12 @@ import type {
   AcpLogsResponse,
   AcpNodeActivateResponse,
   AcpNodeMutatePayload,
+  AcpNodePairingExportResponse,
   AcpNodesStateResponse,
   AcpNodeTestPayload,
   AcpNodeTestResponse,
+  NodePromptProfileResponse,
+  NodePromptProfileUpdateRequest,
   AcpPreferencesPatch,
   AcpPreferencesResponse,
   AcpPromptsResponse,
@@ -66,6 +73,10 @@ import {
 } from './external-client';
 import type { TtNodeRecord } from './external-binding';
 import type { NodeTestResult } from './external-panel';
+import {
+  buildLegacyNodePromptProfileSnapshot,
+  normalizeNodePromptProfileSnapshot,
+} from '../shared/prompt-profile';
 import type { TtPreferencesStore } from './tt-preferences';
 import type { TtUsageStore } from './tt-usage-store';
 import type { TtUsageSync } from './tt-usage-sync';
@@ -73,6 +84,153 @@ import type { TtUsageSync } from './tt-usage-sync';
 export const TT_SAVED_LOCAL_WAIT_SYNC_NOTICE = '配置已本地保存，待节点空闲自动同步';
 export const TT_INSECURE_TRANSPORT_ERROR =
   '公网明文 HTTP 禁止此敏感操作，请改用 HTTPS、局域网、VPN 或 SSH 隧道。';
+export const TT_ADMIN_REQUIRED_ERROR =
+  '当前设备为普通成员，仅首个管理员设备可执行此节点管理操作。';
+export const TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY = 'agy-tavern-bridge-tt:disabled-tool-prompts';
+const TEMPLATE_STORAGE_ERROR = '无法在本机保存禁用工具模板，请检查浏览器存储权限和剩余空间后重试。';
+
+export type TtConfigSyncFailureReason =
+  | 'ok'
+  | 'validation_error'
+  | 'busy'
+  | 'conflict'
+  | 'timeout'
+  | 'offline'
+  | 'network'
+  | 'other';
+
+export interface TtConfigSyncResult {
+  ok: boolean;
+  reason: TtConfigSyncFailureReason;
+  status?: number;
+  serverCode?: string;
+  message?: string;
+  promptLayersDirty: boolean;
+}
+
+/**
+ * Strip disabled tool prompt bodies before transmitting `promptLayers` to a remote node.
+ * Full disabled tool prompt templates remain preserved locally in TT storage and are
+ * merged back on read so re-enabling seamlessly restores and transmits their body.
+ */
+export function stripDisabledToolPromptsForRemote(
+  config: AcpPromptLayersConfig,
+): AcpPromptLayersConfig {
+  const normalized = normalizePromptLayersConfig(config);
+  if (!Array.isArray(normalized.toolPrompts) || normalized.toolPrompts.length === 0) {
+    return normalized;
+  }
+  const enabledOnly = normalized.toolPrompts.filter((item) => item.enabled === true);
+  if (enabledOnly.length === normalized.toolPrompts.length) {
+    return normalized;
+  }
+  return {
+    ...normalized,
+    toolPrompts: enabledOnly,
+  };
+}
+
+function mergeLocalDisabledToolPrompts(
+  payload: AcpPromptLayersApiPayload,
+  localItems: readonly ToolPromptItem[] | undefined,
+): AcpPromptLayersApiPayload {
+  if (!Array.isArray(localItems) || localItems.length === 0) return payload;
+  const localDisabled = localItems.filter((item) => item && item.enabled !== true);
+  if (localDisabled.length === 0) return payload;
+  const remoteItems = Array.isArray(payload.config.toolPrompts)
+    ? payload.config.toolPrompts
+    : [];
+  const seenIds = new Set(remoteItems.map((item) => item.id));
+  const merged: ToolPromptItem[] = remoteItems.map((item) => {
+    if (item.enabled !== true && !item.content.trim()) {
+      const localMatch = localDisabled.find((d) => d.id === item.id);
+      if (localMatch) return { ...localMatch, enabled: false };
+    }
+    return item;
+  });
+  for (const item of localDisabled) {
+    if (!seenIds.has(item.id)) {
+      merged.push({ ...item, enabled: false });
+      seenIds.add(item.id);
+    }
+  }
+  return {
+    ...payload,
+    config: {
+      ...payload.config,
+      toolPrompts: merged,
+    },
+  };
+}
+
+function promptLayersRemoteFingerprint(config: AcpPromptLayersConfig): string {
+  return JSON.stringify(stripDisabledToolPromptsForRemote(config));
+}
+
+function classifyConfigSyncError(error: unknown): {
+  reason: Exclude<TtConfigSyncFailureReason, 'ok'>;
+  status?: number;
+  serverCode?: string;
+  message?: string;
+} {
+  if (error instanceof ExternalBridgeError) {
+    const cleanMessage =
+      error.message && error.message !== error.kind ? error.message : undefined;
+    if (error.kind === 'timeout') {
+      return {
+        reason: 'timeout',
+        status: error.status,
+        serverCode: error.serverCode,
+        ...(cleanMessage ? { message: cleanMessage } : {}),
+      };
+    }
+    if (error.kind === 'offline') {
+      return {
+        reason: 'offline',
+        status: error.status,
+        serverCode: error.serverCode,
+        ...(cleanMessage ? { message: cleanMessage } : {}),
+      };
+    }
+    if (error.kind === 'network') {
+      return {
+        reason: 'network',
+        status: error.status,
+        serverCode: error.serverCode,
+        ...(cleanMessage ? { message: cleanMessage } : {}),
+      };
+    }
+    if (error.kind === 'bad_request' || error.status === 400) {
+      return {
+        reason: 'validation_error',
+        status: error.status ?? 400,
+        serverCode: error.serverCode,
+        ...(cleanMessage ? { message: cleanMessage } : {}),
+      };
+    }
+    if (error.kind === 'busy' || error.status === 409) {
+      const isConflict =
+        error.serverCode === 'stale_config_revision' ||
+        error.serverCode === 'config_conflict';
+      return {
+        reason: isConflict ? 'conflict' : 'busy',
+        status: error.status ?? 409,
+        serverCode: error.serverCode,
+        ...(cleanMessage ? { message: cleanMessage } : {}),
+      };
+    }
+    return {
+      reason: 'other',
+      status: error.status,
+      serverCode: error.serverCode,
+      ...(cleanMessage ? { message: cleanMessage } : {}),
+    };
+  }
+  return {
+    reason: 'other',
+    ...(error instanceof Error && error.message ? { message: error.message } : {}),
+  };
+}
 
 export interface TtConsoleActiveAuth {
   client: TtNodeClient;
@@ -107,9 +265,19 @@ export function mergeTtAccount(previous: AccountEvidence, next: AccountEvidence,
   const reset = login || signedOut || switched;
   const prior = reset ? null : previous.quota;
   const incoming = next.quota;
-  const usable = incoming?.available && !incoming.error;
-  const newer = !prior?.available || prior.error ||
-    (incoming?.fetchedAt ?? -1) >= (prior.fetchedAt ?? -1);
+  const usable = Boolean(incoming?.available && !incoming.error);
+  const incomingFetchedAt = typeof incoming?.fetchedAt === 'number' && Number.isFinite(incoming.fetchedAt)
+    ? incoming.fetchedAt
+    : null;
+  const priorFetchedAt = typeof prior?.fetchedAt === 'number' && Number.isFinite(prior.fetchedAt)
+    ? prior.fetchedAt
+    : null;
+  const newer = !prior?.available || Boolean(prior.error) ||
+    (incomingFetchedAt ?? -1) >= (priorFetchedAt ?? -1);
+  const strictlyNewer = !prior?.available || Boolean(prior.error) ||
+    (incomingFetchedAt !== null && (priorFetchedAt === null || incomingFetchedAt > priorFetchedAt));
+  const quotaFromServer = !signedOut && usable && newer;
+  const quotaFreshFromServer = !signedOut && usable && strictlyNewer;
   const authenticated = !signedOut && Boolean(login || state === 'authenticated' || next.authenticated ||
     label || usable || previous.authenticated);
   const authState: 'authenticated' | 'unauthenticated' | 'unknown' = signedOut
@@ -124,7 +292,9 @@ export function mergeTtAccount(previous: AccountEvidence, next: AccountEvidence,
     authState,
     accountLabel: signedOut ? '' : label || (reset ? '' : previous.accountLabel || ''),
     authenticated,
-    quota: signedOut ? null : usable && newer ? incoming : prior ?? null,
+    quota: signedOut ? null : quotaFromServer ? incoming! : prior ?? null,
+    quotaFromServer,
+    quotaFreshFromServer,
   };
 }
 
@@ -133,6 +303,9 @@ export interface TtConsoleHostBridge {
   getActiveNodeId(): string | null;
   isOffline(): boolean;
   supportsUsageDelta?(): boolean;
+  supportsHostLanAccess?(): boolean;
+  resetPairing?(node: TtNodeRecord, client: TtNodeClient): Promise<{ ok: boolean; error?: string }>;
+  supportsQuotaRefresh?(): boolean;
   isBusy(): boolean;
   isExternalRoute(): boolean;
   getActiveAuth(): TtConsoleActiveAuth | null;
@@ -178,14 +351,21 @@ export interface TtConsoleClientOptions {
 export type TtConsoleAdapter = ConsoleModalClient &
   PromptInspectorClient &
   ToolPromptSyncClient & {
+    supportsHostLanAccess(): boolean;
+    updateLanAccess(payload: LanAccessUpdateRequest): Promise<LanAccessUpdateResponse>;
+    clearNodeChatDisabledToolPrompts(node: { nodeId: string; instanceId: string }): void;
     noteQuotaSnapshot(quota: OfficialQuotaSnapshot | null): void;
     syncConfigIfDirty(options?: { timeoutMs?: number; silent?: boolean }): Promise<boolean>;
+    syncConfigIfDirtyDetailed(
+      options?: { timeoutMs?: number; silent?: boolean; forceAttempt?: boolean },
+    ): Promise<TtConfigSyncResult>;
     noteRemoteRuntimeState(
       nodeId: string,
       runtimeGeneration?: string,
       appliedConfigRevision?: string | number | null,
     ): void;
     hasPendingConfigSync(): boolean;
+    hasPendingPromptLayersSync(): boolean;
   };
 
 const EMPTY_QUOTA: OfficialQuotaSnapshot = {
@@ -236,6 +416,10 @@ function describeClientError(error: unknown, fallback: string): string {
     switch (error.kind) {
       case 'insecure_transport_forbidden':
         return TT_INSECURE_TRANSPORT_ERROR;
+      case 'forbidden':
+        return error.serverCode === 'admin_required'
+          ? TT_ADMIN_REQUIRED_ERROR
+          : '节点拒绝访问，请检查网络与节点配置。';
       case 'acp_auth_required':
         return '节点需要登录 ACP，请先完成登录后重试。';
       case 'unauthorized':
@@ -247,7 +431,9 @@ function describeClientError(error: unknown, fallback: string): string {
           ? '未找到对应会话的提示词记录（可能已过期或被清理）。'
           : '该节点尚未升级控制台接口，请升级 remote-node 后重试。';
       case 'busy':
-        return '节点正忙，请稍后重试。';
+        return error.serverCode === 'cannot_revoke_last_admin'
+          ? '不能吊销最后一个管理员设备。'
+          : '节点正忙，请稍后重试。';
       case 'rate_limited':
         return error.retryAfterSec && error.retryAfterSec > 0
           ? '请求频繁，请等待 ' + error.retryAfterSec + ' 秒再试。'
@@ -285,9 +471,6 @@ function buildLocalPromptLayersPayload(
 /**
  * Create the thin TT ConsoleModalClient + PromptInspectorClient + ToolPromptSyncClient adapter.
  *
- * Intentionally omits ST-only methods (`exportAcpNodePairing`, `getLanAccessStatus`,
- * `setLanAccess`, `getSystemUpdateStatus`, `checkSystemUpdate`, `triggerSystemUpdate`,
- * `upgradeSystemAgy`) so the shared 5-Tab console stays cleanly scoped to TauriTavern.
  */
 export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsoleAdapter {
   const { host, preferences, usageStore, usageSync, now = Date.now } = options;
@@ -315,15 +498,121 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
   }
 
   const confirmed = new Map<string, { revision: number; runtimeGeneration: string }>();
-  const configQueues = new Map<string, Promise<boolean>>();
+  const confirmedPromptLayers = new Map<
+    string,
+    { revision: number; runtimeGeneration: string; fingerprint: string }
+  >();
+  const configQueues = new Map<string, Promise<TtConfigSyncResult>>();
   const configKey = (node: { nodeId: string; instanceId: string }) =>
     [preferences.getClientId(), node.nodeId, node.instanceId].join(':');
+
+  // Local disabled tool prompt templates for per-chat overrides (memory + StorageLike persistence).
+  const chatDisabledToolPromptsMem = new Map<string, { updatedAt: number; items: ToolPromptItem[] }>();
+  const chatDisabledKey = (node: { nodeId: string; instanceId: string }, chatKey: string) =>
+    configKey(node) + '::' + chatKey.trim();
+
+  function readPersistedChatDisabledMap(required = false): Record<string, { updatedAt: number; items: ToolPromptItem[] }> {
+    const out: Record<string, { updatedAt: number; items: ToolPromptItem[] }> = {};
+    try {
+      const raw = host.getStorage()?.getItem(TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { v?: unknown; chats?: Record<string, unknown> } | null;
+        if (parsed && parsed.v === 1 && parsed.chats && typeof parsed.chats === 'object' && !Array.isArray(parsed.chats)) {
+          for (const [k, entry] of Object.entries(parsed.chats)) {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+            const rec = entry as { updatedAt?: unknown; items?: unknown };
+            const items = normalizeToolPromptItems(rec.items).filter((item) => item.enabled !== true);
+            if (items.length === 0) continue;
+            const updatedAt = typeof rec.updatedAt === 'number' && Number.isFinite(rec.updatedAt) ? rec.updatedAt : 0;
+            out[k] = { updatedAt, items };
+          }
+        } else if (required) {
+          throw new Error(TEMPLATE_STORAGE_ERROR);
+        }
+      }
+    } catch {
+      if (required) throw new Error(TEMPLATE_STORAGE_ERROR);
+    }
+    return out;
+  }
+
+  function writePersistedChatDisabledMap(
+    map: Record<string, { updatedAt: number; items: ToolPromptItem[] }>,
+    required = false,
+  ): void {
+    try {
+      const storage = host.getStorage();
+      if (!storage) throw new Error(TEMPLATE_STORAGE_ERROR);
+      if (Object.keys(map).length === 0) {
+        storage.removeItem(TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY);
+        return;
+      }
+      storage.setItem(TT_DISABLED_TOOL_PROMPTS_STORAGE_KEY, JSON.stringify({ v: 1, chats: map }));
+    } catch {
+      if (required) throw new Error(TEMPLATE_STORAGE_ERROR);
+    }
+  }
+
+  function getChatDisabledToolPrompts(
+    node: { nodeId: string; instanceId: string },
+    chatKey: string,
+  ): ToolPromptItem[] {
+    const key = chatDisabledKey(node, chatKey);
+    const inMem = chatDisabledToolPromptsMem.get(key);
+    if (inMem) return inMem.items.map((item) => ({ ...item, enabled: false }));
+    const persisted = readPersistedChatDisabledMap()[key];
+    if (!persisted) return [];
+    chatDisabledToolPromptsMem.set(key, persisted);
+    return persisted.items.map((item) => ({ ...item, enabled: false }));
+  }
+
+  function setChatDisabledToolPrompts(
+    node: { nodeId: string; instanceId: string },
+    chatKey: string,
+    items: readonly ToolPromptItem[] | undefined,
+  ): void {
+    const key = chatDisabledKey(node, chatKey);
+    const disabled = normalizeToolPromptItems(items).filter((item) => item.enabled !== true);
+    const persisted = readPersistedChatDisabledMap(disabled.length > 0);
+    if (disabled.length === 0) {
+      chatDisabledToolPromptsMem.delete(key);
+      delete persisted[key];
+    } else {
+      const entry = { updatedAt: now(), items: disabled };
+      persisted[key] = entry;
+      writePersistedChatDisabledMap(persisted, true);
+      chatDisabledToolPromptsMem.set(key, entry);
+      return;
+    }
+    writePersistedChatDisabledMap(persisted);
+  }
+
+  function clearNodeChatDisabledToolPrompts(node: { nodeId: string; instanceId: string }): void {
+    const prefix = configKey(node) + '::';
+    for (const k of Array.from(chatDisabledToolPromptsMem.keys())) {
+      if (k.startsWith(prefix)) chatDisabledToolPromptsMem.delete(k);
+    }
+    const persisted = readPersistedChatDisabledMap();
+    let changed = false;
+    for (const k of Object.keys(persisted)) {
+      if (k.startsWith(prefix)) {
+        delete persisted[k];
+        changed = true;
+      }
+    }
+    if (changed) writePersistedChatDisabledMap(persisted);
+  }
 
   function isCurrent(a: TtConsoleActiveAuth): boolean {
     return host.getActiveAuth() === a && host.getActiveNodeId() === a.nodeId;
   }
 
   let mutationSeq = 0, statusSeq = 0, quotaSeq = 0;
+  const quotaForbidden = new Set<string>();
+  const supportsQuotaRefresh = () => {
+    const active = host.getActiveAuth();
+    return host.supportsQuotaRefresh?.() !== false && !(active && quotaForbidden.has(configKey(active)));
+  };
   let quotaInFlight: {
     auth: TtConsoleActiveAuth;
     epoch: number | undefined;
@@ -453,10 +742,27 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
     const node = host.getNodes().find(n => n.id === nodeId);
     if (!node) return;
     const key = configKey({ nodeId, instanceId: node.instanceId });
-    const rev = preferences.getRevision();
+    const snap = preferences.getSnapshot();
+    const rev = snap.revision;
     const last = confirmed.get(key);
-    if (appliedConfigRevision === rev) confirmed.set(key, { revision: rev, runtimeGeneration });
-    else if (last?.runtimeGeneration !== runtimeGeneration || appliedConfigRevision !== undefined) confirmed.delete(key);
+    const lastPrompt = confirmedPromptLayers.get(key);
+    // 普通偏好同步失败会清除 confirmed，独立核对正文所属的运行实例和版本。
+    if (lastPrompt && (lastPrompt.runtimeGeneration !== runtimeGeneration ||
+        (appliedConfigRevision !== undefined && (typeof appliedConfigRevision !== 'number' ||
+          appliedConfigRevision < lastPrompt.revision)))) {
+      confirmedPromptLayers.delete(key);
+    }
+    if (appliedConfigRevision === rev) {
+      // 同版本可能来自其他标签页，心跳只能延续已经核对过的正文。
+      if (snap.promptLayers.initialized &&
+          confirmedPromptLayers.get(key)?.fingerprint !== promptLayersRemoteFingerprint(snap.promptLayers.config)) {
+        confirmed.delete(key);
+        return;
+      }
+      confirmed.set(key, { revision: rev, runtimeGeneration });
+    } else if (last?.runtimeGeneration !== runtimeGeneration || appliedConfigRevision !== undefined) {
+      confirmed.delete(key);
+    }
   }
 
   function hasPendingConfigSync(): boolean {
@@ -466,10 +772,39 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
     return !a || confirmed.get(configKey(a))?.revision !== snap.revision;
   }
 
+  function hasPendingPromptLayersSync(a = host.getActiveAuth()): boolean {
+    const snap = preferences.getSnapshot();
+    if (snap.promptLayers.initialized !== true) return false;
+    if (!a) return true;
+    const entry = confirmedPromptLayers.get(configKey(a));
+    if (!entry) return true;
+    return entry.fingerprint !== promptLayersRemoteFingerprint(snap.promptLayers.config);
+  }
+
+  function formatLocalSyncFailureToast(result: TtConfigSyncResult): string {
+    if (result.reason === 'validation_error') {
+      const detail = result.message || (result.serverCode === 'AGENTS_MD_TOO_LARGE'
+        ? 'AGENTS.md 超出 24,000 字节上限'
+        : '');
+      return detail
+        ? '配置已本地保存，但未通过节点校验：' + detail
+        : '配置已本地保存，但未通过节点校验，请检查配置后重试';
+    }
+    if (result.reason === 'conflict') {
+      return '配置版本冲突，请重新保存或稍后重试同步';
+    }
+    return TT_SAVED_LOCAL_WAIT_SYNC_NOTICE;
+  }
+
   async function pushConfigSnapshot(
     activeAuth: TtConsoleActiveAuth, key: string, opts: { timeoutMs?: number },
-  ): Promise<boolean> {
+  ): Promise<TtConfigSyncResult> {
     const snap = preferences.getSnapshot();
+    const sanitizedPromptLayers =
+      snap.promptLayers.initialized === true
+        ? stripDisabledToolPromptsForRemote(snap.promptLayers.config)
+        : undefined;
+    const sentFingerprint = sanitizedPromptLayers ? JSON.stringify(sanitizedPromptLayers) : null;
     const client = opts.timeoutMs
       ? new TtNodeClient({
           endpoint: activeAuth.endpoint,
@@ -490,19 +825,103 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
             acpKeepAlive: snap.preferences.acpKeepAlive,
             compatAssistantPrefill: snap.preferences.compatAssistantPrefill,
           },
-          ...(snap.promptLayers.initialized === true ? { promptLayers: snap.promptLayers.config } : {}),
+          ...(sanitizedPromptLayers ? { promptLayers: sanitizedPromptLayers } : {}),
         },
         host.getSignal(),
       );
-      if (!isCurrent(activeAuth) || key !== configKey(activeAuth)) return false;
+      if (!isCurrent(activeAuth) || key !== configKey(activeAuth)) {
+        return {
+          ok: false,
+          reason: 'other',
+          promptLayersDirty: hasPendingPromptLayersSync(),
+        };
+      }
+      if (sentFingerprint !== null && applied.promptLayers !== undefined) {
+        const remote = 'config' in applied.promptLayers ? applied.promptLayers.config : applied.promptLayers;
+        if (promptLayersRemoteFingerprint(remote) !== sentFingerprint) {
+          confirmed.delete(key);
+          confirmedPromptLayers.delete(key);
+          return { ok: false, reason: 'conflict', promptLayersDirty: true };
+        }
+      }
       confirmed.set(key, { revision: snap.revision, runtimeGeneration: applied.runtimeGeneration });
+      if (sentFingerprint !== null) {
+        confirmedPromptLayers.set(key, {
+          revision: snap.revision,
+          runtimeGeneration: applied.runtimeGeneration,
+          fingerprint: sentFingerprint,
+        });
+      }
       if (applied.preferences && preferences.getRevision() === snap.revision) {
         host.onPreferencesApplied?.(applied.preferences);
       }
-      return true;
-    } catch {
-      confirmed.delete(key);
-      return false;
+      return { ok: true, reason: 'ok', promptLayersDirty: false };
+    } catch (error) {
+      const classified = classifyConfigSyncError(error);
+      if (isCurrent(activeAuth) && key === configKey(activeAuth)) {
+        confirmed.delete(key);
+        if (classified.reason === 'conflict' && confirmedPromptLayers.get(key)?.fingerprint !== sentFingerprint) {
+          confirmedPromptLayers.delete(key);
+        }
+      }
+      return {
+        ok: false,
+        ...classified,
+        promptLayersDirty: hasPendingPromptLayersSync(activeAuth),
+      };
+    }
+  }
+
+  async function syncConfigIfDirtyDetailed(
+    opts: { timeoutMs?: number; silent?: boolean; forceAttempt?: boolean } = {},
+    a = host.getActiveAuth(),
+  ): Promise<TtConfigSyncResult> {
+    if (!a || !isCurrent(a)) {
+      const res: TtConfigSyncResult = {
+        ok: false,
+        reason: 'offline',
+        promptLayersDirty: hasPendingPromptLayersSync(a),
+      };
+      if (opts.silent === false) host.toast(formatLocalSyncFailureToast(res));
+      return res;
+    }
+    if (host.isOffline() && opts.forceAttempt !== true) {
+      const res: TtConfigSyncResult = {
+        ok: false,
+        reason: 'offline',
+        promptLayersDirty: hasPendingPromptLayersSync(a),
+      };
+      if (opts.silent === false) host.toast(formatLocalSyncFailureToast(res));
+      return res;
+    }
+    const key = configKey(a);
+    const previous = configQueues.get(key) ?? Promise.resolve<TtConfigSyncResult>({
+      ok: true,
+      reason: 'ok',
+      promptLayersDirty: false,
+    });
+    const task = previous.then(async (): Promise<TtConfigSyncResult> => {
+      while (isCurrent(a) && key === configKey(a) && (!host.isOffline() || opts.forceAttempt === true)) {
+        if (!hasPendingConfigSync()) {
+          return { ok: true, reason: 'ok', promptLayersDirty: false };
+        }
+        const revision = preferences.getRevision();
+        const res = await pushConfigSnapshot(a, key, opts);
+        if (preferences.getRevision() === revision) return res;
+      }
+      return {
+        ok: false,
+        reason: host.isOffline() ? 'offline' : 'other',
+        promptLayersDirty: hasPendingPromptLayersSync(a),
+      };
+    });
+    configQueues.set(key, task);
+    try {
+      const res = await task;
+      if (!res.ok && opts.silent === false) host.toast(formatLocalSyncFailureToast(res));
+      return res;
+    } finally {
+      if (configQueues.get(key) === task) configQueues.delete(key);
     }
   }
 
@@ -510,29 +929,8 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
     opts: { timeoutMs?: number; silent?: boolean } = {},
     a = host.getActiveAuth(),
   ): Promise<boolean> {
-    if (!a || !isCurrent(a) || host.isOffline()) {
-      if (opts.silent === false) host.toast(TT_SAVED_LOCAL_WAIT_SYNC_NOTICE);
-      return false;
-    }
-    const key = configKey(a);
-    const previous = configQueues.get(key) ?? Promise.resolve(true);
-    const task = previous.then(async () => {
-      while (isCurrent(a) && key === configKey(a) && !host.isOffline()) {
-        if (!hasPendingConfigSync()) return true;
-        const revision = preferences.getRevision();
-        const ok = await pushConfigSnapshot(a, key, opts);
-        if (preferences.getRevision() === revision) return ok;
-      }
-      return false;
-    });
-    configQueues.set(key, task);
-    try {
-      const ok = await task;
-      if (!ok && opts.silent === false) host.toast(TT_SAVED_LOCAL_WAIT_SYNC_NOTICE);
-      return ok;
-    } finally {
-      if (configQueues.get(key) === task) configQueues.delete(key);
-    }
+    const res = await syncConfigIfDirtyDetailed(opts, a);
+    return res.ok;
   }
 
   function mapNodeTestToResponse(result: NodeTestResult, node: TtNodeRecord): AcpNodeTestResponse {
@@ -561,11 +959,35 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
     };
   }
 
+  const supportsHostLanAccess = () => host.supportsHostLanAccess?.() === true;
+  async function hostLan(payload?: LanAccessUpdateRequest) {
+    const active = host.getActiveAuth();
+    if (!active || !isCurrent(active) || !supportsHostLanAccess()) throw new Error('host_lan_access_unavailable');
+    try {
+      const result = payload
+        ? await active.client.updateHostLanAccess(payload, host.getSignal())
+        : await active.client.getHostLanAccess(host.getSignal());
+      if (!isCurrent(active)) throw new Error('active_node_changed');
+      return result;
+    } catch (error) {
+      const message = error instanceof ExternalBridgeError && error.serverCode === 'PASSWORD_REQUIRED'
+        ? '请先设置 SillyTavern 访问密码。' : describeClientError(error, '无法管理宿主机局域网访问。');
+      return normalizeLanAccess({ message, readable: false, allowNoPassword: false });
+    }
+  }
+
   const adapter: TtConsoleAdapter = {
+    supportsHostLanAccess,
+    getLanAccessStatus: () => hostLan(),
+    updateLanAccess: hostLan,
+    setLanAccess: hostLan,
     noteQuotaSnapshot,
     syncConfigIfDirty,
+    syncConfigIfDirtyDetailed,
+    clearNodeChatDisabledToolPrompts,
     noteRemoteRuntimeState,
     hasPendingConfigSync,
+    hasPendingPromptLayersSync,
 
     /* ---------------------------------------------------------------- *
      * Usage Dashboard / Scope / Clear / Archive (local IndexedDB store)
@@ -742,6 +1164,77 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
      * Preferences & Prompt Layers (local-first + /tt/ui/config/apply)
      * ---------------------------------------------------------------- */
 
+    async getNodePromptProfile(): Promise<NodePromptProfileResponse> {
+      const target = host.getActiveAuth();
+      if (!target || host.isOffline()) {
+        return { ok: false, error: '当前未连接到运行节点。' };
+      }
+      try {
+        const res = await target.client.getPromptProfile(host.getSignal());
+        const normalized = normalizeNodePromptProfileSnapshot(res.promptProfile);
+        if (normalized) {
+          return { ok: true, promptProfile: { ...normalized, nodeId: target.nodeId } };
+        }
+        return {
+          ok: true,
+          promptProfile: buildLegacyNodePromptProfileSnapshot(target.nodeId),
+        };
+      } catch (error) {
+        if (error instanceof ExternalBridgeError && error.status === 404) {
+          return {
+            ok: true,
+            promptProfile: buildLegacyNodePromptProfileSnapshot(target.nodeId),
+          };
+        }
+        return { ok: false, error: describeClientError(error, '读取节点提示词档位失败。') };
+      }
+    },
+
+    async updateNodePromptProfile(
+      patch: NodePromptProfileUpdateRequest,
+    ): Promise<NodePromptProfileResponse> {
+      const target = host.getActiveAuth();
+      if (!target || host.isOffline()) {
+        return { ok: false, error: '当前未连接到运行节点，无法修改节点档位。' };
+      }
+      if (patch.nodeId && patch.nodeId !== target.nodeId) {
+        return {
+          ok: false,
+          errorCode: 'NODE_MISMATCH',
+          error: '当前活跃节点已切换，请刷新最新节点状态后再试。',
+        };
+      }
+      const { nodeId: _ignored, ...nodePatch } = patch;
+      try {
+        const res = await target.client.updatePromptProfile(nodePatch, host.getSignal());
+        const normalized = normalizeNodePromptProfileSnapshot(res.promptProfile);
+        return {
+          ok: res.ok === true,
+          promptProfile: normalized ? { ...normalized, nodeId: target.nodeId } : null,
+          processRestarted: res.processRestarted === true,
+          sessionResetRequired: res.sessionResetRequired === true,
+        };
+      } catch (error) {
+        const errCode = error instanceof ExternalBridgeError ? (error.serverCode ?? '') : '';
+        let latest = null;
+        if (error instanceof ExternalBridgeError && error.status === 409) {
+          try {
+            const refreshed = await target.client.getPromptProfile(host.getSignal());
+            const normalized = normalizeNodePromptProfileSnapshot(refreshed.promptProfile);
+            if (normalized) latest = { ...normalized, nodeId: target.nodeId };
+          } catch {
+            // ignore refresh failure
+          }
+        }
+        return {
+          ok: false,
+          ...(errCode ? { errorCode: errCode } : {}),
+          error: describeClientError(error, '修改节点提示词档位失败。'),
+          ...(latest ? { promptProfile: latest } : {}),
+        };
+      }
+    },
+
     async setAcpPreferences(payload: boolean | AcpPreferencesPatch): Promise<AcpPreferencesResponse> {
       const patch: AcpPreferencesPatch =
         typeof payload === 'boolean' ? { compatAssistantPrefill: payload } : payload ?? {};
@@ -780,7 +1273,11 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
               { scope: 'chat', chatKey: opts.chatKey },
               host.getSignal(),
             );
-            return normalizeAcpPromptLayersPayload(remote);
+            const normalized = normalizeAcpPromptLayersPayload(remote);
+            const localDisabled = normalized.hasOverride
+              ? getChatDisabledToolPrompts(activeAuth, opts.chatKey)
+              : preferences.getSnapshot().promptLayers.config.toolPrompts;
+            return mergeLocalDisabledToolPrompts(normalized, localDisabled);
           } catch {
             // Offline or unreachable: fall back to local global snapshot.
           }
@@ -803,7 +1300,12 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
           await preferences.updatePromptLayers(normalized.config, { markInitialized: true });
           return local();
         }
-        return hasPendingConfigSync() ? local() : normalized;
+        return hasPendingConfigSync()
+          ? local()
+          : mergeLocalDisabledToolPrompts(
+              normalized,
+              preferences.getSnapshot().promptLayers.config.toolPrompts,
+            );
       } catch {
         return local();
       }
@@ -818,21 +1320,46 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
           ? { scope: rawOptions.trim() ? 'chat' : 'global', chatKey: rawOptions.trim() }
           : rawOptions ?? {};
 
-      // Per-chat override lives on the active remote node.
+      // Per-chat override lives on the active remote node, while disabled tool prompt bodies stay local in TT.
       if (opts.scope === 'chat' && opts.chatKey) {
         const activeAuth = host.getActiveAuth();
         if (!activeAuth || host.isOffline()) {
           throw new Error('节点离线，无法保存当前对话的独立提示词覆盖。');
         }
-        const saved = await activeAuth.client.savePromptLayers(
-          config,
-          { scope: 'chat', chatKey: opts.chatKey, chatLabel: opts.chatLabel },
-          host.getSignal(),
+        const normalizedFull = normalizePromptLayersConfig(config);
+        const previousDisabled = getChatDisabledToolPrompts(activeAuth, opts.chatKey);
+        const previousIds = new Set(previousDisabled.map(item => item.id));
+        const disabled = normalizedFull.toolPrompts?.filter(item => !item.enabled) ?? [];
+        const added = disabled.filter(item => !previousIds.has(item.id));
+        // Keep both sets recoverable if the node applies the save but the response times out.
+        if (added.length) {
+          setChatDisabledToolPrompts(activeAuth, opts.chatKey, [...previousDisabled, ...added]);
+        }
+        const sanitizedForRemote = stripDisabledToolPromptsForRemote(normalizedFull);
+        let saved;
+        try {
+          saved = await activeAuth.client.savePromptLayers(
+            sanitizedForRemote,
+            { scope: 'chat', chatKey: opts.chatKey, chatLabel: opts.chatLabel },
+            host.getSignal(),
+          );
+        } catch (error) {
+          if (added.length && error instanceof ExternalBridgeError && error.status && error.kind !== 'timeout') {
+            setChatDisabledToolPrompts(activeAuth, opts.chatKey, previousDisabled);
+          }
+          throw error;
+        }
+        if (previousDisabled.length || !disabled.length) {
+          setChatDisabledToolPrompts(activeAuth, opts.chatKey, disabled);
+        }
+        return mergeLocalDisabledToolPrompts(
+          normalizeAcpPromptLayersPayload(saved),
+          normalizedFull.toolPrompts,
         );
-        return normalizeAcpPromptLayersPayload(saved);
       }
 
-      // Global prompt layers: save locally FIRST, then apply snapshot to active node.
+      // Global prompt layers: save full config (including disabled tool prompt bodies) locally FIRST,
+      // then push stripped snapshot to active node.
       const target = host.getActiveAuth();
       const updated = await preferences.updatePromptLayers(config, { markInitialized: true });
       await syncConfigIfDirty({ silent: false }, target);
@@ -847,7 +1374,27 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
         throw new Error('节点离线，无法切换对话独立提示词定制。');
       }
       const res = await activeAuth.client.updatePromptLayersChatOverride(request, host.getSignal());
-      return normalizeAcpPromptLayersPayload(res);
+      const normalized = normalizeAcpPromptLayersPayload(res);
+      const chatKey = typeof request.chatKey === 'string' ? request.chatKey.trim() : '';
+      if (chatKey) {
+        if (request.action === 'reset') {
+          setChatDisabledToolPrompts(activeAuth, chatKey, []);
+          return mergeLocalDisabledToolPrompts(
+            normalized,
+            preferences.getSnapshot().promptLayers.config.toolPrompts,
+          );
+        }
+        if (request.action === 'enable') {
+          if (request.copyFrom === 'empty') {
+            setChatDisabledToolPrompts(activeAuth, chatKey, []);
+            return normalized;
+          }
+          const globalItems = preferences.getSnapshot().promptLayers.config.toolPrompts;
+          setChatDisabledToolPrompts(activeAuth, chatKey, globalItems);
+          return mergeLocalDisabledToolPrompts(normalized, globalItems);
+        }
+      }
+      return normalized;
     },
 
     async triggerPromptLayersTail(opts?: { cancel?: boolean; chatKey?: string }) {
@@ -1018,7 +1565,10 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
       const target = host.getNodes().find((n) => n.id === id);
       const res = await host.deleteNode(id);
       if (res.ok && target) {
-        confirmed.delete(configKey({ nodeId: id, instanceId: target.instanceId }));
+        const key = configKey({ nodeId: id, instanceId: target.instanceId });
+        confirmed.delete(key);
+        confirmedPromptLayers.delete(key);
+        clearNodeChatDisabledToolPrompts({ nodeId: id, instanceId: target.instanceId });
         // Retain historical usage records & archives; only mark nodeHistory entry deleted.
         await usageStore.recordNodeMeta({
           nodeId: target.id,
@@ -1032,6 +1582,59 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
         ...(res.error ? { error: res.error } : {}),
         ...(res.errorCode ? { errorCode: res.errorCode } : {}),
       });
+    },
+
+    async supportsPairingReset(id: string) {
+      const node = host.getNodes().find(n => n.id === id);
+      if (!node || !host.resetPairing || !allowsRemoteWebLogin(node.endpoint)) return false;
+      const health = await createClientForNode(node)?.getHealth(host.getSignal());
+      return health?.instanceId === node.instanceId && health.capabilities?.pairingReset === true;
+    },
+
+    async resetAcpNodePairing(id: string) {
+      const node = host.getNodes().find(n => n.id === id);
+      if (!node || !host.resetPairing || !allowsRemoteWebLogin(node.endpoint)) return { ok: false };
+      const client = createClientForNode(node);
+      return client ? host.resetPairing(node, client) : { ok: false, error: '节点未连接。' };
+    },
+
+    async exportAcpNodePairing(id: string): Promise<AcpNodePairingExportResponse> {
+      const node = host.getNodes().find((n) => n.id === id);
+      if (!node) {
+        return { ok: false, errorCode: 'NODE_NOT_FOUND', error: '目标节点不存在。' };
+      }
+      const client = createClientForNode(node);
+      if (!client) {
+        return { ok: false, error: '节点未连接或缺少访问令牌。' };
+      }
+      if (!allowsRemoteWebLogin(node.endpoint)) {
+        return { ok: false, errorCode: 'INSECURE_TRANSPORT', error: TT_INSECURE_TRANSPORT_ERROR };
+      }
+      try {
+        const res = await client.exportPairing(
+          { name: node.name, endpoint: node.endpoint },
+          host.getSignal(),
+        );
+        return {
+          ok: true,
+          id: node.id,
+          pairingUri: res.pairingUri,
+          hasCaPem: Boolean(res.hasCaPem),
+          ...(res.loopbackOnly !== undefined ? { loopbackOnly: Boolean(res.loopbackOnly) } : {}),
+        };
+      } catch (error) {
+        if (error instanceof ExternalBridgeError && error.status === 404) {
+          return {
+            ok: false,
+            errorCode: 'NODE_UPGRADE_REQUIRED',
+            error: '目标节点版本偏旧，暂不支持在线导出配对串，请先更新该节点。',
+          };
+        }
+        return {
+          ok: false,
+          error: describeClientError(error, '导出配对串失败，请稍后重试。'),
+        };
+      }
     },
 
     async testAcpNode(idOrDraft: string | AcpNodeTestPayload): Promise<AcpNodeTestResponse> {
@@ -1378,6 +1981,7 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
       }
     },
 
+    supportsQuotaRefresh,
     async refreshAcpQuota(): Promise<AcpQuotaRefreshResponse> {
       const activeAuth = host.getActiveAuth();
       if (!activeAuth || host.isOffline()) {
@@ -1396,6 +2000,9 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
       ) {
         return quotaInFlight.promise;
       }
+      if (!supportsQuotaRefresh()) {
+        return { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA };
+      }
       host.onQuotaRefreshAttempt?.(activeAuth.nodeId);
       const seq = ++quotaSeq;
       const stale = { ok: false, refreshed: false, cooldown: false, quota: EMPTY_QUOTA };
@@ -1408,6 +2015,10 @@ export function createTtConsoleClient(options: TtConsoleClientOptions): TtConsol
           return { ...merged, activeNodeId: activeAuth.nodeId };
         } catch (error) {
           if (!isCurrent(activeAuth) || seq !== quotaSeq || epoch !== host.getAccountEpoch?.()) return stale;
+          if (error instanceof ExternalBridgeError && error.status === 403 && error.serverCode === 'embedded_host_forbidden') {
+            quotaForbidden.add(configKey(activeAuth));
+            return stale;
+          }
           return {
             ok: false,
             refreshed: false,

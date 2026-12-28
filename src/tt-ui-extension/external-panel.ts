@@ -268,7 +268,7 @@ export function mountExternalPanel(doc: Document, actions: ExternalPanelActions)
 
     drawerRecovery.hidden = !needsRecovery;
     drawerReason.textContent = needsRecovery
-      ? v.recoveryReason || '存在未完成的绑定事务，请点击下方按钮重试恢复。'
+      ? v.recoveryReason || '存在未完成的绑定事务，请点击「一键重试恢复」。'
       : '';
     drawerRetry.disabled = v.working;
   }

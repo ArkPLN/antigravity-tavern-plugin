@@ -11,12 +11,20 @@ import {
   REMOTE_NODE_DEFAULT_PORT,
   encodeRemoteNodePairingUri,
 } from '../shared/remote-node-protocol.js';
+import {
+  REMOTE_NODE_PAIR_META_FILE_NAME,
+  deriveFallbackPairingEndpoint,
+  readRemoteNodePairMeta,
+  writeRemoteNodePairMeta,
+  type RemoteNodePairMeta,
+} from './pair-meta.js';
 import { createRemoteNodeServer } from './server.js';
 import type { RemoteNodeServerHandle } from './server.js';
 import { readTtInstanceMetadata, rotateTtBridgeCredentials } from './tt-bridge.js';
 
 export const REMOTE_NODE_CONFIG_FILE_NAME = 'node-config.json';
-export const REMOTE_NODE_PAIR_META_FILE_NAME = 'node-pair-meta.json';
+export { REMOTE_NODE_PAIR_META_FILE_NAME, readRemoteNodePairMeta, writeRemoteNodePairMeta };
+export type { RemoteNodePairMeta };
 
 export interface RemoteNodeCliOptions {
   host: string;
@@ -38,17 +46,6 @@ export interface RemoteNodeConfigFile {
   version: 1;
   secret: string;
   createdAt: number;
-}
-
-export interface RemoteNodePairMeta {
-  version: 1;
-  publicEndpoint?: string;
-  nodeName?: string;
-  bindHost?: string;
-  port?: number;
-  useTls?: boolean;
-  tlsCertPath?: string;
-  updatedAt?: number;
 }
 
 export interface EnsureRemoteNodeConfigResult {
@@ -270,75 +267,6 @@ export interface StartRemoteNodeCliResult {
   configPath: string;
   created: boolean;
   handle: RemoteNodeServerHandle | null;
-}
-
-function deriveFallbackPairingEndpoint(host: string, port: number, useTls: boolean): string {
-  const scheme = useTls ? 'https' : 'http';
-  const trimmedHost = host.trim() || REMOTE_NODE_DEFAULT_HOST;
-  const connectHost =
-    trimmedHost === '0.0.0.0' || trimmedHost === '::' ? '127.0.0.1' : trimmedHost;
-  const formattedHost =
-    connectHost.includes(':') && !connectHost.startsWith('[')
-      ? `[${connectHost}]`
-      : connectHost;
-  return `${scheme}://${formattedHost}:${port}`;
-}
-
-export function readRemoteNodePairMeta(dataDir: string): RemoteNodePairMeta | null {
-  const resolvedDir = path.resolve(dataDir);
-  const metaPath = path.join(resolvedDir, REMOTE_NODE_PAIR_META_FILE_NAME);
-  if (!fs.existsSync(metaPath)) {
-    return null;
-  }
-  try {
-    const raw = fs.readFileSync(metaPath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<RemoteNodePairMeta>;
-    if (!parsed || typeof parsed !== 'object') {
-      return null;
-    }
-    return {
-      version: 1,
-      ...(typeof parsed.publicEndpoint === 'string' && parsed.publicEndpoint.trim()
-        ? { publicEndpoint: parsed.publicEndpoint.trim() }
-        : {}),
-      ...(typeof parsed.nodeName === 'string' && parsed.nodeName.trim()
-        ? { nodeName: parsed.nodeName.trim() }
-        : {}),
-      ...(typeof parsed.bindHost === 'string' && parsed.bindHost.trim()
-        ? { bindHost: parsed.bindHost.trim() }
-        : {}),
-      ...(typeof parsed.port === 'number' && Number.isInteger(parsed.port) && parsed.port > 0
-        ? { port: parsed.port }
-        : {}),
-      ...(typeof parsed.useTls === 'boolean' ? { useTls: parsed.useTls } : {}),
-      ...(typeof parsed.tlsCertPath === 'string' && parsed.tlsCertPath.trim()
-        ? { tlsCertPath: parsed.tlsCertPath.trim() }
-        : {}),
-      ...(typeof parsed.updatedAt === 'number' ? { updatedAt: parsed.updatedAt } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
-export function writeRemoteNodePairMeta(
-  dataDir: string,
-  meta: Omit<RemoteNodePairMeta, 'version' | 'updatedAt'>,
-): string {
-  const resolvedDir = path.resolve(dataDir);
-  const metaPath = path.join(resolvedDir, REMOTE_NODE_PAIR_META_FILE_NAME);
-  const payload: RemoteNodePairMeta = {
-    version: 1,
-    ...(meta.publicEndpoint ? { publicEndpoint: meta.publicEndpoint } : {}),
-    ...(meta.nodeName ? { nodeName: meta.nodeName } : {}),
-    ...(meta.bindHost ? { bindHost: meta.bindHost } : {}),
-    ...(typeof meta.port === 'number' && meta.port > 0 ? { port: meta.port } : {}),
-    ...(typeof meta.useTls === 'boolean' ? { useTls: meta.useTls } : {}),
-    ...(meta.tlsCertPath ? { tlsCertPath: meta.tlsCertPath } : {}),
-    updatedAt: Date.now(),
-  };
-  writeJsonAtomicSync(metaPath, payload, { mode: 0o600 });
-  return metaPath;
 }
 
 function findNodeRepoRoot(): string | undefined {

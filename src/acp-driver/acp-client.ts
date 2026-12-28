@@ -89,7 +89,7 @@ const WINDOWS_BATCH_EXT_RE = /\.(?:cmd|bat)$/i;
  * 解析后的 `spawn` 启动规格。
  *
  * - 非 Windows 或命中常规 `.exe` / 找不到文件时：`viaCmdShell = false`，保持直接 `spawn`（零 shell 开销）；
- * - Windows 仅命中 `.cmd` / `.bat` 包装脚本时：`viaCmdShell = true`，通过 `cmd.exe /d /s /c` +
+ * - Windows 仅命中 `.cmd` / `.bat` 包装脚本时：`viaCmdShell = true`，通过 `cmd.exe /d /s /v:off /c` +
  *   `windowsVerbatimArguments: true` 与严格字面量转义启动，兼顾兼容性与零命令注入风险。
  */
 export interface ResolvedAcpSpawnSpec {
@@ -109,20 +109,15 @@ export interface ResolveAcpSpawnOptions {
 /**
  * 将单个命令行参数安全转义为 Windows `cmd.exe` 字面量。
  *
- * 规则：
- * - 拒绝 `\0` / `\r` / `\n` 控制字符，防止命令行注入；
- * - 仅含安全字符集 `[A-Za-z0-9._:/\-]` 时原样返回；
- * - 其余字符一律加双引号包裹，按 Windows CRT 规则转义双引号及紧邻反斜杠，
- *   并将 `%` 拆成 `"^%"` 阻断环境变量展开。
+ * 与 shared/windows-cmd 保持一致：cmd.exe 不支持用反斜杠转义双引号。
  */
 export function quoteWindowsCmdArg(arg: string): string {
-  if (/[\0\r\n]/.test(arg)) {
-    throw new AcpProtocolError('ACP 启动参数包含非法控制字符', 'ACP_INVALID_ARGS');
+  if (/["\0\r\n]/.test(arg)) {
+    throw new AcpProtocolError('ACP 启动参数包含双引号或非法控制字符', 'ACP_INVALID_ARGS');
   }
   if (arg.length === 0) return '""';
   if (/^[A-Za-z0-9._:/\\-]+$/.test(arg)) return arg;
   const escaped = arg
-    .replace(/(\\*)"/g, '$1$1\\"')
     .replace(/(\\+)$/, '$1$1')
     .replace(/%/g, '"^%"');
   return `"${escaped}"`;
@@ -139,7 +134,7 @@ export function quoteWindowsCmdArg(arg: string): string {
  *      当 `command === 'agy'` 时兜底 `%LOCALAPPDATA%\agy\bin\agy.exe`；
  *    - 若完全未找到：原样返回 `{ command, args, viaCmdShell: false }`，交由 `spawn` 自然抛出
  *      `ENOENT`，保持纯远端优雅降级行为不变；
- *    - 若命中的目标为 `.cmd` / `.bat`：构造 `cmd.exe /d /s /c "<quoted>"` + `windowsVerbatimArguments: true`。
+ *    - 若命中的目标为 `.cmd` / `.bat`：构造 `cmd.exe /d /s /v:off /c "<quoted>"` + `windowsVerbatimArguments: true`。
  */
 export function resolveAcpSpawnSpec(
   command: string,
@@ -207,7 +202,7 @@ export function resolveAcpSpawnSpec(
     ].join(' ');
     return {
       command: comspec,
-      args: ['/d', '/s', '/c', `"${innerCmdLine}"`],
+      args: ['/d', '/s', '/v:off', '/c', `"${innerCmdLine}"`],
       windowsVerbatimArguments: true,
       ...(resolvedPath ? { resolvedPath } : {}),
       viaCmdShell: true,
@@ -615,24 +610,239 @@ export function isThirdPartySystemNoticeChunk(chunkText: unknown): boolean {
 export const ACP_ERROR_INLINE_UPSTREAM = 'ACP_INLINE_UPSTREAM_ERROR';
 
 /** 合法内联上游告警（trim 后）的最大长度上限。 */
-const INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH = 400;
+const INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH = 1200;
 /** 原始流式前缀缓冲的绝对字符上限（为首尾少量空白/换行留余量）。 */
-const INLINE_UPSTREAM_WARNING_MAX_RAW_LENGTH = 460;
+const INLINE_UPSTREAM_WARNING_MAX_RAW_LENGTH = 1500;
 /** 首段纯空白（例如 `\n` / `\n\n`）允许暂存的最大字符数，防止长缩进文本被延迟。 */
 const INLINE_UPSTREAM_WARNING_LEADING_WS_MAX = 16;
 /** `agy 1.6.4+` 内联错误前缀严格正则：`⚠ RESOURCE_EXHAUSTED (code 429): ...`。 */
 const INLINE_UPSTREAM_WARNING_RE =
   /^⚠\uFE0F?\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*([45]\d{2})\)\s*:/;
 
-/**
- * 判断流式首包已累计的正文片段是否**仍然可能**是 `agy` 执行器内联上游错误的前缀。
- *
- * 设计红线（保证正常对话 0ms 零延迟）：
- * - 首字不是空白或 `⚠` → 立即返回 `false`；
- * - 中文跑团文本如 `⚠ 警告：前方高能` 在 `⚠ ` 之后不是 ASCII 大写字母 `[A-Z]` → 立即返回 `false`；
- * - 只有逐字节贴合 `^\s*⚠\uFE0F?\s+[A-Z][A-Z0-9_]{2,48}\s*\(code\s*[45]\d{2}\)\s*:` 且
- *   总长未超限时才返回 `true`，供 `AcpClient.prompt()` 暂存至回合结束或失配瞬间放行。
- */
+const INLINE_UPSTREAM_429_REASONS = [
+  'RESOURCE_EXHAUSTED',
+  'QUOTA_EXHAUSTED',
+  'RATE_LIMIT_EXCEEDED',
+  'MODEL_CAPACITY_EXHAUSTED',
+] as const;
+
+function matchLiteralPrefix(str: string, literal: string): 'partial' | 'full' | 'none' {
+  if (str.length < literal.length) {
+    return literal.startsWith(str) ? 'partial' : 'none';
+  }
+  return str.startsWith(literal) ? 'full' : 'none';
+}
+
+function couldBeJsonQuotaEnvelopePrefix(text: string): boolean {
+  if (!text.startsWith('{')) return false;
+  let i = 1;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i === text.length) return true;
+
+  const keyMatch = matchLiteralPrefix(text.slice(i), '"error"');
+  if (keyMatch === 'none') return false;
+  if (keyMatch === 'partial') return true;
+  i += '"error"'.length;
+
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i === text.length) return true;
+  if (text[i] !== ':') return false;
+  i += 1;
+
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i === text.length) return true;
+  if (text[i] !== '{') return false;
+  // 只检查 error 的直接字段，忽略字符串和嵌套对象中的 code。
+  let depth = 0;
+  for (const token of text.slice(i).matchAll(/"(?:\\.|[^"\\])*"?|[{}[\]]/g)) {
+    const value = token[0];
+    if (value === '{' || value === '[') depth++;
+    else if (value === '}' || value === ']') depth--;
+    else if (depth === 1 && value === '"code"') {
+      const rest = text.slice(i + token.index! + value.length);
+      const colon = /^\s*:\s*/.exec(rest);
+      if (!colon) continue;
+      const code = rest.slice(colon[0].length);
+      if (code.startsWith('"')) return matchLiteralPrefix(code, '"429"') !== 'none';
+      return '429'.startsWith(code) || /^429(?=[\s,}])/.test(code);
+    }
+  }
+  return true;
+}
+
+function couldBeReasonCode429Prefix(text: string): boolean {
+  for (const reason of INLINE_UPSTREAM_429_REASONS) {
+    const m = matchLiteralPrefix(text, reason);
+    if (m === 'partial') return true;
+    if (m !== 'full') continue;
+    let i = reason.length;
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    if (i === text.length) return true;
+    if (text[i] !== '(') return false;
+    i += 1;
+    if (i === text.length) return true;
+
+    const codeMatch = matchLiteralPrefix(text.slice(i), 'code');
+    if (codeMatch === 'none') return false;
+    if (codeMatch === 'partial') return true;
+    i += 4;
+
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    if (i === text.length) return true;
+
+    const statusMatch = matchLiteralPrefix(text.slice(i), '429');
+    if (statusMatch === 'none') return false;
+    if (statusMatch === 'partial') return true;
+    i += 3;
+
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    if (i === text.length) return true;
+    if (text[i] !== ')') return false;
+    i += 1;
+
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    if (i === text.length) return true;
+    return text[i] === ':';
+  }
+  return false;
+}
+
+function couldBe429StatusPrefix(text: string): boolean {
+  const m = matchLiteralPrefix(text, '429');
+  if (m === 'none') return false;
+  if (m === 'partial') return true;
+  let i = 3;
+  if (i === text.length) return true;
+  const sepStart = i;
+  while (i < text.length && /[\s:]/.test(text[i]!)) i += 1;
+  if (i === sepStart) return false;
+  if (i === text.length) return true;
+
+  const rest = text.slice(i);
+  if (rest.startsWith('{')) return couldBeJsonQuotaEnvelopePrefix(rest);
+  for (const reason of INLINE_UPSTREAM_429_REASONS) {
+    const rm = matchLiteralPrefix(rest, reason);
+    if (rm === 'partial') return true;
+    if (rm === 'full') {
+      if (rest.length === reason.length) return true;
+      return /[\s:]/.test(rest[reason.length]!);
+    }
+  }
+  return false;
+}
+
+function couldBeWarnSymbolPrefix(text: string): boolean {
+  if (!text.startsWith('⚠')) return false;
+  let i = 1;
+  if (i < text.length && text[i] === '\uFE0F') i += 1;
+  if (i === text.length) return true;
+
+  const wsStart = i;
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i === wsStart) return false;
+  if (i === text.length) return true;
+
+  if (!/[A-Z]/.test(text[i]!)) return false;
+  const reasonStart = i;
+  i += 1;
+  while (i < text.length && /[A-Z0-9_]/.test(text[i]!)) i += 1;
+  const reasonLen = i - reasonStart;
+  if (reasonLen > 49) return false;
+  if (i === text.length) return true;
+  if (reasonLen < 3) return false;
+
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i === text.length) return true;
+
+  if (text[i] !== '(') return false;
+  i += 1;
+  if (i === text.length) return true;
+
+  const codeMatch = matchLiteralPrefix(text.slice(i), 'code');
+  if (codeMatch === 'none') return false;
+  if (codeMatch === 'partial') return true;
+  i += 4;
+  if (i === text.length) return true;
+
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i === text.length) return true;
+
+  const d0 = text[i]!;
+  if (d0 !== '4' && d0 !== '5') return false;
+  i += 1;
+  if (i === text.length) return true;
+  if (!/\d/.test(text[i]!)) return false;
+  i += 1;
+  if (i === text.length) return true;
+  if (!/\d/.test(text[i]!)) return false;
+  i += 1;
+  if (i === text.length) return true;
+
+  if (text[i] !== ')') return false;
+  i += 1;
+  if (i === text.length) return true;
+
+  while (i < text.length && /\s/.test(text[i]!)) i += 1;
+  if (i === text.length) return true;
+
+  return text[i] === ':';
+}
+
+// 无 ⚠ 的限额错误也必须有明确的状态码和原因码，不能凭正文中的裸数字或普通散文拦截。
+function couldBeQuotaPrefix(text: string): boolean {
+  if (couldBeJsonQuotaEnvelopePrefix(text)) return true;
+  if (couldBe429StatusPrefix(text)) return true;
+  if (couldBeReasonCode429Prefix(text)) return true;
+  const apiMatch = matchLiteralPrefix(text, 'API Error:');
+  if (apiMatch === 'partial') return true;
+  if (apiMatch === 'full') {
+    let i = 'API Error:'.length;
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    if (i === text.length) return true;
+    const rest = text.slice(i);
+    return (
+      couldBeWarnSymbolPrefix(rest) ||
+      couldBeJsonQuotaEnvelopePrefix(rest) ||
+      couldBe429StatusPrefix(rest) ||
+      couldBeReasonCode429Prefix(rest)
+    );
+  }
+  return false;
+}
+
+function detectQuotaEnvelope(text: string): string {
+  const unwrapped = text.replace(/^API Error:\s*/, '');
+  const warnMatch = INLINE_UPSTREAM_WARNING_RE.exec(unwrapped);
+  if (warnMatch) {
+    const code = warnMatch[2] + ' ' + warnMatch[1];
+    return warnMatch[2] === '429' && INLINE_UPSTREAM_CODES.has(code) ? code : '';
+  }
+  const body = unwrapped.replace(/^429[\s:]+(?=\{)/, '');
+  if (body.startsWith('{')) {
+    try {
+      const error = JSON.parse(body)?.error;
+      if (
+        error &&
+        typeof error === 'object' &&
+        (error.code === 429 || error.code === '429') &&
+        typeof error.status === 'string'
+      ) {
+        const code = '429 ' + error.status;
+        if (INLINE_UPSTREAM_CODES.has(code)) return code;
+      }
+    } catch { /* 非错误信封，按正常正文放行。 */ }
+    return '';
+  }
+  const match = /^429[\s:]+([A-Z_]+)(?=[\s:]|$)/.exec(body);
+  if (match && INLINE_UPSTREAM_CODES.has('429 ' + match[1])) return '429 ' + match[1];
+  const reasonMatch = /^([A-Z][A-Z0-9_]{2,48})\s*\(code\s*429\)\s*:/.exec(body);
+  if (reasonMatch && INLINE_UPSTREAM_CODES.has('429 ' + reasonMatch[1])) {
+    return '429 ' + reasonMatch[1];
+  }
+  return '';
+}
+
+/** 仅暂存仍可能匹配内联错误的前缀，普通正文和中文警告立即放行。 */
 export function couldBeInlineUpstreamWarningPrefix(raw: string): boolean {
   if (typeof raw !== 'string') return false;
   if (raw.length === 0) return true;
@@ -643,62 +853,10 @@ export function couldBeInlineUpstreamWarningPrefix(raw: string): boolean {
   if (i > INLINE_UPSTREAM_WARNING_LEADING_WS_MAX) return false;
   if (i === raw.length) return true;
 
-  if (raw[i] !== '⚠') return false;
-  i += 1;
-  if (i < raw.length && raw[i] === '\uFE0F') i += 1;
-  if (i === raw.length) return true;
-
-  const wsStart = i;
-  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
-  if (i === wsStart) return false;
-  if (i === raw.length) return true;
-
-  if (!/[A-Z]/.test(raw[i]!)) return false;
-  const reasonStart = i;
-  i += 1;
-  while (i < raw.length && /[A-Z0-9_]/.test(raw[i]!)) i += 1;
-  const reasonLen = i - reasonStart;
-  if (reasonLen > 49) return false;
-  if (i === raw.length) return true;
-  if (reasonLen < 3) return false;
-
-  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
-  if (i === raw.length) return true;
-
-  if (raw[i] !== '(') return false;
-  i += 1;
-  if (i === raw.length) return true;
-
-  const codeLiteral = 'code';
-  const remForCode = raw.slice(i, i + 4);
-  if (remForCode.length < 4) return codeLiteral.startsWith(remForCode);
-  if (remForCode !== codeLiteral) return false;
-  i += 4;
-  if (i === raw.length) return true;
-
-  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
-  if (i === raw.length) return true;
-
-  const d0 = raw[i]!;
-  if (d0 !== '4' && d0 !== '5') return false;
-  i += 1;
-  if (i === raw.length) return true;
-  if (!/\d/.test(raw[i]!)) return false;
-  i += 1;
-  if (i === raw.length) return true;
-  if (!/\d/.test(raw[i]!)) return false;
-  i += 1;
-  if (i === raw.length) return true;
-
-  if (raw[i] !== ')') return false;
-  i += 1;
-  if (i === raw.length) return true;
-
-  while (i < raw.length && /\s/.test(raw[i]!)) i += 1;
-  if (i === raw.length) return true;
-
-  if (raw[i] !== ':') return false;
-  return raw.trim().length <= INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH;
+  if (raw.trim().length > INLINE_UPSTREAM_WARNING_MAX_TRIMMED_LENGTH) return false;
+  const rest = raw.slice(i);
+  if (rest[0] === '⚠') return couldBeWarnSymbolPrefix(rest);
+  return couldBeQuotaPrefix(rest);
 }
 
 /** 驱动与旧版远程节点的 SSE 出口共用。仅在通过最终校验后主动 flush。 */
@@ -724,7 +882,15 @@ export function createInlineUpstreamWarningStreamBuffer(callbacks: AcpStreamCall
         events.push({ kind: 'thought', text: delta });
         return;
       }
-      if (buffering) flush();
+      // 工具步骤的思考不代表已经输出正文，仍需检查后续正文前缀。
+      if (buffering && pending) {
+        events.push({ kind: 'thought', text: delta });
+        return;
+      }
+      if (buffering) {
+        for (const event of events) callbacks.onThoughtDelta?.(event.text);
+        events.length = 0;
+      }
       callbacks.onThoughtDelta?.(delta);
     },
     onContentDelta(delta: string) {
@@ -737,6 +903,15 @@ export function createInlineUpstreamWarningStreamBuffer(callbacks: AcpStreamCall
       events.push({ kind: 'content', text: delta });
       if (!couldBeInlineUpstreamWarningPrefix(pending)) flush();
     },
+    /** 多步工具调用边界：开启新的正文分片检测，防止工具后附带的内联 429 泄漏到聊天正文。 */
+    onToolBoundary() {
+      // 缓冲中的前缀已通过逐片检查，迟到的工具更新不能拆开告警。
+      if (closed || buffering) return;
+      buffering = true;
+      pending = '';
+      events.length = 0;
+    },
+    get pendingContent() { return pending; },
     flush,
     discard() {
       closed = true;
@@ -773,11 +948,8 @@ const INLINE_UPSTREAM_CODES = new Set([
 /**
  * 识别 `agy 1.6.4+` 将重试耗尽的上游错误包装成普通正文 + `stopReason: 'end_turn'` 的场景。
  *
- * 极保守四重守卫（绝不误杀正常模型回复或技术讨论中引用的错误文本）：
- * 1. 正文满足流式前缀的全部长度限制；
- * 2. 本轮无任何思维链文本（`thought` 为空）；
- * 3. 本轮无任何大于 0 的 `usage` token 计数；
- * 4. 状态码与原因码组合在白名单内，且严格匹配 `^⚠\uFE0F?\s+([A-Z][A-Z0-9_]{2,48})\s*\(code\s*([45]\d{2})\)\s*:`。
+ * 仅整段正文匹配白名单时拦截。429 可能来自工具调用后的下一步，
+ * 此时整轮累计的思考和用量不代表本段正文有效。其他状态仍要求无思考、无用量。
  *
  * 命中时返回脱敏上游错误码（例如 `'429 RESOURCE_EXHAUSTED'`），未命中返回空串。
  */
@@ -787,6 +959,12 @@ export function detectInlineUpstreamErrorCode(
   usage?: AcpUsageStats,
 ): string {
   if (typeof text !== 'string' || !couldBeInlineUpstreamWarningPrefix(text)) return '';
+  const body = text.trim();
+  const match = INLINE_UPSTREAM_WARNING_RE.exec(body);
+  if (!match) return detectQuotaEnvelope(body);
+  const code = match[2] + ' ' + match[1];
+  if (!INLINE_UPSTREAM_CODES.has(code)) return '';
+  if (match[2] === '429') return code;
   if (typeof thought === 'string' && thought.trim().length > 0) return '';
   if (usage && [
     usage.inputTokens,
@@ -796,10 +974,7 @@ export function detectInlineUpstreamErrorCode(
     usage.thoughtTokens,
     usage.totalTokens,
   ].some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) return '';
-  const match = INLINE_UPSTREAM_WARNING_RE.exec(text.trimStart());
-  if (!match) return '';
-  const code = match[2] + ' ' + match[1];
-  return INLINE_UPSTREAM_CODES.has(code) ? code : '';
+  return code;
 }
 
 
@@ -820,6 +995,7 @@ interface SessionUpdateResult {
   kind: 'content' | 'thought' | 'usage' | 'ignored';
   text?: string;
   usage?: AcpContextUsage;
+  turnUsage?: AcpUsageStats;
 }
 
 /** 传输层错误码：进程不可用。 */
@@ -860,7 +1036,11 @@ export function parseSessionUpdateNotification(params: unknown): SessionUpdateRe
   }
   if (kind === 'usage_update') {
     const usage = normalizeAcpContextUsage(record);
-    return usage ? { kind: 'usage', usage } : { kind: 'ignored' };
+    const meta = record._meta as { antigravity?: { turnUsage?: unknown } } | undefined;
+    const turnUsage = normalizeAcpUsageStats(meta?.antigravity?.turnUsage);
+    return usage || turnUsage
+      ? { kind: 'usage', ...(usage ? { usage } : {}), ...(turnUsage ? { turnUsage } : {}) }
+      : { kind: 'ignored' };
   }
   return { kind: 'ignored' };
 }
@@ -963,14 +1143,16 @@ export class AcpClient {
   private disableAgentArgFallback = false;
   private stdoutReader: ReadlineInterface | null = null;
   private connectingPromise: Promise<void> | null = null;
+  private pendingExitPromise: Promise<boolean> | null = null;
+  private cancelSpawn: (() => void) | null = null;
   private initialized = false;
   private disposed = false;
   private connectionEpoch = 0;
+  private lifecycleEpoch = 0;
   private nextRequestId = 1;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly listeners = new Map<string, Set<AcpStreamCallbacks>>();
-  /** 缺省进程树回收实现的惰性单例。 */
-  private defaultKillProcessTree: ((pid: number) => void) | null = null;
+  private readonly toolListeners = new Map<string, Set<() => void>>();
 
   constructor(options: (AcpClientOptions & AcpClientKillOptions) = {}) {
     const command = options?.command;
@@ -1002,7 +1184,7 @@ export class AcpClient {
     if (this.isConnected()) return Promise.resolve();
     if (this.connectingPromise) return this.connectingPromise;
     const connecting = this.connect().finally(() => {
-      this.connectingPromise = null;
+      if (this.connectingPromise === connecting) this.connectingPromise = null;
     });
     this.connectingPromise = connecting;
     return connecting;
@@ -1013,13 +1195,39 @@ export class AcpClient {
     return this.ensureConnected();
   }
 
+  /** 本次连接是否因旧版 CLI 不支持 `--agent` 而回退到官方默认 Agent。 */
+  wasAgentFlagFallback(): boolean {
+    return this.disableAgentArgFallback;
+  }
+
+  /** 当前配置的目标 agent 名（第一档官方默认时为 null）。 */
+  getConfiguredAgentName(): string | null {
+    const raw = typeof this.options.agentName === 'string' ? this.options.agentName.trim() : '';
+    return raw || null;
+  }
+
   private async connect(): Promise<void> {
+    const startLifecycle = this.lifecycleEpoch;
     if (this.child) this.teardown('restart');
+    // P0-1：严守单 ACP 进程契约——若有旧子进程尚未退出，必须先等待其真实退出再拉起新子进程。
+    if (this.pendingExitPromise) {
+      const prevExited = await this.waitForPendingChildExit(8000);
+      if (!prevExited) {
+        throw new AcpProtocolError(
+          '旧 ACP 子进程尚未退出，已阻止拉起重复进程，请稍后重试。',
+          'ACP_PROCESS_EXIT_TIMEOUT',
+        );
+      }
+      if (this.disposed || this.lifecycleEpoch !== startLifecycle) {
+        throw new AcpProtocolError('ACP 连接已被中断', ACP_ERROR_PROCESS_EXITED);
+      }
+    }
     const command = String(this.options.command ?? DEFAULT_ACP_COMMAND);
     const customArgs = this.options.args;
-    const agentName = this.options.agentName === undefined
-      ? ACP_NARRATIVE_AGENT_NAME
-      : this.options.agentName?.trim();
+    // 默认不传 `--agent`（第一档官方默认完整 Agent）；仅显式传入非空 agentName 时启用。
+    const agentName = typeof this.options.agentName === 'string'
+      ? this.options.agentName.trim()
+      : '';
     const useAgent = !customArgs?.length && !this.disableAgentArgFallback && !!agentName;
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(process.env)) {
@@ -1082,11 +1290,19 @@ export class AcpClient {
     if (useAgent) child.stderr.on('data', inspectStartup);
 
     await new Promise<void>((resolve, reject) => {
+      const cancel = (): void => {
+        if (this.cancelSpawn === cancel) this.cancelSpawn = null;
+        child.removeListener('spawn', onSpawn);
+        child.removeListener('error', onStartupError);
+        reject(new AcpProtocolError('ACP 启动已中止', ACP_ERROR_PROCESS_EXITED));
+      };
       const onSpawn = (): void => {
+        if (this.cancelSpawn === cancel) this.cancelSpawn = null;
         child.removeListener('error', onStartupError);
         resolve();
       };
       const onStartupError = (error: Error): void => {
+        if (this.cancelSpawn === cancel) this.cancelSpawn = null;
         child.removeListener('spawn', onSpawn);
         reject(
           new AcpProtocolError(
@@ -1095,23 +1311,40 @@ export class AcpClient {
           ),
         );
       };
+      this.cancelSpawn = cancel;
       child.once('spawn', onSpawn);
       child.once('error', onStartupError);
     }).catch((error: unknown) => {
-      this.teardown('spawn-failed');
+      if (this.child === child) this.teardown('spawn-failed');
       throw error instanceof Error
         ? error
         : new AcpProtocolError('ACP 子进程启动失败', 'ACP_SPAWN_FAILED');
     });
 
+    // reconnect / dispose 已回收旧进程，旧握手不得读写新进程或推进代际。
+    const assertCurrent = (): void => {
+      if (this.child !== child || this.disposed || this.lifecycleEpoch !== startLifecycle) {
+        if (this.child === child) this.teardown('superseded');
+        throw new AcpProtocolError('ACP 连接已失效', ACP_ERROR_PROCESS_EXITED);
+      }
+    };
     try {
+      assertCurrent();
       await this.initializeChild();
     } catch (error) {
       const code = error instanceof AcpProtocolError ? error.code : '';
       const flagRejected = code === 'ACP_UNSUPPORTED_AGENT_FLAG' ||
         (code === ACP_ERROR_PROCESS_EXITED && child.exitCode !== null &&
           (unsupported || UNSUPPORTED_AGENT_FLAG.test(stderrTail)));
-      if (!useAgent || !flagRejected || this.disposed || this.disableAgentArgFallback) {
+      if (
+        !useAgent ||
+        !flagRejected ||
+        this.disposed ||
+        this.disableAgentArgFallback ||
+        this.lifecycleEpoch !== startLifecycle ||
+        (this.child && this.child !== child)
+      ) {
+        if (this.child === child) this.teardown('initialize-failed');
         throw error;
       }
       if (this.child === child) this.teardown('unsupported-agent-flag');
@@ -1122,6 +1355,7 @@ export class AcpClient {
       child.stderr.removeListener('data', inspectStartup);
     }
 
+    assertCurrent();
     this.initialized = true;
     this.connectionEpoch += 1;
     this.log('info', 'ACP 子进程已就绪 epoch=' + String(this.connectionEpoch));
@@ -1206,10 +1440,13 @@ export class AcpClient {
   private teardown(reason: string): void {
     const child = this.child;
     const reader = this.stdoutReader;
+    this.cancelSpawn?.();
+    this.cancelSpawn = null;
     this.child = null;
     this.stdoutReader = null;
     this.initialized = false;
     this.listeners.clear();
+    this.toolListeners.clear();
     if (reader) {
       try {
         reader.removeAllListeners();
@@ -1220,6 +1457,13 @@ export class AcpClient {
     }
     if (child) {
       this.detachChildListeners(child);
+      const exitPromise = this.trackChildExit(child);
+      this.pendingExitPromise = exitPromise;
+      void exitPromise.finally(() => {
+        if (this.pendingExitPromise === exitPromise) {
+          this.pendingExitPromise = null;
+        }
+      });
       this.killChildTree(child);
     }
     const error = new AcpProtocolError(
@@ -1246,6 +1490,7 @@ export class AcpClient {
     if (this.disposed) {
       throw new AcpProtocolError('客户端已释放', 'ACP_DISPOSED');
     }
+    this.lifecycleEpoch += 1;
     if (this.child) this.teardown('reconnect');
     this.initialized = false;
     this.connectingPromise = null;
@@ -1254,7 +1499,76 @@ export class AcpClient {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.lifecycleEpoch += 1;
+    this.connectingPromise = null;
     this.teardown('disposed');
+  }
+
+  /**
+   * 销毁客户端并等待底层子进程真正退出（满足严格单 ACP 进程切档红线）。
+   *
+   * @returns `true` 表示旧子进程已确认退出，`false` 表示超时仍未退出。
+   */
+  async disposeAndWait(timeoutMs = 8000): Promise<boolean> {
+    this.disposed = true;
+    this.lifecycleEpoch += 1;
+    this.connectingPromise = null;
+    this.teardown('disposed');
+    return this.waitForPendingChildExit(timeoutMs);
+  }
+
+  private trackChildExit(child: ChildProcessWithoutNullStreams): Promise<boolean> {
+    if (child.exitCode != null || child.signalCode != null) {
+      return Promise.resolve(true);
+    }
+    if (typeof child.once !== 'function') {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        resolve(true);
+      };
+      // 只监听 'exit'（进程真正退出即触发，不受 paused stdio 管道拖延）；
+      // 同时 unref 避免异常未退出的假子进程把宿主进程事件循环挂死。
+      child.once('exit', done);
+      try {
+        (child as unknown as { unref?: () => void }).unref?.();
+      } catch {
+        // 忽略。
+      }
+    });
+  }
+
+  private async waitForPendingChildExit(timeoutMs: number): Promise<boolean> {
+    const pending = this.pendingExitPromise;
+    if (!pending) return true;
+    const ms = normalizeTimeoutMs(timeoutMs, 8000);
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(false);
+      }, ms);
+      timer.unref?.();
+      void pending.then(
+        (ok) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(ok !== false);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        },
+      );
+    });
   }
 
   /* ---------------- 帧解析 ---------------- */
@@ -1342,10 +1656,34 @@ export class AcpClient {
       params && typeof params === 'object' && !Array.isArray(params)
         ? normalizeAcpSessionId((params as Record<string, unknown>).sessionId)
         : '';
+    if (!sessionId) return;
+    const updateObj =
+      params && typeof params === 'object' && !Array.isArray(params)
+        ? (params as Record<string, unknown>).update
+        : null;
+    const updateKind =
+      updateObj && typeof updateObj === 'object' && !Array.isArray(updateObj)
+        ? (updateObj as Record<string, unknown>).sessionUpdate
+        : '';
+    if (updateKind === 'tool_call' || updateKind === 'tool_call_update') {
+      this.dispatchToolBoundary(sessionId);
+      return;
+    }
     const update = parseSessionUpdateNotification(params);
     if (update.kind === 'ignored') return;
-    if (!sessionId) return;
     this.dispatchUpdate(sessionId, update);
+  }
+
+  private dispatchToolBoundary(sessionId: string): void {
+    const listeners = this.toolListeners.get(sessionId);
+    if (!listeners || listeners.size === 0) return;
+    for (const callback of Array.from(listeners)) {
+      try {
+        callback();
+      } catch (error) {
+        this.log('warn', '工具边界回调异常 code=' + describeErrorCode(error));
+      }
+    }
   }
 
   private dispatchUpdate(sessionId: string, update: SessionUpdateResult): void {
@@ -1372,8 +1710,9 @@ export class AcpClient {
           callback.onThoughtDelta?.(update.text);
         } else if (update.kind === 'content' && update.text) {
           callback.onContentDelta?.(update.text);
-        } else if (update.kind === 'usage' && update.usage) {
-          callback.onUsageUpdate?.(update.usage);
+        } else if (update.kind === 'usage') {
+          if (update.turnUsage) callback.onTurnUsage?.(update.turnUsage);
+          if (update.usage) callback.onUsageUpdate?.(update.usage);
         }
       } catch (error) {
         this.log('warn', '流式回调异常 code=' + describeErrorCode(error));
@@ -1424,7 +1763,7 @@ export class AcpClient {
     label: string = method,
   ): { id: number; promise: Promise<unknown> } {
     const child = this.child;
-    if (!child || !child.stdin.writable) {
+    if (!child || !child.stdin || !child.stdin.writable) {
       return {
         id: 0,
         promise: Promise.reject(
@@ -1450,7 +1789,7 @@ export class AcpClient {
             }, timeoutMs)
           : null;
       this.pending.set(id, { method: label, resolve, reject, timer });
-      this.writeFrame({ jsonrpc: '2.0', id, method, params });
+      this.writeFrame({ jsonrpc: '2.0', id, method, params }, id);
     });
     return { id, promise };
   }
@@ -1477,16 +1816,31 @@ export class AcpClient {
    *
    * 红线：只记录脱敏错误码，绝不记录帧内容（可能含用户对话正文或凭据）。
    */
-  private writeFrame(frame: Record<string, unknown>): void {
+  private writeFrame(frame: Record<string, unknown>, requestId?: number): void {
+    // 反向请求的 id 可能与本地请求相同，只有主动请求才传 requestId。
+    const fail = (error?: unknown): void => {
+      if (requestId !== undefined) {
+        this.dropPending(requestId, new AcpProtocolError('ACP 帧写入失败', ACP_ERROR_NOT_CONNECTED));
+      }
+      if (error) this.log('warn', 'ACP 帧写入失败 code=' + describeErrorCode(error));
+    };
     const child = this.child;
-    if (!child || child.killed || child.stdin.destroyed || !child.stdin.writable) return;
+    if (
+      !child ||
+      child.killed ||
+      !child.stdin ||
+      child.stdin.destroyed ||
+      child.stdin.writableEnded ||
+      !child.stdin.writable
+    ) {
+      return fail();
+    }
     try {
       child.stdin.write(JSON.stringify(frame) + '\n', (error?: Error | null) => {
-        if (!error) return;
-        this.log('warn', 'ACP 帧写入失败 code=' + describeErrorCode(error));
+        if (error) fail(error);
       });
     } catch (error) {
-      this.log('warn', 'ACP 帧写入失败 code=' + describeErrorCode(error));
+      fail(error);
     }
   }
 
@@ -1552,6 +1906,7 @@ export class AcpClient {
     const normalized = normalizeAcpSessionId(sessionId);
     if (!normalized) return;
     this.listeners.delete(normalized);
+    this.toolListeners.delete(normalized);
     if (!this.isConnected()) return;
     try {
       await this.sendRequest(
@@ -1629,10 +1984,12 @@ export class AcpClient {
 
     let chunkText = '';
     let thoughtText = '';
+    let rawThoughtText = '';
     let cancelled = false;
     let settled = false;
     /** 首个非空 thought / content 增量到达时刻（null 表示本轮从未出字）。 */
     let firstTokenAt: number | null = null;
+    let streamedTurnUsage: AcpUsageStats | undefined;
     /** 最近一次 `usage_update` 归一化后的上下文占用。 */
     let lastContextUsage: AcpContextUsage | null = null;
     const markFirstToken = (): void => {
@@ -1641,23 +1998,28 @@ export class AcpClient {
     };
     const stream = createInlineUpstreamWarningStreamBuffer({
       onThoughtDelta: (delta) => {
+        thoughtText += delta;
         if (delta.length > 0) markFirstToken();
         callbacks.onThoughtDelta?.(delta);
       },
       onContentDelta: (delta) => {
+        chunkText += delta;
         markFirstToken();
         callbacks.onContentDelta?.(delta);
       },
     });
     const aggregated: AcpStreamCallbacks = {
+      onTurnUsage: (usage) => {
+        streamedTurnUsage = usage;
+        callbacks.onTurnUsage?.(usage);
+      },
       onThoughtDelta: (delta) => {
         if (settled || cancelled) return;
-        thoughtText += delta;
+        rawThoughtText += delta;
         stream.onThoughtDelta(delta);
       },
       onContentDelta: (delta) => {
         if (settled || cancelled || typeof delta !== 'string' || !delta) return;
-        chunkText += delta;
         stream.onContentDelta(delta);
       },
       onUsageUpdate: (usage) => {
@@ -1668,6 +2030,22 @@ export class AcpClient {
       },
     };
     const unregister = this.addStreamListener(normalized, aggregated);
+    const onToolBoundary = (): void => {
+      if (settled || cancelled) return;
+      stream.onToolBoundary();
+    };
+    let toolBucket = this.toolListeners.get(normalized);
+    if (!toolBucket) {
+      toolBucket = new Set<() => void>();
+      this.toolListeners.set(normalized, toolBucket);
+    }
+    toolBucket.add(onToolBoundary);
+    const unregisterTool = (): void => {
+      const current = this.toolListeners.get(normalized);
+      if (!current) return;
+      current.delete(onToolBoundary);
+      if (current.size === 0) this.toolListeners.delete(normalized);
+    };
 
     /**
      * 收口时统一计算计时字段。
@@ -1724,11 +2102,11 @@ export class AcpClient {
       const stopReason = upstreamStopReason || (cancelled ? 'cancelled' : 'unknown');
       // 上游回 cancelled 或本地已触发打断，都视为取消轮次（两处口径必须一致）。
       const cancelledRound = cancelled || stopReason === 'cancelled';
-      const normalizedUsage = normalizeAcpUsageStats(record.usage);
+      const normalizedUsage = normalizeAcpUsageStats(record.usage) ?? streamedTurnUsage;
       if (!cancelledRound) {
         const inlineUpstreamCode = detectInlineUpstreamErrorCode(
-          chunkText,
-          thoughtText,
+          stream.pendingContent,
+          rawThoughtText,
           normalizedUsage,
         );
         if (inlineUpstreamCode) {
@@ -1758,6 +2136,7 @@ export class AcpClient {
           stopReason: 'cancelled',
           sessionId: normalized,
           cancelled: true,
+          ...(streamedTurnUsage ? { usage: streamedTurnUsage } : {}),
           ...buildTimingFields(Date.now()),
         };
       }
@@ -1767,6 +2146,7 @@ export class AcpClient {
       stream.discard();
       if (abortTimer) clearTimeout(abortTimer);
       unregister();
+      unregisterTool();
       if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
     }
   }
@@ -1779,71 +2159,49 @@ export class AcpClient {
    * 背景：`agy acp --stdio` 在 Windows 下会再拉起真正的执行体子进程；单靠
    * `child.kill()` 只会结束直接子进程，孙进程会变成孤儿常驻，反复重连后
    * 越积越多（正是 `ACP_PROCESS_EXITED` 之后宿主残留僵尸 agy 的根因）。
-   * 做法与 `src/launcher/index.ts` 既有实现保持一致：先温和 `child.kill()`，
-   * 再对**仍然有效**的 pid 走 `taskkill /PID <pid> /T /F`。
-   *
-   * 安全边界（单测与宿主都不可越界）：
-   * 1. 非 Windows 平台或 pid 不存在时只做安全 `child.kill()`，绝不 spawn 任何进程；
-   * 2. 只有**本客户端真实 spawn 出来的**子进程才触发 `taskkill`——单测传入的
-   *    假 / mock `ChildProcess`（自定义 pid、kill spy）绝不会误杀宿主机进程；
-   * 3. 回收函数可经 `AcpClientOptions.killProcessTree` 注入，单测可安全断言调用；
-   * 4. `taskkill` 子进程必须挂 `on('error')` 并 `unref()`：既不产生未捕获异常，
-   *    也绝不阻塞宿主 / 测试进程退出。
+   * Windows 必须先让 taskkill 遍历完整进程树，失败后才单杀父进程。
    */
-  private killChildTree(child: ChildProcessWithoutNullStreams): void {
-    // 先走安全 kill：无论后续是否 taskkill，`child.kill()` 都必须被调用到。
-    try {
-      if (!child.killed) child.kill();
-    } catch {
-      // 进程可能已退出：静默忽略。
-    }
-    const pid = Number(child.pid);
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
-    // 非本客户端真实 spawn 的子进程（单测 mock / 外部注入）一律不触发进程树回收。
-    if (!this.spawnedChildren.has(child)) return;
-    if (process.platform !== 'win32') return;
-    try {
-      this.resolveKillProcessTree()(pid);
-    } catch {
-      // 回收失败绝不影响连接收口。
-    }
-  }
-
-  /**
-   * 解析进程树回收实现。
-   *
-   * 优先使用 `AcpClientOptions.killProcessTree` 注入（单测用）；未注入时回落到
-   * Windows `taskkill /PID <pid> /T /F`，且只有在 `win32` 下才会真正 spawn。
-   *
-   * 启动红线：`spawn` 本身仍可能同步抛出（Windows 上 ENOENT / EPERM 偶发），
-   * 默认实现必须就地包住，绝不把异常抛回连接收口路径。unref 同样要 defensive：
-   * 注入了 killProcessTree 的桩实现返回假对象时绝不能因此中断回收流程。
-   */
-  private resolveKillProcessTree(): (pid: number) => void {
-    const injected = this.options.killProcessTree;
-    if (typeof injected === 'function') return injected;
-    if (this.defaultKillProcessTree) return this.defaultKillProcessTree;
-    this.defaultKillProcessTree = (pid: number): void => {
-      // taskkill 走绝对系统路径，且 `shell: false`：绝不经过任何 shell 解释。
-      const command =
-        process.env.SystemRoot && process.env.SystemRoot.trim()
-          ? path.join(process.env.SystemRoot.trim(), 'System32', 'taskkill.exe')
-          : 'taskkill.exe';
-      try {
-        const killer = spawn(command, ['/PID', String(pid), '/T', '/F'], {
-          shell: false,
-          windowsHide: true,
-          stdio: 'ignore',
-        });
-        // 必须挂 error 监听：找不到可执行文件时否则会抛未捕获异常。
-        killer.on('error', () => {});
-        // 绝不拖住宿主 / 测试进程退出。
-        if (typeof killer.unref === 'function') killer.unref();
-      } catch {
-        // 回收失败绝不影响连接收口。
-      }
+  private killChildTree(child: ChildProcessWithoutNullStreams, platform = process.platform): void {
+    const exited = () => child.exitCode != null || child.signalCode != null;
+    if (exited()) return;
+    const signal = (name: NodeJS.Signals): void => {
+      if (exited() || (name === 'SIGTERM' && child.killed)) return;
+      try { child.kill(name); } catch { /* 进程可能已退出。 */ }
     };
-    return this.defaultKillProcessTree;
+    if (platform !== 'win32') {
+      signal('SIGTERM');
+      // killed 只表示信号已发送，不能据此判断进程已退出。
+      if (child.pid != null && !exited() && typeof child.once === 'function') {
+        const timer = setTimeout(() => signal('SIGKILL'), 2000);
+        timer.unref?.();
+        child.once('exit', () => clearTimeout(timer));
+      }
+      return;
+    }
+
+    const pid = Number(child.pid);
+    const fallback = () => signal('SIGTERM');
+    if (!this.spawnedChildren.has(child) || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
+      return fallback();
+    }
+    try {
+      if (this.options.killProcessTree) {
+        this.options.killProcessTree(pid);
+        return fallback();
+      }
+      const root = process.env.SystemRoot?.trim();
+      const command = root ? path.join(root, 'System32', 'taskkill.exe') : 'taskkill.exe';
+      const killer = spawn(command, ['/PID', String(pid), '/T', '/F'], {
+        shell: false,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.on('error', fallback);
+      killer.once('exit', (code) => { if (code !== 0) fallback(); });
+      killer.unref?.();
+    } catch {
+      fallback();
+    }
   }
 
   /**
@@ -1856,6 +2214,7 @@ export class AcpClient {
   private detachChildListeners(child: ChildProcessWithoutNullStreams): void {
     try {
       child.removeAllListeners();
+      child.on('error', () => {});
       child.stdin.removeAllListeners();
       child.stdout.removeAllListeners();
       child.stderr.removeAllListeners();
@@ -1970,11 +2329,12 @@ export function extractSanitizedUpstreamCode(errorObj: unknown): string {
   const httpCode = (httpMatch ? httpMatch[1] : '') ?? '';
   // 逐字段匹配，绝不回传版本号、匹配片段或其间的凭据。明确的登录、封禁、拦截和额度错误优先。
   const updateRequired = pieces.some((piece) => AGY_UPDATE_RE.test(piece));
-  const priorityMatch = updateRequired ? PRIORITY_REASON_RE.exec(haystack) : null;
+  const priorityMatch = PRIORITY_REASON_RE.exec(haystack);
   if (updateRequired && !priorityMatch && httpCode !== '401' && httpCode !== '429') {
     return 'AGY_CLI_UPDATE_REQUIRED';
   }
-  const reasonMatch = priorityMatch ?? UPSTREAM_REASON_RE.exec(haystack);
+  const reasonMatch = priorityMatch ?? /\b(SAFETY|RECITATION)\b/i.exec(haystack) ??
+    UPSTREAM_REASON_RE.exec(haystack);
   // 归一化分隔符：`Authentication required` / `authentication-required`
   // 一律收敛为 `AUTHENTICATION_REQUIRED`，绝不把原始正文带出去。
   const reasonCode = reasonMatch

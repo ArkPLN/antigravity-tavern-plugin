@@ -1,13 +1,14 @@
 /**
  * esbuild 多入口构建脚本。
  *
- * 产物（6 类）：
+ * 产物（7 类）：
  * 1. `dist/launcher/index.mjs` —— ESM，内联 `yaml`；
  * 2. `dist/hooks/{pre-invocation,stop,pre-tool-use}.mjs` —— ESM，**零第三方依赖**；
  * 3. `dist/st-server-plugin/index.mjs` —— ESM，SillyTavern Server Plugin；
  * 4. `dist/st-ui-extension/{manifest.json,index.js,style.css}` —— 浏览器 ESM。
  * 5. `dist/remote-node/index.mjs` —— 远端节点（同时支持原版 ST `/node/v1/*` 与 TauriTavern `/tt/*`）。
  * 6. `dist/tt-ui-extension/` —— TauriTavern 浏览器扩展。
+ * 7. `dist/local-node/index.mjs` —— 独立本机节点及控制服务。
  *
  * 说明：安全模式路线 1 已于 2026-12-01 合规加固中永久退役，hooks 产物只剩上述
  * 三个入口（无头环境统一走 `--headless-acp`），不存在任何「辅助改名脚本」产物。
@@ -16,8 +17,8 @@
  * - hooks / server plugin 只允许 `node:*` 导入；
  * - UI 扩展不得引用任何 Node 模块；
  * - Launcher 允许内联唯一第三方运行时依赖 `yaml`；
- * - remote-node 只允许 `node:*` 外部依赖，禁止引入 secrets-writer / launcher / hooks /
- *   st-server-plugin/index.ts / st-ui-extension / tt-ui-extension / node_modules；
+ * - remote-node / local-node 只允许 `node:*` 外部依赖，禁止引入 secrets-writer / launcher / hooks /
+ *   st-server-plugin/index.ts / st-ui-extension / tt-ui-extension / shared/ui / node_modules；
  * - st-ui-extension 不得引用 tt-ui-extension；
  * - tt-ui-extension 不得引用 st-ui-extension / st-server-plugin / node_modules 或 Node 模块。
  */
@@ -178,6 +179,7 @@ const ENTRIES = [
   },
   {
     name: 'st-server-plugin',
+    needsRequireShim: true,
     entry: 'src/st-server-plugin/index.ts',
     outfile: 'dist/st-server-plugin/index.mjs',
     platform: 'node',
@@ -187,6 +189,13 @@ const ENTRIES = [
     name: 'remote-node',
     entry: 'src/remote-node/index.ts',
     outfile: 'dist/remote-node/index.mjs',
+    platform: 'node',
+    format: 'esm',
+  },
+  {
+    name: 'local-node',
+    entry: 'src/local-node/index.ts',
+    outfile: 'dist/local-node/index.mjs',
     platform: 'node',
     format: 'esm',
   },
@@ -256,12 +265,13 @@ for (const entry of selectedEntries) {
   };
   const { metafile } = await esbuild.build(buildOptions);
 
+  const isolatedNode = entry.name === 'remote-node' || entry.name === 'local-node';
   // Check all resolved inputs, including modules eliminated by tree shaking.
   for (const input of Object.keys(metafile.inputs)) {
     const file = '/' + input.replaceAll('\\', '/').toLowerCase();
-    if (entry.name === 'remote-node' &&
+    if (isolatedNode &&
         /\/(?:secrets-writer\.ts$|launcher\/|hooks\/|st-server-plugin\/index\.ts$|st-ui-extension\/|tt-ui-extension\/|shared\/ui\/|node_modules\/)/.test(file)) {
-      fail(`remote-node 禁止依赖：${input}`);
+      fail(`${entry.name} 禁止依赖：${input}`);
     }
     if (entry.name === 'st-ui-extension' && file.includes('/tt-ui-extension/')) {
       fail(`st-ui-extension 禁止依赖：${input}`);
@@ -271,15 +281,15 @@ for (const entry of selectedEntries) {
       fail(`tt-ui-extension 禁止依赖：${input}`);
     }
   }
-  if (entry.name === 'remote-node') {
+  if (isolatedNode) {
     for (const unit of [...Object.values(metafile.inputs), ...Object.values(metafile.outputs)]) {
       for (const dep of unit.imports) {
         if (dep.external && !dep.path.startsWith('node:')) {
-          fail(`remote-node 含非 node:* 依赖（metafile 外部依赖）：${dep.path}`);
+          fail(`${entry.name} 含非 node:* 依赖（metafile 外部依赖）：${dep.path}`);
         }
       }
     }
-    log('remote-node 依赖隔离与 metafile 外部依赖门禁通过');
+    log(`${entry.name} 依赖隔离与 metafile 外部依赖门禁通过`);
   }
   if (entry.name === 'tt-ui-extension') {
     for (const unit of [...Object.values(metafile.inputs), ...Object.values(metafile.outputs)]) {
@@ -374,6 +384,7 @@ if (!onlyRemoteNode) {
   assertNodeOnlyImports('dist/hooks/pre-invocation.mjs');
   assertNodeOnlyImports('dist/hooks/stop.mjs');
   assertNodeOnlyImports('dist/hooks/pre-tool-use.mjs');
+  assertNodeOnlyImports('dist/local-node/index.mjs');
   assertNodeOnlyImports('dist/st-server-plugin/index.mjs');
 }
 assertNodeOnlyImports('dist/remote-node/index.mjs');

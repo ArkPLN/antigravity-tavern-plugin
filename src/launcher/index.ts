@@ -45,6 +45,7 @@ import {
   type LogTailResult,
 } from './debug-ui.js';
 import {
+  collectLocalLanUrls,
   applyLanAccessToStConfig,
   patchStConfig,
   readLanAccessStatusFromStConfig,
@@ -7309,39 +7310,6 @@ function drainRequestBody(req: http.IncomingMessage): void {
   req.resume();
 }
 
-/** 采集本机可用的局域网 IPv4 访问地址（仅本地网卡枚举，零网络请求）。 */
-function collectLocalLanUrls(port: number): string[] {
-  if (!Number.isInteger(port) || port <= 0 || port > 65535) return [];
-  const results: string[] = [];
-  const seen = new Set<string>();
-  try {
-    const interfaces = os.networkInterfaces();
-    for (const entries of Object.values(interfaces)) {
-      if (!Array.isArray(entries)) continue;
-      for (const entry of entries) {
-        if (!entry || entry.internal) continue;
-        const family = String(entry.family);
-        if (family !== 'IPv4' && family !== '4') continue;
-        const ip = String(entry.address ?? '').trim();
-        if (!ip || ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
-        if (seen.has(ip)) continue;
-        seen.add(ip);
-        results.push(ip);
-      }
-    }
-  } catch {
-    return [];
-  }
-  const rank = (ip: string): number => {
-    if (ip.startsWith('192.168.')) return 0;
-    if (ip.startsWith('10.')) return 1;
-    if (/^172\.(?:1[6-9]|2\d|3[01])\./.test(ip)) return 2;
-    return 3;
-  };
-  results.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-  return results.map((ip) => `http://${ip}:${port}/`);
-}
-
 /** 原子更新 `<PLUGIN_DATA>/bridge-config.json` 中的 `stHost`（保留全部其它字段，0o600 权限）。 */
 function persistLauncherStHost(host: string): boolean {
   try {
@@ -7355,12 +7323,13 @@ function persistLauncherStHost(host: string): boolean {
 }
 
 function buildLanAccessPayload(): Record<string, unknown> {
-  const supported = remoteStTarget === null && fs.existsSync(configPath);
-  const cfg = supported
+  const available = remoteStTarget === null && fs.existsSync(configPath);
+  const cfg = available
     ? readLanAccessStatusFromStConfig(configPath)
     : { enabled: false, hasPassword: false, username: 'user' };
-  const enabled = supported && (cfg.enabled || stListenLanExposed);
-  const host = enabled ? '0.0.0.0' : '127.0.0.1';
+  const supported = available && cfg.readable !== false;
+  const enabled = supported && cfg.enabled;
+  const host = cfg.host ?? '127.0.0.1';
   return {
     ok: true,
     supported,

@@ -29,6 +29,8 @@ import {
   type AcpNodesStoreData,
   type EndpointSecurityCategory,
   type RemoteNodeHealthResponse,
+  type RemoteNodePromptProfileResponse,
+  type RemoteNodePromptProfileUpdateRequest,
   type RemoteNodeAuthState,
   type RemoteNodePublicRecord,
   type RemoteNodeQuotaRefreshResponse,
@@ -50,9 +52,15 @@ import { DEFAULT_ACP_MODEL_ID } from '../acp-driver/session-manager.js';
 import type { NarrativeToolGuardrailMode } from '../acp-driver/workspace-guard.js';
 import {
   RemoteAcpNodeClient,
+  type EmbeddedLocalTarget,
   RemoteNodeProtocolError,
   type RemoteNodeConnectionTestResult,
 } from '../acp-driver/remote-acp-client.js';
+import {
+  buildNodePromptProfileSnapshot,
+  defaultNodePromptProfileRecord,
+  type NodePromptProfileSnapshot,
+} from '../shared/prompt-profile.js';
 import { getUpdateState, scrubErrorText } from '../shared/update-core.js';
 import type { AcpManagerLike } from './acp-handler.js';
 
@@ -212,6 +220,7 @@ export interface UpdateRemoteNodePatch {
 }
 
 export interface AcpNodeRegistryOptions {
+  getLocalDisplayName?: () => string;
   dataDir: string;
   probeLocalAgy?: () => boolean;
   acpCommand?: string;
@@ -287,7 +296,14 @@ function validateTlsCaPath(raw: unknown): string | undefined {
     throw new AcpNodeRegistryError('REMOTE_NODE_INVALID_TLS_CA', 'TLS CA 证书路径格式无效。', 400);
   }
   const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
+  if (!trimmed) return undefined;
+  const segments = trimmed.split(/[\\/]/);
+  if (!/\.(pem|crt|cer)$/i.test(trimmed) || /^[\\/]{2}/.test(trimmed) ||
+    trimmed.replace(/^[a-z]:[\\/]/i, '').includes(':') ||
+    segments.some(s => /^\.\. *$/.test(s) || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(s))) {
+    throw new AcpNodeRegistryError('REMOTE_NODE_INVALID_TLS_CA', 'Invalid TLS CA path.', 400);
+  }
+  return trimmed;
 }
 
 function validateOptionalTlsCaPem(raw: unknown): string | undefined {
@@ -436,7 +452,7 @@ function sanitizeStoredRemoteNodes(rawNodes: unknown): {
     let tlsCaPath: string | undefined;
     if (typeof candidate.tlsCaPath === 'string' && !candidate.tlsCaPath.includes('\0')) {
       const trimmedCa = candidate.tlsCaPath.trim();
-      if (trimmedCa.length > 0) tlsCaPath = trimmedCa;
+      try { tlsCaPath = validateTlsCaPath(trimmedCa); } catch { continue; }
     }
 
     seenIds.add(id);
@@ -444,6 +460,8 @@ function sanitizeStoredRemoteNodes(rawNodes: unknown): {
       id,
       name: name.slice(0, NODE_NAME_MAX_LENGTH),
       ...nodeNote(candidate.note),
+      ...(typeof candidate.previousSecret === 'string' && candidate.previousSecret.length >= NODE_SECRET_MIN_LENGTH
+        ? { previousSecret: candidate.previousSecret } : {}),
       ...(displayEmail(candidate.lastKnownEmail) ? { lastKnownEmail: displayEmail(candidate.lastKnownEmail) } : {}),
       endpoint,
       secret,
@@ -492,7 +510,10 @@ export class AcpNodeRegistry {
     return this.authenticatedNodes.has(id);
   }
 
+  getLocalDisplayName?: () => string;
+
   constructor(options: AcpNodeRegistryOptions) {
+    this.getLocalDisplayName = options.getLocalDisplayName;
     this.filePath = path.join(options.dataDir, ACP_NODES_FILE_NAME);
     this.probeLocalAgyFn =
       options.probeLocalAgy ?? (() => probeLocalAgyAvailable({ acpCommand: options.acpCommand }));
@@ -738,7 +759,7 @@ export class AcpNodeRegistry {
   }
 
   getAllSecrets(): string[] {
-    return this.remoteNodes.map((n) => n.secret).filter((s) => s.length > 0);
+    return this.remoteNodes.flatMap(n => n.previousSecret ? [n.secret, n.previousSecret] : [n.secret]);
   }
 
   getActiveNodeInfo(): ActiveNodeInfo {
@@ -770,7 +791,7 @@ export class AcpNodeRegistry {
     }
     return {
       id: LOCAL_NODE_ID,
-      name: LOCAL_NODE_DISPLAY_NAME,
+      name: this.getLocalDisplayName?.()?.trim() || LOCAL_NODE_DISPLAY_NAME,
       type: 'local',
       available: this.localAgyAvailable,
     };
@@ -780,7 +801,7 @@ export class AcpNodeRegistry {
     const active = this.getActiveNodeInfo();
     const localNode: LocalNodePublicInfo = {
       id: LOCAL_NODE_ID,
-      name: LOCAL_NODE_DISPLAY_NAME,
+      name: this.getLocalDisplayName?.()?.trim() || LOCAL_NODE_DISPLAY_NAME,
       type: 'local',
       available: this.localAgyAvailable,
       ...(!this.localAgyAvailable ? { reason: 'AGY_BINARY_NOT_FOUND' as const } : {}),
@@ -833,12 +854,20 @@ export class AcpNodeRegistry {
     return redactRemoteNode(record);
   }
 
+  replaceSecret(id: string, secret: string, previousSecret?: string) {
+    this.persist({ remoteNodes: this.remoteNodes.map(node => node.id === id ? { ...node, secret, previousSecret } : node) });
+    this.notifySecretsChanged();
+  }
+
   updateRemoteNode(id: string, patch: UpdateRemoteNodePatch): RemoteNodePublicRecord {
     const idx = this.remoteNodes.findIndex((n) => n.id === id);
     if (idx < 0) {
       throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '未找到指定的远端节点。', 404);
     }
     const existing = this.remoteNodes[idx]!;
+    if (existing.previousSecret && !patch.secret) {
+      throw new AcpNodeRegistryError('RESET_UNCONFIRMED', '请先测试连接以确认重置结果。', 409);
+    }
     const name = patch.name !== undefined ? validateNodeName(patch.name) : existing.name;
     const allowInsecurePublicHttp =
       patch.allowInsecurePublicHttp !== undefined
@@ -946,28 +975,15 @@ export class AcpNodeRegistry {
     }
     let caPem: string | undefined;
     if (record.tlsCaPath) {
-      let rawPem: string;
       try {
-        rawPem = fs.readFileSync(record.tlsCaPath, 'utf8').trim();
+        const file = validateTlsCaPath(record.tlsCaPath);
+        if (!file || !fs.statSync(file).isFile()) throw new Error();
+        const caCheck = validateTlsCaPem(fs.readFileSync(file, 'utf8'));
+        if (!caCheck.ok) throw new Error();
+        caPem = caCheck.normalizedPem;
       } catch {
-        throw new AcpNodeRegistryError(
-          'REMOTE_NODE_TLS_CA_UNREADABLE',
-          '节点配置的 TLS CA 证书文件缺失或不可读，已拒绝导出配对串。',
-          422,
-        );
+        throw new AcpNodeRegistryError('REMOTE_NODE_TLS_CA_UNREADABLE', '无法导出有效的 TLS CA 证书。', 422);
       }
-      if (!rawPem) {
-        throw new AcpNodeRegistryError(
-          'REMOTE_NODE_INVALID_TLS_CA',
-          '节点配置的 TLS CA 证书内容为空，已拒绝导出配对串。',
-          422,
-        );
-      }
-      const caCheck = validateTlsCaPem(rawPem);
-      if (!caCheck.ok) {
-        throw new AcpNodeRegistryError('REMOTE_NODE_INVALID_TLS_CA', caCheck.message, 422);
-      }
-      caPem = caCheck.normalizedPem;
     }
     const encoded = encodeRemoteNodePairingUri({
       name: record.name,
@@ -1020,7 +1036,7 @@ export class AcpNodeRegistry {
       tlsCaPem?: string | null;
       allowInsecurePublicHttp?: boolean;
     },
-    fallbackSecret?: string,
+    existing?: RemoteNodeRecord | null,
   ): {
     endpoint: string;
     secret: string;
@@ -1032,12 +1048,16 @@ export class AcpNodeRegistry {
       input?.endpoint,
       input?.allowInsecurePublicHttp,
     );
-    const candidateSecret =
-      typeof input?.secret === 'string' && input.secret.trim().length > 0
-        ? input.secret
-        : fallbackSecret;
-    const secret = validateSecret(candidateSecret);
-    const tlsCaPath = validateTlsCaPath(input?.tlsCaPath);
+    const sameTarget = existing?.endpoint === normalizedUrl ? existing : undefined;
+    const supplied = typeof input.secret === 'string' && input.secret.trim().length > 0;
+    if (existing && !sameTarget && !supplied) {
+      throw new AcpNodeRegistryError('REMOTE_NODE_INVALID_SECRET', '修改节点地址时必须重新输入密钥。', 400);
+    }
+    const secret = validateSecret(supplied ? input.secret : sameTarget?.secret);
+    // 已保存的 PEM 由注册表托管为 tlsCaPath。显式设置任一 CA 字段即覆盖它。
+    const tlsCaPath = validateTlsCaPath(
+      input.tlsCaPath === undefined && input.tlsCaPem === undefined ? sameTarget?.tlsCaPath : input.tlsCaPath,
+    );
     const tlsCaPem = validateOptionalTlsCaPem(input?.tlsCaPem);
     return {
       endpoint: normalizedUrl,
@@ -1054,8 +1074,10 @@ export class AcpNodeRegistry {
  * ------------------------------------------------------------------ */
 
 export interface AcpNodeRouterOptions {
+  getLocalDisplayName?: () => string;
   registry: AcpNodeRegistry;
   localManager?: AcpManagerLike | null;
+  getEmbeddedLocalTarget?: EmbeddedLocalTarget;
   createLocalManager?: () => AcpManagerLike;
   /** 可选数据目录（缺省回落 `registry.getDataDir()`），供远端客户端按 `nodeId` 持久化 `acp-sessions.json`。 */
   dataDir?: string;
@@ -1094,6 +1116,8 @@ export class AcpNodeRouter implements AcpManagerLike {
 
   private readonly createLocalManager?: () => AcpManagerLike;
   private localManager: AcpManagerLike | null;
+  private embeddedClient?: RemoteAcpNodeClient;
+  private readonly getEmbeddedLocalTarget?: EmbeddedLocalTarget;
   private readonly dataDir?: string;
   private readonly workspaceDir?: string;
   private readonly resolvePromptLibraryScopes?: (chatKey?: string) => readonly string[];
@@ -1112,6 +1136,7 @@ export class AcpNodeRouter implements AcpManagerLike {
 
   constructor(options: AcpNodeRouterOptions) {
     this.registry = options.registry;
+    if (options.getLocalDisplayName) this.registry.getLocalDisplayName = options.getLocalDisplayName;
     this.createLocalManager = options.createLocalManager;
     this.localManager = options.localManager ?? null;
     this.dataDir =
@@ -1125,6 +1150,40 @@ export class AcpNodeRouter implements AcpManagerLike {
     this.logger = options.logger;
     this.createRemoteClientFn = options.createRemoteClient;
     this.isBusyCallback = options.isBusy;
+    this.getEmbeddedLocalTarget = options.getEmbeddedLocalTarget;
+    if (this.getEmbeddedLocalTarget) this.installLocalClient();
+  }
+
+  getLocalClient() { return this.embeddedClient; }
+
+  invalidateLocalClient(): void {
+    const stale = this.embeddedClient;
+    if (!stale) return;
+    this.installLocalClient();
+    void stale.dispose().catch(() => {});
+  }
+
+  private installLocalClient() {
+    const resolve = this.getEmbeddedLocalTarget!;
+    let bound: Awaited<ReturnType<EmbeddedLocalTarget>> | undefined;
+    // Omitting workspaceDir disables both file sync and tail-dispatch copying.
+    const client: RemoteAcpNodeClient = new RemoteAcpNodeClient({
+      nodeId: LOCAL_NODE_ID,
+      clientInstanceId: this.registry.getClientInstanceId(),
+      dataDir: this.dataDir,
+      defaultModelId: this.selectedModel,
+      logger: this.logger,
+      getEmbeddedLocalTarget: async () => {
+        const next = await resolve();
+        if (client === this.embeddedClient && bound &&
+            (bound.endpoint !== next.endpoint || bound.secret !== next.secret)) this.invalidateLocalClient();
+        bound = next;
+        return client === this.embeddedClient ? next : { ...next, replacement: this.embeddedClient };
+      },
+    });
+    client.setCustomSystemPromptAppend(this.customSystemPromptAppend);
+    client.setToolGuardrailMode(this.toolGuardrailMode);
+    this.localManager = this.embeddedClient = client;
   }
 
   /** 允许控制器在构造 engine 后挂载忙碌判定回调，避免循环依赖。 */
@@ -1144,6 +1203,14 @@ export class AcpNodeRouter implements AcpManagerLike {
     return this.registry.getActiveNodeInfo();
   }
 
+  invalidateEmbeddedCaches(): void {
+    this.embeddedClient?.invalidateAccountCaches();
+  }
+
+  isLocalUsingNodeProtocol(): boolean {
+    return !!this.embeddedClient;
+  }
+
   isActiveRemote(): boolean {
     return this.getActiveNodeInfo().type === 'remote';
   }
@@ -1160,6 +1227,7 @@ export class AcpNodeRouter implements AcpManagerLike {
       nodeId: record.id,
       endpoint: record.endpoint,
       secret: record.secret,
+      allowInsecurePublicHttp: record.allowInsecurePublicHttp === true,
       clientInstanceId: this.registry.getClientInstanceId(),
       ...(shouldPersist && this.dataDir ? { dataDir: this.dataDir } : {}),
       ...(record.tlsCaPath ? { tlsCaPath: record.tlsCaPath } : {}),
@@ -1513,6 +1581,92 @@ export class AcpNodeRouter implements AcpManagerLike {
     }
   }
 
+  private getPromptProfileClientForNode(nodeId?: string): {
+    nodeId: string;
+    client: RemoteAcpNodeClient | null;
+  } {
+    const active = this.registry.getActiveNodeInfo();
+    const targetId = typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : active.id;
+    if (!targetId) {
+      return { nodeId: '', client: null };
+    }
+    if (targetId === LOCAL_NODE_ID) {
+      return { nodeId: LOCAL_NODE_ID, client: this.embeddedClient ?? null };
+    }
+    return { nodeId: targetId, client: this.getRemoteClientForNode(targetId) };
+  }
+
+  getCachedActiveNodePromptProfile(): NodePromptProfileSnapshot | null {
+    const { nodeId, client } = this.getPromptProfileClientForNode();
+    if (!nodeId) return null;
+    if (client) {
+      return client.getCachedPromptProfile();
+    }
+    // 直连兼容路径（未走 node runtime）：固定第一档且不可配置，绝不制造第二份配置真相。
+    return buildNodePromptProfileSnapshot(defaultNodePromptProfileRecord(), {
+      supported: true,
+      writable: false,
+      nodeId,
+      effectiveTier: 'official_default',
+      degradedReason: 'direct_manager',
+    });
+  }
+
+  async getActiveNodePromptProfile(nodeId?: string): Promise<NodePromptProfileSnapshot> {
+    const { nodeId: resolvedId, client } = this.getPromptProfileClientForNode(nodeId);
+    if (!resolvedId) {
+      throw new AcpNodeRegistryError('NODE_NOT_SELECTED', '尚未选择运行节点。', 409);
+    }
+    if (!client) {
+      if (resolvedId === LOCAL_NODE_ID) {
+        return buildNodePromptProfileSnapshot(defaultNodePromptProfileRecord(), {
+          supported: true,
+          writable: false,
+          nodeId: resolvedId,
+          effectiveTier: 'official_default',
+          degradedReason: 'direct_manager',
+        });
+      }
+      throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '指定的运行节点不存在。', 404);
+    }
+    return client.getPromptProfile();
+  }
+
+  async updateActiveNodePromptProfile(
+    patch: RemoteNodePromptProfileUpdateRequest,
+  ): Promise<RemoteNodePromptProfileResponse> {
+    const activeId = this.registry.getActiveNodeId();
+    const requestedNodeId = typeof patch?.nodeId === 'string' ? patch.nodeId.trim() : '';
+    // P1-02：ST 写请求强制要求显式携带非空 nodeId 且与当前活跃节点一致，杜绝缺省误改其他节点。
+    if (!requestedNodeId) {
+      throw new AcpNodeRegistryError(
+        'NODE_ID_REQUIRED',
+        '修改节点提示词档位必须提供目标节点 ID。',
+        400,
+      );
+    }
+    if (requestedNodeId !== activeId) {
+      throw new AcpNodeRegistryError(
+        'NODE_MISMATCH',
+        '当前活跃运行节点已切换，请刷新最新节点状态后再操作。',
+        409,
+      );
+    }
+    const { nodeId: resolvedId, client } = this.getPromptProfileClientForNode(requestedNodeId);
+    if (!resolvedId) {
+      throw new AcpNodeRegistryError('NODE_NOT_SELECTED', '尚未选择运行节点。', 409);
+    }
+    if (!client) {
+      throw new AcpNodeRegistryError(
+        'PROMPT_PROFILE_READONLY',
+        '当前直连模式不支持通过面板切换提示词档位。',
+        409,
+      );
+    }
+    const { nodeId: _ignored, ...nodePatch } = patch;
+    return client.updatePromptProfile(nodePatch);
+  }
+
   /* ---------------- 节点切换、探测与远端能力 ---------------- */
 
   /**
@@ -1659,9 +1813,84 @@ export class AcpNodeRouter implements AcpManagerLike {
     return this.remoteUpdate(nodeId, 'restart', client => client.restartNode());
   }
 
+  private readonly resetting = new Set<string>();
+
+  async resetPairing(nodeId: string) {
+    const record = this.registry.getRemoteNode(nodeId);
+    if (!record) throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '未找到节点。', 404);
+    if (isPublicHttpEndpoint(record.endpoint)) throw new AcpNodeRegistryError('INSECURE_TRANSPORT', '公网连接需要 HTTPS。', 403);
+    if (this.resetting.has(nodeId) || this.isNodeBusy(nodeId)) throw new AcpNodeRegistryError('NODE_BUSY', '节点忙。', 409);
+    if (record.previousSecret) throw new AcpNodeRegistryError('RESET_UNCONFIRMED', '请先测试连接以确认重置结果。', 409);
+    const client = this.createClientInstance(record, { persistSessions: false });
+    this.resetting.add(nodeId);
+    try {
+      const tx = await client.preparePairingReset();
+      if (!tx.ok || typeof tx.operationId !== 'string' || !tx.operationId ||
+          !/^[a-f0-9]{64}$/.test(tx.nextSecret) || tx.nextSecret === record.secret) {
+        throw new AcpNodeRegistryError('INVALID_RESPONSE', '重置响应无效。', 502);
+      }
+      const current = this.registry.getRemoteNode(nodeId);
+      if (!current || current.secret !== record.secret || current.endpoint !== record.endpoint ||
+          current.tlsCaPath !== record.tlsCaPath) throw new AcpNodeRegistryError('NODE_CHANGED', '节点配置已变更。', 409);
+      this.registry.replaceSecret(nodeId, tx.nextSecret, record.secret);
+      try {
+        if (!(await client.commitPairingReset(tx.operationId)).ok) throw new Error('Commit failed');
+      } catch (error) {
+        if (error instanceof RemoteNodeProtocolError && error.statusCode && error.statusCode < 500) {
+          const staged = this.registry.getRemoteNode(nodeId);
+          if (staged?.secret === tx.nextSecret && staged.previousSecret === record.secret) {
+            this.registry.replaceSecret(nodeId, record.secret);
+          }
+          throw error;
+        }
+        const resolved = await this.resolvePendingSecret(nodeId);
+        if (resolved === tx.nextSecret) return;
+        if (resolved === record.secret) throw error;
+        throw new AcpNodeRegistryError('RESET_UNCONFIRMED', '网络中断，恢复后请测试连接以确认重置结果。', 503);
+      }
+      const saved = this.registry.getRemoteNode(nodeId);
+      if (saved?.secret === tx.nextSecret && saved.previousSecret === record.secret) {
+        this.registry.replaceSecret(nodeId, tx.nextSecret);
+      }
+    } catch (error) {
+      if (error instanceof AcpNodeRegistryError) throw error;
+      const status = error instanceof RemoteNodeProtocolError ? error.statusCode : undefined;
+      if (error instanceof RemoteNodeProtocolError && error.code === 'SECRET_ENV_MANAGED') {
+        throw new AcpNodeRegistryError(error.code, '请通过环境变量修改密钥，不支持在线重置。', 409);
+      }
+      throw new AcpNodeRegistryError('PAIRING_RESET_FAILED', status === 409 ? '节点忙或不支持在线重置。' : '重置配对串失败。', status ?? 502);
+    } finally {
+      this.resetting.delete(nodeId);
+      await client.dispose();
+    }
+  }
+
+  private async resolvePendingSecret(nodeId: string) {
+    const record = this.registry.getRemoteNode(nodeId);
+    if (!record?.previousSecret) return;
+    for (const secret of [record.secret, record.previousSecret]) {
+      const probe = this.createClientInstance({ ...record, secret }, { persistSessions: false });
+      try {
+        const result = await probe.testConnection();
+        const current = this.registry.getRemoteNode(nodeId);
+        if (current?.secret !== record.secret || current.previousSecret !== record.previousSecret) return;
+        if (result.ok) {
+          this.registry.replaceSecret(nodeId, secret);
+          return secret;
+        }
+      } finally { await probe.dispose(); }
+    }
+  }
+
   async testNodeConnection(nodeId: string): Promise<RemoteNodeConnectionTestResult> {
     const trimmed = String(nodeId ?? '').trim();
     if (trimmed === LOCAL_NODE_ID) {
+      if (this.embeddedClient) {
+        const result = await this.embeddedClient.testConnection();
+        if (result.health?.agyAvailable === false) return { ok: false, latencyMs: result.latencyMs,
+          errorCode: 'AGY_BINARY_NOT_FOUND', message: '本机未检测到 agy 命令。' };
+        return result;
+      }
       const available = this.registry.refreshLocalAvailability();
       return {
         ok: available,
@@ -1675,6 +1904,7 @@ export class AcpNodeRouter implements AcpManagerLike {
       };
     }
 
+    if (!this.resetting.has(trimmed)) await this.resolvePendingSecret(trimmed);
     const client = this.getRemoteClientForNode(trimmed);
     if (!client) {
       throw new AcpNodeRegistryError('REMOTE_NODE_NOT_FOUND', '未找到指定的远端节点。', 404);
@@ -1696,15 +1926,10 @@ export class AcpNodeRouter implements AcpManagerLike {
     tlsCaPem?: string | null;
     allowInsecurePublicHttp?: boolean;
   }): Promise<RemoteNodeConnectionTestResult> {
-    let fallbackSecret: string | undefined;
-    if (typeof input?.id === 'string' && input.id.trim().length > 0) {
-      const existing = this.registry.getRemoteNode(input.id.trim());
-      if (existing) fallbackSecret = existing.secret;
-    }
-
-    const validated = AcpNodeRegistry.validateDraftConnectionInput(input, fallbackSecret);
+    const id = typeof input?.id === 'string' ? input.id.trim() : '';
+    const validated = AcpNodeRegistry.validateDraftConnectionInput(input, id ? this.registry.getRemoteNode(id) : undefined);
     const tempRecord: RemoteNodeRecord = {
-      id: input?.id?.trim() || 'draft-test',
+      id: id || 'draft-test',
       name: 'draft',
       endpoint: validated.endpoint,
       secret: validated.secret,
@@ -1728,6 +1953,11 @@ export class AcpNodeRouter implements AcpManagerLike {
   }
 
   async reloadIdleAcpDriver(): Promise<void> {
+    await this.stopIdleLocalAcpDriver();
+  }
+
+  // AcpClient.reconnect tears down the child and reconnects lazily on next use.
+  async stopIdleLocalAcpDriver(): Promise<void> {
     if (this.isNodeBusy(LOCAL_NODE_ID)) {
       throw new AcpNodeRegistryError('AGY_UPGRADE_BUSY', '本地节点正在生成回复。', 409);
     }
@@ -1752,14 +1982,16 @@ export class AcpNodeRouter implements AcpManagerLike {
     }
     const local = this.resolveActiveTarget();
     if (typeof local?.reconnect === 'function') {
-      await local.reconnect();
-      return true;
+      return (await local.reconnect()) !== false;
     }
     return false;
   }
 
   /** 按需单次刷新当前活跃远端节点的官方额度（绝不轮询非活跃节点）。 */
-  async refreshActiveRemoteQuota(): Promise<RemoteNodeQuotaRefreshResponse | null> {
+  async refreshActiveRemoteQuota(options?: { bypassCooldown?: boolean; minIntervalMs?: number }): Promise<RemoteNodeQuotaRefreshResponse | null> {
+    if (this.getActiveNodeId() === LOCAL_NODE_ID && this.embeddedClient) {
+      return this.embeddedClient.refreshOfficialQuota(options);
+    }
     const activeRemote = this.getActiveRemoteClient();
     if (!activeRemote) return null;
     const id = this.registry.getActiveNodeId();
@@ -1773,6 +2005,9 @@ export class AcpNodeRouter implements AcpManagerLike {
     sessionId: string,
     nodeId?: string,
   ): Promise<RemoteTranscriptResponse | null> {
+    if ((nodeId || this.getActiveNodeId()) === LOCAL_NODE_ID && this.embeddedClient) {
+      return this.embeddedClient.fetchTranscript(sessionId);
+    }
     const remote = nodeId ? this.getRemoteClientForNode(nodeId) : this.getActiveRemoteClient();
     return remote ? remote.fetchTranscript(sessionId) : null;
   }

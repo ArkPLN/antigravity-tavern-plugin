@@ -60,13 +60,15 @@ function buildEnablePluginBat() {
     "$hasBom = $rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF",
     "$enc = New-Object System.Text.UTF8Encoding($hasBom)",
     "$text = [System.IO.File]::ReadAllText($cfg, $enc)",
-    "$truePattern = '(?im)^[ \\t]*enableServerPlugins[ \\t]*:[ \\t]*true([ \\t]*(#[^\\r\\n]*)?)?\\r?$'",
-    "if ([regex]::IsMatch($text, $truePattern)) { Show-Utf8 '" + msgAlready + "' } else { $nl = if ($text.Contains([string][char]13 + [char]10)) { [string][char]13 + [char]10 } else { [string][char]10 }; $falsePattern = '(?im)^([ \\t]*enableServerPlugins[ \\t]*:[ \\t]*)false([ \\t]*(?:#[^\\r\\n]*)?)(\\r?)$'; if ([regex]::IsMatch($text, $falsePattern)) { $updated = [regex]::Replace($text, $falsePattern, '${1}true${2}${3}', 1) } else { $prefix = if ($text.Length -gt 0 -and -not $text.EndsWith([string][char]10)) { $nl } else { '' }; $updated = $text + $prefix + 'enableServerPlugins: true' + $nl }; if (-not [regex]::IsMatch($updated, $truePattern)) { Show-Utf8 '" + msgVerifyFailed + "'; exit 2 }; [System.IO.File]::WriteAllText($cfg, $updated, $enc); Show-Utf8 '" + msgDone + "' }",
+    "$truePattern = '(?im)^enableServerPlugins[ \\t]*:[ \\t]*true([ \\t]*(#[^\\r\\n]*)?)?\\r?$'",
+    "if ([regex]::IsMatch($text, $truePattern)) { Show-Utf8 '" + msgAlready + "' } else { $nl = if ($text.Contains([string][char]13 + [char]10)) { [string][char]13 + [char]10 } else { [string][char]10 }; $falsePattern = '(?im)^(enableServerPlugins[ \\t]*:[ \\t]*)(?<q>[\\x22\\x27]?)[ \\t]*(?:false|0|no|off)(?:[ \\t]*?\\k<q>)([ \\t]*(?:#[^\\r\\n]*)?)(\\r?)$'; if ([regex]::IsMatch($text, $falsePattern)) { $updated = [regex]::Replace($text, $falsePattern, '${1}true${2}${3}', 1) } else { $prefix = if ($text.Length -gt 0 -and -not $text.EndsWith([string][char]10)) { $nl } else { '' }; $updated = $text + $prefix + 'enableServerPlugins: true' + $nl }; if (-not [regex]::IsMatch($updated, $truePattern)) { Show-Utf8 '" + msgVerifyFailed + "'; exit 2 };" +
+      " $backup = $cfg + '.agy-bak'; if (-not [System.IO.File]::Exists($backup)) { [System.IO.File]::Copy($cfg, $backup) };" +
+      " [System.IO.File]::WriteAllText($cfg, $updated, $enc); Show-Utf8 '" + msgDone + "' }",
     "if ($nonInt) { exit 0 }",
     "$a2 = (Read-Host (Dec '" + msgConfirmRestart + "')).Trim()",
     "if ($a2 -and $a2 -notmatch '^(?i)y(es)?$') { Show-Utf8 '" + msgManualRestart + "'; exit 0 }",
     "$port = 8000",
-    "if ($text -match '(?m)^[ \\t]*port[ \\t]*:[ \\t]*(\\d+)\\b') { $port = [int]$Matches[1] }",
+    "if ($text -match '(?m)^port[ \\t]*:[ \\t]*(\\d+)\\b') { $port = [int]$Matches[1] }",
     "$lpids = @()",
     "try { $lpids = @(Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.OwningProcess }) } catch {}",
     "$dirPat = '(?i)(?:^|[\\s\\x22''=])' + [regex]::Escape($dir) + '(?:[\\\\/]|\\x22|''|\\s|$)'",
@@ -170,6 +172,44 @@ if (meta.version !== version || !/^[a-f0-9]{4,64}$/i.test(meta.commit ?? '')) {
   throw new Error('build-meta.json 版本不符或缺少有效提交，请重新构建');
 }
 
+const RENAME_RETRY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+let renameSleepArray;
+function sleepSyncMs(ms) {
+  if (ms <= 0) return;
+  try {
+    if (renameSleepArray === undefined) {
+      renameSleepArray = typeof SharedArrayBuffer === 'function'
+        ? new Int32Array(new SharedArrayBuffer(4))
+        : null;
+    }
+    if (renameSleepArray) {
+      Atomics.wait(renameSleepArray, 0, 0, ms);
+      return;
+    }
+  } catch {
+    // Fallback below.
+  }
+  const deadline = Date.now() + Math.min(ms, 50);
+  while (Date.now() < deadline) {
+    // Bounded busy-wait fallback.
+  }
+}
+
+function renameSyncWithRetry(src, dest, maxAttempts = 5, baseDelayMs = 20) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' ? String(error.code ?? '') : '';
+      if (!RENAME_RETRY_CODES.has(code) || attempt === maxAttempts) {
+        throw error;
+      }
+      sleepSyncMs(baseDelayMs * attempt);
+    }
+  }
+}
+
 fs.mkdirSync(out, { recursive: true });
 const work = fs.mkdtempSync(path.join(out, '.package-'));
 try {
@@ -193,7 +233,7 @@ try {
   const sums = names.map(name => sha256(path.join(work, name)) + '  ' + name + '\n');
   fs.writeFileSync(path.join(work, 'SHA256SUMS.txt'), sums.join(''));
   for (const name of [...names, 'SHA256SUMS.txt']) {
-    fs.renameSync(path.join(work, name), path.join(out, name));
+    renameSyncWithRetry(path.join(work, name), path.join(out, name));
     console.log(path.join(out, name));
   }
 } finally {

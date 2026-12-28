@@ -10,6 +10,10 @@
  */
 
 import type { NarrativeToolGuardrailMode } from './workspace-guard.js';
+import type {
+  AcpPromptProfileTier,
+  SessionPromptBinding,
+} from '../shared/prompt-profile.js';
 
 /** 驱动层日志级别。 */
 export type AcpLogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -187,6 +191,8 @@ export interface AcpPromptResult {
   recreated?: boolean;
   /** 客户端侧是否触发了中途打断。 */
   cancelled?: boolean;
+  /** 在真正发送 prompt 之前已取消。 */
+  notSent?: boolean;
   /** 本轮最近一次 `usage_update` 推送的上下文窗口占用（未收到时为 undefined）。 */
   contextUsage?: AcpContextUsage;
   /** 首字延迟（毫秒，prompt 开始 → 首个非空 thought/content 增量）。 */
@@ -201,6 +207,7 @@ export interface AcpPromptResult {
 export interface AcpStreamCallbacks {
   onThoughtDelta?: (text: string) => void;
   onContentDelta?: (text: string) => void;
+  onTurnUsage?: (usage: AcpUsageStats) => void;
   onUsageUpdate?: (usage: AcpContextUsage) => void;
 }
 
@@ -214,6 +221,8 @@ export interface AcpSessionRecord {
   lastUsage: AcpUsageStats | null;
   /** 最近一次上下文窗口占用（旧文件缺失时按 `null` 处理）。 */
   lastContextUsage?: AcpContextUsage | null;
+  /** 会话创建时的官方提示词档位与工具护栏绑定（老版本记录缺省按 `unknown` 处理）。 */
+  promptBinding?: SessionPromptBinding;
 }
 
 /** <dataDir>/acp-sessions.json 的磁盘结构（兼容 v1 与 v2 按节点隔离）。 */
@@ -233,7 +242,7 @@ export interface AcpSessionStoreData {
 export interface AcpClientOptions {
   /** 启动命令，缺省 agy。 */
   command?: string;
-  /** 缺省使用私有叙事 agent，传 null 或空字符串禁用。 */
+  /** 缺省不传 `--agent`（第一档官方默认完整 Agent）；传自定义 agent 名（如 `agy-tavern-narrative`）启用精简/高风险档。 */
   agentName?: string | null;
   /** 非空时完整替代默认启动参数。 */
   args?: string[];
@@ -315,6 +324,10 @@ export interface AcpTransport {
   closeSession(sessionId: string): Promise<void>;
   listSessions(cwd?: string): Promise<unknown>;
   dispose(): Promise<void>;
+  /** 回收并等待底层子进程真正退出（防双 ACP 并存）；超时返回 false。 */
+  disposeAndWait?(timeoutMs?: number): Promise<boolean>;
+  /** 本次连接是否因旧版 CLI 不支持 `--agent` 而回退到官方默认 Agent。 */
+  wasAgentFlagFallback?(): boolean;
 }
 
 /** ensureSession 的结果：recreated 为 true 时调用方应触发全量首轮 Diff。 */
@@ -323,6 +336,12 @@ export interface AcpEnsureSessionResult {
   resumed: boolean;
   recreated: boolean;
   modelId: string;
+  /** 节点本次实际生效的提示词档位（可选，新节点恒返回）。 */
+  effectivePromptProfile?: AcpPromptProfileTier;
+  /** 节点档位修订号（可选）。 */
+  promptProfileRevision?: number;
+  /** 实际落盘/生效的会话绑定（可选）。 */
+  promptBinding?: SessionPromptBinding;
 }
 
 export interface AcpEnsureSessionOptions {
@@ -333,10 +352,16 @@ export interface AcpEnsureSessionOptions {
   /** 新建会话时的展示标题（缺省为 chatKey）。 */
   title?: string;
   expectedSessionId?: string;
+  /** 强制跳过恢复并新建会话（用于档位/工具模式变更后自动重建）。 */
+  forceNew?: boolean;
+  /** 本轮冻结的目标节点档位（缺省由管理器/节点实时解析）。 */
+  promptProfileTier?: AcpPromptProfileTier;
 }
 
 /** promptStream 入参。 */
 export interface AcpPromptStreamOptions extends AcpStreamCallbacks, AcpEnsureSessionOptions {
+  /** 前置分片回执不代表完成一轮，保留上一轮 lastUsage。 */
+  intermediateChunk?: boolean;
   chatKey: string;
   text: string;
   /** 本轮期望模型（缺省沿用绑定模型 / 全局模型）。 */
@@ -421,5 +446,11 @@ export interface AcpSessionManagerOptions {
   customSystemPromptAppend?: string;
   /** 全局默认模型；缺省 gemini-4-neon-high。 */
   defaultModelId?: string;
+  /** 显式提供节点级实时生效档位（TT 桥接复用节点 runtime 时注入，避免第二份配置真相）。 */
+  getEffectivePromptTier?: () => AcpPromptProfileTier;
+  /** 节点级自定义 Agent 宿主目录（未传时按 `clientOptions.cwd` / `workspaceDir` 推导）。 */
+  agentHostDir?: string;
+  /** 可选：节点创建/校验会话绑定后的回调钩子（供 TT 桥接将绑定同步至节点绑定表）。 */
+  onSessionBindingCreated?: (sessionId: string, binding: SessionPromptBinding) => void;
   logger?: AcpLogger;
 }

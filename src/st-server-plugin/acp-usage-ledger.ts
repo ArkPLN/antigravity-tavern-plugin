@@ -1,3 +1,4 @@
+import { resolveUsageAccounting } from '../shared/usage-accounting.js';
 /**
  * ACP 本地用量账本 + 官方额度按需解析（纯 `node:*`，零第三方依赖）。
  *
@@ -80,8 +81,10 @@ import type {
  * 常量
  * ------------------------------------------------------------------ */
 
-/** 账本滚动上限（兼容旧配置，默认不限）。 */
+/** 账本历史滚动上限常量（兼容旧配置与单测引用）。 */
 export const MAX_LEDGER_RECORDS = 500;
+/** 账本默认明细滚动上限（超出自动折叠进每日/终身归档，防止单文件无限膨胀；传 `maxRecords: 0` 可显式关闭上限）。 */
+export const DEFAULT_MAX_LEDGER_RECORDS = 5000;
 /** 官方额度手动查询的最小冷却时间（毫秒，30 秒）。 */
 export const OFFICIAL_QUOTA_COOLDOWN_MS = 30_000;
 /** 进入网页时自动静默刷新官方额度的冷却时间（毫秒，15 分钟）。 */
@@ -648,6 +651,9 @@ export async function execOfficialQuotaCli(
 
 /** {@link AcpUsageLedger.append} 的入参（全部可选，缺失按安全默认值处理）。 */
 export interface AppendAcpUsageInput {
+  turnId?: string;
+  outcome?: 'completed' | 'cancelled' | 'disconnected';
+  usageMissing?: boolean;
   chatIdentity?: AcpLedgerChatIdentity;
   rawStTokens?: number | null;
   estimatedSentTokens?: number;
@@ -675,8 +681,19 @@ export interface AppendAcpUsageInput {
   nodeName?: string;
 }
 
+export interface ExternalQuotaProvider {
+  refreshOfficialQuota(options?: {
+    bypassCooldown?: boolean;
+    minIntervalMs?: number;
+    force?: boolean;
+    reason?: string;
+  }): Promise<AcpQuotaRefreshResponse>;
+  getQuotaSnapshot?(): OfficialQuotaSnapshot | null;
+}
+
 /** {@link createAcpUsageLedger} 的选项。 */
 export interface AcpUsageLedgerOptions {
+  getExternalQuotaProvider?: () => ExternalQuotaProvider | null;
   /** TT exposes an epoch even before the first turn. */
   initializeEmptyLedger?: boolean;
   dataDir: string;
@@ -739,6 +756,7 @@ export interface AcpUsageLedger {
   clearQuotaSnapshot(): void;
   getRecords(): AcpUsageLedgerRecord[];
   getQuotaSnapshot(): OfficialQuotaSnapshot;
+  hasExternalQuotaProvider?(): boolean;
   /**
    * 显式刷新一次官方额度。
    *
@@ -747,10 +765,7 @@ export interface AcpUsageLedger {
    * @param options.minIntervalMs 可选的更长冷却窗口（例如进网页自动刷新使用 10 分钟），
    *   同时校验内存 `lastAttemptAt` 与落盘 `quotaFetchedAt`。
    */
-  refreshOfficialQuota(options?: {
-    bypassCooldown?: boolean;
-    minIntervalMs?: number;
-  }): Promise<AcpQuotaRefreshResponse>;
+  refreshOfficialQuota: ExternalQuotaProvider['refreshOfficialQuota'];
   getUsageOverview(options?: {
     sessionId?: string;
     chatLabel?: string;
@@ -767,6 +782,8 @@ export interface AcpUsageLedger {
 /** 账本持久化文件结构（**只含脱敏数值与脱敏元数据**）。 */
 interface AcpUsageLedgerStoreFile {
   ledgerEpoch?: string;
+  /** 已折叠明细只保留轮次摘要和原行号，重放不能新增调用。 */
+  archivedTurnIds?: Array<[string, number]>;
   version: number;
   updatedAt: number;
   nextId: number;
@@ -973,6 +990,11 @@ export function isLedgerLegacyLabel(value: unknown): value is string {
 
 function turnFields(source: Partial<Record<keyof AppendAcpUsageInput, unknown>>) {
   const result: Partial<AcpUsageLedgerRecord> = {};
+  if (typeof source.turnId === 'string' && source.turnId.trim()) result.turnId = source.turnId.trim();
+  if (source.outcome === 'completed' || source.outcome === 'cancelled' || source.outcome === 'disconnected') {
+    result.outcome = source.outcome;
+  }
+  if (source.usageMissing === true) result.usageMissing = true;
   for (const field of ['rawStTokens', 'estimatedSentTokens', 'sourceTurnNumber', 'turnStartedAt'] as const) {
     const value = source[field];
     if (typeof value === 'number' && Number.isSafeInteger(value) &&
@@ -1019,11 +1041,12 @@ function normalizeStoredRecord(raw: unknown): AcpUsageLedgerRecord | null {
     cachedWriteTokens: nonNegativeInt(record.cachedWriteTokens),
     outputTokens: nonNegativeInt(record.outputTokens),
     thoughtTokens: nonNegativeInt(record.thoughtTokens),
-    totalTokens: nonNegativeInt(record.totalTokens),
+    totalTokens: resolveUsageAccounting(record).accountedTotalTokens,
     ttftMs: nullablePositiveNumber(record.ttftMs),
     generationMs: nullablePositiveNumber(record.generationMs),
     elapsedMs: nonNegativeInt(record.elapsedMs),
-    tokensPerSec: nullableRate(record.tokensPerSec),
+    tokensPerSec: computeTokensPerSec(resolveUsageAccounting(record).outputWithThoughtTokens, 0,
+      nullablePositiveNumber(record.generationMs), nonNegativeInt(record.elapsedMs)) ?? nullableRate(record.tokensPerSec),
     contextUsed: nullablePositiveNumber(record.contextUsed),
     contextSize: nullablePositiveNumber(record.contextSize),
     cacheHitRate: nullableRate(record.cacheHitRate),
@@ -1044,8 +1067,12 @@ function normalizeStoredRecord(raw: unknown): AcpUsageLedgerRecord | null {
 export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLedger {
   const dataDir = typeof options?.dataDir === 'string' ? options.dataDir.trim() : '';
   const ledgerFile = dataDir ? path.join(dataDir, LEDGER_FILE_NAME) : '';
-  const maxRecords = Number.isSafeInteger(options.maxRecords) && options.maxRecords! > 0
-    ? options.maxRecords : undefined;
+  const maxRecords =
+    options.maxRecords === 0 || options.maxRecords === Number.POSITIVE_INFINITY
+      ? undefined
+      : Number.isSafeInteger(options.maxRecords) && options.maxRecords! > 0
+        ? options.maxRecords
+        : DEFAULT_MAX_LEDGER_RECORDS;
   let key: Buffer | undefined;
   let identityKeyId: string | undefined;
   const digest = (parts: unknown[]): string | undefined => key &&
@@ -1139,6 +1166,11 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
   let ledgerEpoch: string = crypto.randomUUID();
   let needsEpochWrite = false;
   let nextId = 1;
+  let archivedTurnIds = new Map<string, number>();
+  const turnKey = (id: string) => crypto.createHash('sha256').update(id).digest('hex').slice(0, 32);
+  function rememberArchived(rows: AcpUsageLedgerRecord[], ids: Map<string, number>) {
+    for (const row of rows) if (row.turnId) ids.set(turnKey(row.turnId), row.id);
+  }
   let quotaPools: OfficialQuotaPool[] = [];
   let quotaFetchedAt: number | null = null;
   let quotaError: string | null = null;
@@ -1176,6 +1208,12 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       ledgerEpoch = store.ledgerEpoch;
       needsEpochWrite = false;
     }
+    if (Array.isArray(store.archivedTurnIds)) {
+      for (const pair of store.archivedTurnIds) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string' && /^[a-f0-9]{32}$/.test(pair[0]) &&
+            Number.isSafeInteger(pair[1]) && pair[1] > 0) archivedTurnIds.set(pair[0], pair[1]);
+      }
+    }
     dailyArchive = normalizeStoredDailyArchive(store.dailyArchive);
     lifetimeArchive = normalizeStoredDailyArchive([store.lifetimeArchive]).get(LIFETIME_DATE) ?? emptyLifetime();
     if (typeof store.identityKeyId === 'string' && /^[a-f0-9]{24}$/.test(store.identityKeyId)) {
@@ -1196,6 +1234,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     nextId = Math.max(storedNextId, maxSeenId + 1, 1);
     const overflow = maxRecords === undefined ? 0 : restored.length - maxRecords;
     if (overflow > 0) {
+      rememberArchived(restored.slice(0, overflow), archivedTurnIds);
       for (const evicted of restored.slice(0, overflow)) {
         foldRecordIntoDailyArchive(dailyArchive, evicted);
       }
@@ -1212,7 +1251,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
   };
 
   const persist = (
-    rows = records, days = dailyArchive, lifetime = lifetimeArchive, next = nextId, epoch = ledgerEpoch,
+    rows = records, days = dailyArchive, lifetime = lifetimeArchive, next = nextId, epoch = ledgerEpoch, ids = archivedTurnIds,
   ): boolean => {
     if (!ledgerFile) return false;
     const archivedList = Array.from(days.values());
@@ -1221,6 +1260,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       updatedAt: nowMs(),
       nextId: next,
       ledgerEpoch: epoch,
+      ...(ids.size ? { archivedTurnIds: Array.from(ids) } : {}),
       records: rows,
       identityKeyId,
       ...(lifetime.calls ? { lifetimeArchive: lifetime } : {}),
@@ -1272,15 +1312,9 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     const cachedWriteTokens = nonNegativeInt(source.cachedWriteTokens);
     const outputTokens = nonNegativeInt(source.outputTokens);
     const thoughtTokens = nonNegativeInt(source.thoughtTokens);
-    const providedTotal = nonNegativeInt(source.totalTokens);
-    const totalTokens =
-      providedTotal > 0
-        ? providedTotal
-        : inputTokens +
-          cachedReadTokens +
-          cachedWriteTokens +
-          outputTokens +
-          thoughtTokens;
+    const { accountedTotalTokens: totalTokens, outputWithThoughtTokens } = resolveUsageAccounting(source);
+    const fields = turnFields(source);
+    const previous = fields.turnId ? records.find(row => row.turnId === fields.turnId) : undefined;
     const elapsedMs = nonNegativeInt(source.elapsedMs);
     const generationMs = nullablePositiveNumber(source.generationMs);
     const turnMode =
@@ -1296,8 +1330,8 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     const chatRef = source.chatIdentity && chatRefFor(source.chatIdentity);
     const sessionRef = sessionRefFor(source.sessionId ?? '');
     const record: AcpUsageLedgerRecord = {
-      id: nextId,
-      ...turnFields(source),
+      id: previous?.id ?? nextId,
+      ...fields,
       ...(chatRef ? { chatRef } : {}),
       ...(sessionRef ? { sessionRef } : {}),
       ts,
@@ -1317,8 +1351,8 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       generationMs,
       elapsedMs,
       tokensPerSec: computeTokensPerSec(
-        outputTokens,
-        thoughtTokens,
+        outputWithThoughtTokens,
+        0,
         generationMs,
         elapsedMs,
       ),
@@ -1331,19 +1365,27 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       ...(nodeId ? { nodeId } : {}),
       ...(nodeName ? { nodeName } : {}),
     };
-    const rows = [...records, record];
+    const archivedId = fields.turnId && archivedTurnIds.get(turnKey(fields.turnId));
+    if (archivedId) return { ...record, id: archivedId };
+    if (previous && previous.totalTokens > 0 && source.usageMissing) return { ...previous };
+    const rows = previous ? records.map(row => row === previous ? record : row) : [...records, record];
+    const followingId = previous ? nextId : nextId + 1;
     const overflow = maxRecords === undefined ? 0 : rows.length - maxRecords;
+    const ids = overflow > 0 ? new Map(archivedTurnIds) : archivedTurnIds;
     const days = overflow > 0 ? structuredClone(dailyArchive) : dailyArchive;
     const lifetime = overflow > 0 ? structuredClone(lifetimeArchive) : lifetimeArchive;
     if (overflow > 0) {
-      for (const evicted of rows.splice(0, overflow)) foldRecordIntoDailyArchive(days, evicted);
+      const evictedRows = rows.splice(0, overflow);
+      rememberArchived(evictedRows, ids);
+      for (const evicted of evictedRows) foldRecordIntoDailyArchive(days, evicted);
       pruneDailyArchive(days, lifetime);
     }
-    if (ledgerFile && !persist(rows, days, lifetime, nextId + 1)) throw new Error('LEDGER_WRITE_FAILED');
+    if (ledgerFile && !persist(rows, days, lifetime, followingId, ledgerEpoch, ids)) throw new Error('LEDGER_WRITE_FAILED');
+    archivedTurnIds = ids;
     records = rows;
     dailyArchive = days;
     lifetimeArchive = lifetime;
-    nextId += 1;
+    nextId = followingId;
     invalidateIndexes();
     return { ...record };
   };
@@ -1384,9 +1426,12 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
       foldRecordIntoDailyArchive(days, row);
     }
     pruneDailyArchive(days, lifetime);
-    if (!persist(remaining, days, lifetime)) {
+    const ids = new Map(archivedTurnIds);
+    rememberArchived(matched, ids);
+    if (!persist(remaining, days, lifetime, nextId, ledgerEpoch, ids)) {
       return { ok: false, archivedCount: 0, error: 'LEDGER_WRITE_FAILED' };
     }
+    archivedTurnIds = ids;
     records = remaining;
     dailyArchive = days;
     lifetimeArchive = lifetime;
@@ -1426,10 +1471,11 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     const epoch = crypto.randomUUID();
     const days = new Map<string, AcpUsageDailyArchiveBucket>();
     const lifetime = emptyLifetime();
-    if (ledgerFile && !persist([], days, lifetime, 1, epoch)) throw new Error('LEDGER_WRITE_FAILED');
+    if (ledgerFile && !persist([], days, lifetime, 1, epoch, new Map())) throw new Error('LEDGER_WRITE_FAILED');
     records = [];
     dailyArchive = days;
     lifetimeArchive = lifetime;
+    archivedTurnIds.clear();
     ledgerEpoch = epoch;
     nextId = 1;
     invalidateIndexes();
@@ -1520,6 +1566,18 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     }
   };
 
+  const getExternal = options.getExternalQuotaProvider;
+  const mirrorQuota = (quota: OfficialQuotaSnapshot) => {
+    quotaPools = quota.pools.map(clonePool);
+    quotaFetchedAt = quota.fetchedAt;
+    quotaError = quota.error ?? null;
+    lastAttemptAt = quota.cooldownRemainingSec > 0
+      ? nowMs() - Math.max(0, cooldownMs - quota.cooldownRemainingSec * 1000) : null;
+    persist();
+  };
+  const initial = getExternal?.()?.getQuotaSnapshot?.();
+  if (initial?.available) mirrorQuota(initial);
+
   /**
    * 显式刷新一次官方额度（唯一会拉起子进程的入口）。
    *
@@ -1530,12 +1588,23 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
    * options.bypassCooldown === true 时仅本次跳过冷却（换号后强刷一次），缺省
    * false 保持既有 60s 冷却与全部既有单测行为不变。
    */
-  const refreshOfficialQuota = (options?: {
-    bypassCooldown?: boolean;
-    minIntervalMs?: number;
-  }): Promise<AcpQuotaRefreshResponse> => {
+  const refreshOfficialQuota: ExternalQuotaProvider['refreshOfficialQuota'] = (options) => {
+    const external = getExternal?.();
+    if (external) {
+      const generation = quotaGeneration;
+      return external.refreshOfficialQuota(options).then(result => {
+        if (generation !== quotaGeneration) {
+          return { ok: false, refreshed: false, cooldown: false, quota: getQuotaSnapshot() };
+        }
+        if (result.quota.available || result.refreshed || result.quota.fetchedAt != null) mirrorQuota(result.quota);
+        return result;
+      }, () => ({
+        ok: false, refreshed: false, cooldown: false,
+        quota: { ...getQuotaSnapshot(), error: 'LOCAL_NODE_UNAVAILABLE' },
+      }));
+    }
     if (inFlight) return inFlight;
-    if (options?.bypassCooldown !== true) {
+    if (!options?.force && options?.bypassCooldown !== true) {
       const customMinInterval =
         typeof options?.minIntervalMs === 'number' &&
         Number.isFinite(options.minIntervalMs) &&
@@ -1695,6 +1764,7 @@ export function createAcpUsageLedger(options: AcpUsageLedgerOptions): AcpUsageLe
     clearQuotaSnapshot,
     getRecords,
     getQuotaSnapshot,
+    hasExternalQuotaProvider: () => !!getExternal?.(),
     refreshOfficialQuota,
     getCacheFreshness,
     getSessionLastTurnAt,

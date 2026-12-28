@@ -1,3 +1,4 @@
+import { createHostLanAccess, LanConfigError } from './st-lan-config.js';
 /**
  * Antigravity Tavern Bridge —— SillyTavern 官方 Server Plugin 入口。
  *
@@ -7,6 +8,14 @@
  *
  * 红线：本文件绝不包含任何从酒馆反向触发 Antigravity 的代码。
  */
+import { setTimeout as delay } from 'node:timers/promises';
+import { tryCreateAttachedLocalNodeControl } from './attached-local-node-control.js';
+import type { AcpAuthStatusResponse } from '../shared/protocol.js';
+import { createInProcessLocalNodeControl, LocalNodeLockError } from './in-process-local-node-control.js';
+import { acquireHostWorkspaceLock, isPidAlive, type ExclusiveLockHandle } from '../local-node/instance-lock.js';
+import type { LocalNodeControl } from '../shared/local-node-control.js';
+import { resolvePluginDataDir as resolveDataDir } from '../shared/plugin-data-dir.js';
+import { readAcpSessionStoreSync } from '../acp-driver/session-manager.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -80,6 +89,7 @@ import {
   AcpNodeRegistry,
   AcpNodeRegistryError,
   AcpNodeRouter,
+  probeLocalAgyAvailable,
 } from './acp-node-registry.js';
 import { sanitizePromptSourceHints } from '../shared/protocol.js';
 import { allowsRemoteWebLogin, LOCAL_NODE_ID } from '../shared/remote-node-protocol.js';
@@ -160,7 +170,6 @@ export const info = {
     'Local token-gated one-way bridge between Antigravity Hooks and SillyTavern.',
 };
 
-const PLUGIN_ID = 'antigravity-tavern-plugin';
 const PLUGIN_VERSION = AGY_PLUGIN_VERSION;
 
 /**
@@ -252,6 +261,42 @@ let activeMode: BridgeEngineMode = 'safe';
  * `AcpChatEngine` 与 SSE 客户端池，绝不与安全模式状态机共享任何内存。
  */
 let acpController: AcpModeController | null = null;
+
+let hostWorkspaceLock: ExclusiveLockHandle | null = null;
+let localNodeControl: LocalNodeControl | null = null;
+type AttachedAccount = Pick<AcpAuthStatusResponse, 'accountLabel' | 'authenticated' | 'remoteAuthState' | 'accountCooldownRemainingSec'>;
+let attachedAccount: AttachedAccount | null = null;
+let attachedAccountEpoch = 0;
+
+function cacheAttachedAccount(status: AcpAuthStatusResponse) {
+  const { accountLabel, authenticated, remoteAuthState, accountCooldownRemainingSec } = status;
+  attachedAccount = { accountLabel, authenticated, remoteAuthState, accountCooldownRemainingSec };
+}
+
+function isAttachedLocalNode(): boolean {
+  return localNodeControl?.ownership === 'attached';
+}
+
+function localTargetResolver(host: LocalNodeControl) {
+  return async () => {
+    const { url, secret } = await host.getInternalTarget();
+    acpDiagnosticLog.registerRedactedLiteral(secret);
+    return { endpoint: url, secret, revalidate: host.ownership === 'attached' };
+  };
+}
+
+function clearAttachedAccount() {
+  attachedAccountEpoch++;
+  attachedAccount = null;
+  invalidateLocalModelCaches();
+  usageLedgerRef?.clearQuotaSnapshot();
+  acpController?.clearAccountRuntimeState(LOCAL_NODE_ID);
+}
+
+function registerHostSessions(manager: LocalNodeControl, dir: string) {
+  const store = readAcpSessionStoreSync(path.join(dir, 'acp-sessions.json'));
+  return manager.registerHostSessions(Object.values(store.sessionsByNode[LOCAL_NODE_ID] ?? {}).map(r => r.sessionId));
+}
 
 /** 本次进程的插件数据目录（`init` 时解析，供模式持久化与懒创建控制器使用）。 */
 let pluginDataDirRef = '';
@@ -431,12 +476,13 @@ function ensureUsageLedger(): AcpUsageLedger | null {
   if (!dir) return null;
   try {
     usageLedgerRef = createAcpUsageLedger({
+      getExternalQuotaProvider: () => localNodeControl?.ownership === 'attached' ? localNodeControl : null,
       dataDir: dir,
       logger: (message: string) => bridgeLog('acp-usage ' + String(message ?? '')),
       // 单测 / 显式禁用环境：绝不拉起真实 `agy -p "/usage"` 子进程，额度查询
       // 如实收敛为脱敏失败（随后的「疑似外部退登」账号探测同样被禁用环境
       // 短路成空串 —— 全程零真实子进程）。
-      execUsageCli: isAcpDisabledByEnv() ? unavailableUsageCli : () => {
+      execUsageCli: isAttachedLocalNode() || isAcpDisabledByEnv() ? unavailableUsageCli : () => {
         const options = resolveStLocalUsageCliOptions(dir);
         return options ? execOfficialQuotaCli(options) : execOfficialQuotaCli();
       },
@@ -479,6 +525,7 @@ const unavailableUsageCli = (): Promise<string> =>
  * @returns 控制器实例（未初始化 / 构造失败时返回 `null`，绝不抛错）。
  */
 function ensureAuthManager(): AcpAuthManager | null {
+  if (isAttachedLocalNode()) return null;
   if (authManagerRef) return authManagerRef;
   const dir = String(pluginDataDirRef ?? '').trim();
   if (!dir) return null;
@@ -589,7 +636,13 @@ async function handleAuthChanged(): Promise<AcpAuthChangedOutcome> {
     // 清理失败绝不影响后续重连。
   }
   let reconnected = false;
-  if (isAcpBranchActive()) {
+  if (localNodeControl && useEmbeddedLocalExecution() && !localAuthMutating && isAcpBranchActive() && canUseLocalAgy()) {
+    reconnected = await acpController!.reconnectAcp();
+  } else if (localNodeControl && useEmbeddedLocalExecution()) {
+    await localNodeControl.resetAccount();
+    acpController?.clearAccountRuntimeState(LOCAL_NODE_ID);
+    reconnected = true;
+  } else if (isAcpBranchActive()) {
     try {
       reconnected = await acpController!.reconnectLocalAcp();
     } catch (error) {
@@ -637,16 +690,19 @@ async function handleLocalLoggedOut(): Promise<void> {
   } catch {
     // 清理失败绝不掩盖官方登出成功。
   }
-  if (isAcpBranchActive()) {
+  if (isAcpBranchActive() || (localNodeControl && useEmbeddedLocalExecution())) {
     try {
-      await acpController!.reconnectLocalAcp();
+      if (localNodeControl && useEmbeddedLocalExecution()) {
+        await localNodeControl.resetAccount();
+        acpController?.clearAccountRuntimeState(LOCAL_NODE_ID);
+      } else await acpController!.reconnectLocalAcp();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       bridgeLog('acp reconnect after logout failed: ' + previewText(message));
     }
-    if (!getActiveRemoteNodeInfo()) {
+    if (acpController && !getActiveRemoteNodeInfo()) {
       try {
-        acpController!.broadcastStatus();
+        acpController.broadcastStatus();
       } catch {
         // 忽略广播异常。
       }
@@ -673,6 +729,7 @@ const underUnitTest =
  * 该变量）；它仍然只构造纯内存的 `AcpSessionManager`，绝不主动拉起子进程。
  */
 function isAcpDisabledByEnv(): boolean {
+  if (process.env.AGY_TAVERN_DISABLE_ACP_CONTROLLER === '1') return true;
   const raw = String(process.env.AGY_TAVERN_ACP_DISABLE ?? '').trim();
   if (raw === '1') return true;
   if (raw === '0') return false;
@@ -682,6 +739,10 @@ function isAcpDisabledByEnv(): boolean {
 /** 是否处于 ACP 分支（`activeMode === 'acp'` 且控制器已就绪）。 */
 function isAcpBranchActive(): boolean {
   return activeMode === 'acp' && acpController !== null;
+}
+
+function useEmbeddedLocalExecution(): boolean {
+  return isAttachedLocalNode() || (!dockerRemoteOnly() && !isAcpDisabledByEnv() && (!underUnitTest || isV1LoopbackExplicitlyEnabled()));
 }
 
 /**
@@ -696,9 +757,10 @@ function ensureNodeRegistry(): AcpNodeRegistry | null {
   if (!dir) return null;
   try {
     nodeRegistryRef = new AcpNodeRegistry({
+      getLocalDisplayName: () => localNodeControl?.getLocalDisplayName() ?? '',
       acpCommand: readAcpRuntimeConfig(dir).acpCommand,
       dataDir: dir,
-      probeLocalAgy: dockerRemoteOnly() ? () => false :
+      probeLocalAgy: dockerRemoteOnly() ? () => false : isAttachedLocalNode() ? () => true :
         localAgyProbeOverride ?? (isAcpDisabledByEnv() ? () => false : undefined),
       onSecretsChanged: (secrets) => {
         for (const s of secrets) {
@@ -732,6 +794,7 @@ function ensureNodeRouter(): AcpNodeRouter | null {
   nodeRouterRef = new AcpNodeRouter({
     registry,
     localManager: null,
+    ...(isAttachedLocalNode() && localNodeControl ? { getEmbeddedLocalTarget: localTargetResolver(localNodeControl) } : {}),
     logger: (level, message) => bridgeLog('acp-node[' + level + '] ' + message),
   });
   return nodeRouterRef;
@@ -780,7 +843,12 @@ function ensureAcpController(): boolean {
     // ACP 数据目录与 AcpSessionManager 使用完全同一个来源（bridge-config.json 的
     // acpAppDataDir）：提示词检视器据此只读解析 transcript_full.jsonl。
     const acpAppDataDir = readAcpRuntimeConfig(pluginDataDirRef).acpAppDataDir ?? '';
+    const host = localNodeControl;
+    if (useEmbeddedLocalExecution() && !host) throw new Error('Embedded node unavailable');
     acpController = createAcpModeController(pluginDataDirRef, {
+      ...(host && useEmbeddedLocalExecution() ? {
+        getEmbeddedLocalTarget: localTargetResolver(host),
+      } : {}),
       getAccountSnapshot: () => buildAccountSnapshotFields(),
       logger: (level, message) => bridgeLog('acp[' + level + '] ' + message),
       canRestartService: () => !!serviceManager(pluginDataDirRef),
@@ -817,6 +885,11 @@ function ensureAcpController(): boolean {
             acpController?.broadcastStatus();
             return;
           }
+          if (isAttachedLocalNode()) {
+            clearAttachedAccount();
+            acpController?.broadcastStatus();
+            return;
+          }
           const cleared = authManagerRef?.invalidateAuthCache() === true;
           if (cleared) acpController?.broadcastStatus();
         } catch {
@@ -846,6 +919,7 @@ async function disposeAcpController(): Promise<void> {
   if (!controller) return;
   try {
     await controller.dispose();
+    await localNodeControl?.stopInternal();
   } catch {
     // 销毁失败绝不阻断模式切换。
   }
@@ -861,11 +935,6 @@ async function disposeAcpController(): Promise<void> {
  * 显式路径优先。安装登记文件和空目录不能遮蔽旧 CLI 的运行状态。
  */
 export function resolvePluginDataDir(home = os.homedir(), env = process.env): string {
-  const injected = env.AGY_TAVERN_PLUGIN_DATA?.trim() || env.PLUGIN_DATA?.trim();
-  if (injected) return path.resolve(injected);
-  const root = (name: string) => path.join(home, '.gemini', name, 'plugin_data', PLUGIN_ID);
-  const desktop = root('antigravity');
-  const cli = root('antigravity-cli');
   const hasRuntime = (dir: string) =>
     [BRIDGE_CONFIG_FILE_NAME, 'acp-nodes.json', 'runtime.json'].some(file => {
       try {
@@ -874,7 +943,7 @@ export function resolvePluginDataDir(home = os.homedir(), env = process.env): st
         return false;
       }
     });
-  return !hasRuntime(desktop) && hasRuntime(cli) ? cli : desktop;
+  return resolveDataDir(home, env, hasRuntime);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1213,6 +1282,12 @@ async function releaseAcpSubprocessForPause(): Promise<boolean> {
   const controller = acpController;
   if (!controller) return false;
   try {
+    const router = controller.getNodeRouter();
+    if (localNodeControl && router?.isLocalUsingNodeProtocol() && router.getActiveNodeId() === LOCAL_NODE_ID) {
+      await localNodeControl.pauseInternal();
+      router.invalidateEmbeddedCaches();
+      return true;
+    }
     await controller.reconnectAcp();
     return true;
   } catch (error) {
@@ -1333,7 +1408,30 @@ function readHeader(req: unknown, name: string): string {
  *
  * @returns 'true' 表示应拒绝（跨站），'false' 表示放行。
  */
+function trustedUiHost(req: unknown): boolean {
+  if (!isLoopbackRemoteAddress(req)) return true;
+  const host = readHeader(req, 'host').toLowerCase();
+  // In-process adapters without a network peer may omit HTTP headers.
+  if (!host) return !(req as BridgeRequestLike)?.socket && !isStrictLoopbackRemoteAddress(req);
+  const loopbackMatch = /^(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/.exec(host);
+  if (loopbackMatch) {
+    if (!loopbackMatch[2]) return true;
+    const port = Number(loopbackMatch[2]);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+  const trustedHosts = (process.env.AGY_TAVERN_TRUSTED_HOSTS ?? '')
+    .split(',')
+    .map(h => h.trim().toLowerCase())
+    .filter(Boolean);
+  if (trustedHosts.length === 0) return false;
+  const hostNoPort = host.replace(/:\d+$/, '');
+  return trustedHosts.some(
+    allowed => allowed === host || (!allowed.includes(':') && allowed === hostNoPort),
+  );
+}
+
 export function isCrossSiteRequest(req: unknown): boolean {
+  if (!trustedUiHost(req)) return true;
   const fetchSite = readHeader(req, 'sec-fetch-site').toLowerCase();
   if (fetchSite === 'cross-site') return true;
 
@@ -1493,23 +1591,22 @@ export const isStrictLoopbackRemoteAddress = (req: unknown): boolean => {
  * `PLUGIN_DATA/runtime.json.sidecarPort`（旧 Launcher / 热重启场景兜底）。
  * 任何异常一律返回 0，调用方据此完全跳过网络。
  */
-function resolveLauncherPort(pluginDataDir: string): number {
+function resolveLauncherPort(pluginDataDir: string, forLanAccess = false): number {
   const injected = Number(process.env.AGY_TAVERN_LAUNCHER_PORT);
   if (Number.isInteger(injected) && injected > 0 && injected <= 65535) {
     return injected;
   }
   try {
-    const raw = fs.readFileSync(
-      path.join(pluginDataDir, 'runtime.json'),
-      'utf8',
-    );
-    const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') {
-      const port = Number((parsed as Record<string, unknown>).sidecarPort);
-      if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+    const runtime = readPluginDataJson(path.join(pluginDataDir, 'runtime.json'));
+    if (forLanAccess && runtime) {
+      const { stPid, launcherPid } = runtime;
+      if (typeof stPid === 'number' && stPid > 0 && stPid !== process.pid) return 0;
+      if (typeof launcherPid === 'number' && launcherPid > 0 && !isPidAlive(launcherPid)) return 0;
     }
+    const port = Number(runtime?.sidecarPort);
+    if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
   } catch {
-    // runtime.json 缺失 / 损坏：视为 Launcher 代理不可用。
+    // 无法确认进程或解析端口时，不向该端口发送请求。
   }
   return 0;
 }
@@ -1576,6 +1673,23 @@ interface LauncherJsonResult {
   ok: boolean;
   status: number;
   body: Record<string, unknown> | null;
+}
+
+function lanLauncher(dir: string, localPort?: number) {
+  if (!canRestartLocalService(dir)) return undefined;
+  const port = launcherPortOverride ?? resolveLauncherPort(dir, true);
+  if (!port) return undefined;
+  return {
+    request: (input?: import('../shared/ui/acp-types.js').LanAccessUpdateRequest) =>
+      requestLauncherJson(port, input ? 'POST' : 'GET', {}, input ? { ...input } : null,
+        LAUNCHER_LAN_ACCESS_PATH, LAUNCHER_LAN_ACCESS_TIMEOUT_MS),
+    reload() {
+      lastRestartTriggeredAt = Date.now();
+      setImmediate(() => {
+        void triggerLauncherReload(port, localPort ? { port: localPort } : {}).catch(() => undefined);
+      });
+    },
+  };
 }
 
 /**
@@ -1798,6 +1912,7 @@ function currentAccountLabel(): string {
       const registry = ensureNodeRegistry();
       return registry?.isRemoteAuthenticated(remote.id) ? registry.getRemoteNode(remote.id)?.lastKnownEmail ?? '' : '';
     }
+    if (isAttachedLocalNode()) return attachedAccount?.accountLabel ?? '';
     return canUseLocalAgy() ? authManagerRef?.getAccountLabel() ?? '' : '';
   } catch {
     return '';
@@ -1815,6 +1930,7 @@ function currentAuthenticated(): boolean {
   try {
     const remote = getActiveRemoteNodeInfo();
     if (remote) return ensureNodeRegistry()?.isRemoteAuthenticated(remote.id) === true;
+    if (isAttachedLocalNode()) return attachedAccount?.authenticated === true;
     return canUseLocalAgy() && authManagerRef?.isAuthenticated() === true;
   } catch {
     return false;
@@ -1851,6 +1967,7 @@ function buildAccountSnapshotFields(): {
     accountLabel: currentAccountLabel(),
     authenticated,
     authState: remote ? ensureNodeRegistry()?.getRemoteAuthState(remote.id) ?? 'unknown'
+      : isAttachedLocalNode() ? attachedAccount?.remoteAuthState ?? 'unknown'
       : authenticated ? 'authenticated' : authManagerRef?.isExplicitlySignedOut() ? 'unauthenticated' : 'unknown',
     accountCooldownRemainingSec: currentAccountCooldownRemainingSec(),
   };
@@ -1860,6 +1977,7 @@ function buildAccountSnapshotFields(): {
 function currentAccountCooldownRemainingSec(): number {
   try {
     if (!canUseLocalAgy()) return 0;
+    if (isAttachedLocalNode()) return attachedAccount?.accountCooldownRemainingSec ?? 0;
     return authManagerRef?.getAccountCooldownRemainingSec() ?? 0;
   } catch {
     return 0;
@@ -1874,6 +1992,12 @@ function currentAccountCooldownRemainingSec(): number {
  */
 async function ensureAccountEmailCachedSafe(): Promise<void> {
   if (!canUseLocalAgy()) return;
+  if (isAttachedLocalNode()) {
+    const epoch = attachedAccountEpoch;
+    const status = await ensureNodeRouter()?.getLocalClient()?.getAuthStatus().catch(() => null);
+    if (status && epoch === attachedAccountEpoch) cacheAttachedAccount(status);
+    return;
+  }
   const manager = ensureAuthManager();
   if (!manager) return;
   try {
@@ -1898,6 +2022,10 @@ async function ensureAccountEmailCachedSafe(): Promise<void> {
  * @returns 当前纯内存缓存里的账号标签（未探测到恒为空串）。
  */
 function warmAccountEmailWithoutBlocking(): string {
+  if (isAttachedLocalNode()) {
+    if (!attachedAccount && canUseLocalAgy()) void ensureAccountEmailCachedSafe();
+    return currentAccountLabel();
+  }
   if (!canUseLocalAgy()) return currentAccountLabel();
   const manager = ensureAuthManager();
   if (!manager) return '';
@@ -2318,17 +2446,57 @@ function guard(handler: (req: any, res: any) => Promise<void> | void) {
 }
 
 // 健康探针、Hook 和 /v1 各自沿用原有认证规则。
-function guardRoute(
+export function guardRoute(
   handler: (req: any, res: any) => Promise<void> | void,
 ): (req: any, res: any) => void {
   return (req, res) => {
     void Promise.resolve()
       .then(() => handler(req, res))
       .catch((error: unknown) => {
-        const message = error instanceof Error ? error.message : String(error);
+        const rec =
+          error && typeof error === 'object' ? (error as Record<string, unknown>) : null;
+        const rawStatus = rec ? Number(rec.status ?? rec.statusCode) : NaN;
+        const isIntentionalHttpError =
+          Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 500;
+        if (isIntentionalHttpError) {
+          const rawType =
+            rec && typeof rec.type === 'string' && /^[a-z0-9_.-]{1,64}$/i.test(rec.type.trim())
+              ? rec.type.trim()
+              : '';
+          const safeMessage =
+            rec && typeof rec.publicMessage === 'string' && rec.publicMessage.trim()
+              ? rec.publicMessage.trim().slice(0, 200)
+              : error instanceof Error && error.message
+                ? error.message.slice(0, 200)
+                : 'Bad request';
+          try {
+            if (!res.headersSent) {
+              sendJson(res, rawStatus, {
+                error: {
+                  message: safeMessage,
+                  type: rawType || 'bridge_request_error',
+                },
+              });
+            } else {
+              res.end();
+            }
+          } catch {
+            // 忽略。
+          }
+          return;
+        }
+        const code =
+          rec && typeof rec.code === 'string' && rec.code.trim()
+            ? rec.code.trim().slice(0, 64)
+            : error instanceof Error && error.name
+              ? error.name.slice(0, 64)
+              : 'UNKNOWN';
+        bridgeLog('route internal error code=' + code);
         try {
           if (!res.headersSent) {
-            sendJson(res, 500, { error: { message, type: 'bridge_internal_error' } });
+            sendJson(res, 500, {
+              error: { message: 'Internal server error', type: 'bridge_internal_error' },
+            });
           } else {
             res.end();
           }
@@ -4322,8 +4490,38 @@ function probeStorageWritable(dir: string): boolean {
   }
 }
 
-export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): Promise<void> {
-  const pluginDataDir = resolvePluginDataDir();
+let lifecycle = Promise.resolve();
+function serializeLifecycle(action: () => Promise<void>) {
+  const result = lifecycle.then(action);
+  lifecycle = result.catch(() => {});
+  return result;
+}
+
+export function init(router: RouterLike, hooks: SystemUpdateHooks = {}): Promise<void> {
+  return serializeLifecycle(async () => {
+    if (hostWorkspaceLock || pluginDataDirRef) await shutdown();
+    const pluginDataDir = resolvePluginDataDir();
+    try {
+      const lock = await acquireHostWorkspaceLock(pluginDataDir);
+      if (!lock.ok) {
+        console.warn('[agy] host.lock held by PID ' + lock.owner.pid + ', skipping duplicate ST initialization');
+        return;
+      }
+      hostWorkspaceLock = lock.handle;
+    } catch (error) {
+      // Preserve degraded readiness for inaccessible storage. Never run unlocked on writable storage.
+      if (probeStorageWritable(pluginDataDir)) throw error;
+    }
+    try {
+      await initializeHost(router, hooks, pluginDataDir);
+    } catch (error) {
+      await shutdown();
+      throw error;
+    }
+  });
+}
+
+async function initializeHost(router: RouterLike, hooks: SystemUpdateHooks, pluginDataDir: string) {
   const safeActiveRefs = new Set<string>();
   const bootId = crypto.randomUUID();
   const tavernDataDir = resolveTavernDataDir(pluginDataDir);
@@ -4436,7 +4634,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   const localModelsSwr = createAgyModelsSwrCache({
     pluginDataDir,
     ttlMs: LOCAL_AGY_MODELS_CACHE_TTL_MS,
-    fetcher: () => fetchAvailableAgyModels(),
+    fetcher: () => {
+      const cliDir = resolveStLocalUsageCliOptions(pluginDataDir);
+      return cliDir ? fetchAvailableAgyModels(cliDir) : fetchAvailableAgyModels();
+    },
     onUpdated: (entry, info) => {
       cachedModelsSnapshot = {
         ok: true,
@@ -4597,6 +4798,70 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
 
   // ---- 引擎模式判定（唯一真相源：缺省 'acp'，显式 'safe' 时 100% 走安全链路） ----
   pluginDataDirRef = pluginDataDir;
+  if (pluginDataDir && !dockerRemoteOnly()) {
+    const attach = async () => {
+      const attached = await tryCreateAttachedLocalNodeControl({
+        pluginDataDir,
+        onTargetChanged: () => {
+          nodeRouterRef?.invalidateLocalClient();
+          acpController?.getNodeRouter()?.invalidateLocalClient();
+          clearAttachedAccount();
+        },
+      });
+      if (!attached) return false;
+      localNodeControl = attached;
+      await registerHostSessions(attached, pluginDataDir);
+      bridgeLog('attached standalone local node PID ' + attached.pid);
+      return true;
+    };
+    const startEmbedded = async () => {
+      const { acpAppDataDir: configured, acpCommand, acpArgs } = readAcpRuntimeConfig(pluginDataDir);
+      const cli = resolveAcpCliDirConfig({ appDataDir: configured });
+      // Preserve an absolute path under the legacy root when the runtime resolves it again.
+      const appDataDir = cli.geminiDir ? configured || process.env.AGY_TAVERN_ACP_APP_DATA_DIR : cli.appDataDir;
+      const control = await createInProcessLocalNodeControl({
+        pluginDataDir,
+        getHostAuth: useEmbeddedLocalExecution() ? () => ensureAuthManager() ?? undefined : undefined,
+        getQuotaSnapshot: currentQuotaSnapshot,
+        runtimeOptions: {
+          appDataDir, acpCommand, acpArgs,
+          hostLanAccess: createHostLanAccess({ launcher: () => lanLauncher(pluginDataDir) }),
+          refreshHostQuota: async options => ensureUsageLedger()?.refreshOfficialQuota(options) ?? emptyQuotaRefresh(),
+          probeAgyAvailable: localAgyProbeOverride ?? (() => probeLocalAgyAvailable({ acpCommand })),
+          onPromptProfileChanged: () => {
+            void acpController?.refreshNodePromptProfileIfStale(0);
+          },
+          ...(useEmbeddedLocalExecution() ? {
+            hostAuthMutating: () => localAuthMutating,
+          } : {}),
+        },
+      });
+      localNodeControl = control;
+      if (useEmbeddedLocalExecution()) {
+        await registerHostSessions(control, pluginDataDir);
+        await control.syncSharingListener();
+      }
+    };
+    try {
+      if (!await attach()) {
+        try {
+          await startEmbedded();
+        } catch (error) {
+          if (!(error instanceof LocalNodeLockError) || error.owner.ownerKind !== 'standalone') throw error;
+          // X publishes runtime metadata only after both listeners are ready.
+          const deadline = Date.now() + 2000;
+          while (Date.now() < deadline) {
+            await delay(100);
+            if (await attach()) break;
+          }
+          if (!localNodeControl) throw error;
+        }
+      }
+    } catch (error) {
+      if (error instanceof LocalNodeLockError && error.owner.ownerKind === 'standalone') throw error;
+      bridgeLog(error instanceof LocalNodeLockError ? error.message : 'local node initialization failed');
+    }
+  }
   // 账本与 ACP 控制器生命周期解耦：安全模式下同样可读写（只读文件 + 按需刷新）。
   ensureUsageLedger();
   // 安全模式也需要注册表，ACP 模式由 ensureAcpController 统一初始化。
@@ -4616,11 +4881,11 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     bridgeLog('acp init paused; subprocess prewarm skipped released=' + (released ? '1' : '0'));
   }
   acpController = activeMode === 'acp' ? acpController : null;
-  if (canUseLocalAgy()) ensureAuthManager();
+  if (!isAttachedLocalNode() && canUseLocalAgy()) ensureAuthManager();
 
   const repoRoot = resolvePluginRepoRoot();
   const agyBinPath = readAcpRuntimeConfig(pluginDataDir).acpCommand;
-  const isBusy = hooks.isBusy ?? (() => acpController?.engine.isLocalBusy() ?? false);
+  const isBusy = hooks.isBusy ?? (() => !!acpController?.engine.isLocalBusy() || !!localNodeControl?.getActivity().busy);
 
   function localUpdateOptions() {
     const env = process.env;
@@ -4732,19 +4997,22 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
 
   // 统一写路由 CSRF 中间件：覆盖所有非只读方法的 `/ui/*`、`/fresh-session`、
   // `/arm-next-session` 路由，避免人工逐条挂载遗漏；不触碰 `/v1/*` 与 Hook 端点。
+  // 同时对回环 `/ui/*` 强制 Host 白名单，阻断 DNS Rebinding 跨站读/写攻击。
   router.use((req: any, res: any, next?: (err?: unknown) => void) => {
     const method = String(req?.method ?? 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-      const rawUrl = String(req?.path ?? req?.url ?? '');
-      const rawPath = (rawUrl.split('?')[0] ?? '').trim();
-      const pathname = rawPath.replace(/^\/api\/plugins\/[^/]+/, '') || '/';
-      if (
-        pathname.startsWith('/ui/') ||
-        pathname === '/fresh-session' ||
-        pathname === '/arm-next-session'
-      ) {
-        if (rejectCrossSite(req, res as BridgeResponseLike)) return;
-      }
+    const rawUrl = String(req?.path ?? req?.url ?? '');
+    const rawPath = (rawUrl.split('?')[0] ?? '').trim();
+    const pathname = rawPath.replace(/^\/api\/plugins\/[^/]+/i, '') || '/';
+    const lowerPath = pathname.toLowerCase();
+    const isControlRoute =
+      lowerPath.startsWith('/ui/') ||
+      lowerPath === '/fresh-session' ||
+      lowerPath === '/arm-next-session';
+    if (isControlRoute && !trustedUiHost(req)) {
+      if (rejectCrossSite(req, res as BridgeResponseLike)) return;
+    }
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && isControlRoute) {
+      if (rejectCrossSite(req, res as BridgeResponseLike)) return;
     }
     if (typeof next === 'function') next();
   });
@@ -4932,7 +5200,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
 
   for (const action of ['check-update', 'update', 'agy/upgrade'] as const) {
     for (const scope of ['system', 'nodes/:id'] as const) {
-      router.post(`/ui/acp/${scope}/${action}`, guard(async (req, res) => {
+      const handleUpdate = guard(async (req, res) => {
         if (rejectCrossSite(req, res)) return;
         setNoStore(res);
         try {
@@ -4953,6 +5221,11 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
             return;
           }
 
+          if (action === 'agy/upgrade' && isAttachedLocalNode()) {
+            sendJson(res, 409, { ok: false, errorCode: 'LOCAL_NODE_ATTACHED',
+              error: '当前正复用独立本机节点运行，请先停止独立本机节点（运行「停止本机节点.bat」）后再升级 agy。' });
+            return;
+          }
           if (action === 'agy/upgrade' && dockerRemoteOnly()) {
             throw new UpdateError(403, 'AGY_UPGRADE_REMOTE_ONLY', '纯远端客户端模式不支持在酒馆容器内安装或升级本机 agy。');
           }
@@ -4968,8 +5241,21 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
           if (action === 'agy/upgrade') {
             const result = await (hooks.runAgyCliUpgrade ?? runAgyCliUpgrade)({
               ...options,
+              onBeforeReplaceAcp: async () => {
+                if (localNodeControl && useEmbeddedLocalExecution()) {
+                  await localNodeControl.resetAccount();
+                  acpController?.clearAccountRuntimeState(LOCAL_NODE_ID);
+                  return;
+                }
+                const nodeRouter = acpController?.getNodeRouter();
+                if (nodeRouter) {
+                  await nodeRouter.stopIdleLocalAcpDriver();
+                } else {
+                  await acpController?.engine.reloadIdleAcpDriver();
+                }
+              },
               onReloadAcp: async () => {
-                await acpController?.engine.reloadIdleAcpDriver();
+                if (!useEmbeddedLocalExecution()) await acpController?.engine.reloadIdleAcpDriver();
                 acpController?.engine.clearAgyCliUpdateRequired(LOCAL_NODE_ID);
               },
             });
@@ -4982,7 +5268,9 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         } catch (err) {
           if (!res.headersSent) sendUpdateError(res, err);
         }
-      }));
+      });
+      router.post(`/ui/acp/${scope}/${action}`, handleUpdate);
+      if (scope === 'system' && action === 'agy/upgrade') router.post('/ui/system/agy/upgrade', handleUpdate);
     }
   }
 
@@ -5004,9 +5292,13 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const statusChatKey = readOptionalQuery(req as BridgeRequestLike, 'chatKey');
       const activeNodeId = ensureNodeRegistry()?.getActiveNodeId() || LOCAL_NODE_ID;
       const status = await localStatus(activeNodeId);
+      const nodePromptProfile = isAcpBranchActive()
+        ? await acpController!.refreshNodePromptProfileIfStale(1500)
+        : undefined;
       sendJson(res, 200, {
         ok: true,
         activeNodeId,
+        localNode: await localNodeControl?.getPublicState(),
         pluginVersion: status.currentVersion,
         pluginCommit: status.currentCommit,
         ...(status.installedVersion ? { installedVersion: status.installedVersion } : {}),
@@ -5026,10 +5318,12 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         acpConnected: isAcpBranchActive(),
         // #10：可选增量字段，前端据此把旧插件端口 URL 自动对齐到当前真实端口。
         ...(bridgeV1Url ? { bridgeV1Url } : {}),
-        // 「⚡ 立刻保活」预约态：只在 ACP 引擎真实生效时透传，避免安全模式下
-        // 凭空多出一个恒为 false 的字段改变既有响应形状。
+        // 「⚡ 立刻保活」预约态与节点级提示词档位快照：只在 ACP 引擎真实生效时透传。
         ...(isAcpBranchActive()
-          ? { keepAlivePendingOnce: acpController!.getKeepAlivePendingOnce(statusChatKey) }
+          ? {
+              keepAlivePendingOnce: acpController!.getKeepAlivePendingOnce(statusChatKey),
+              nodePromptProfile: nodePromptProfile ?? null,
+            }
           : {}),
       });
     }),
@@ -5273,7 +5567,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       await ensureAccountEmailCachedSafe();
       // 手动点击刷新额度（非 30s 冷却期）：并发顺手刷新一次模型列表（不阻塞额度返回；变动时 SSE 推送并提示）。
       const quotaInCooldown = (currentQuotaSnapshot()?.cooldownRemainingSec ?? 0) > 0;
-      if (canUseLocalAgy() && !quotaInCooldown && !isAcpDisabledByEnv() && !modelsFetchOverride) {
+      if (!isAttachedLocalNode() && canUseLocalAgy() && !quotaInCooldown && !isAcpDisabledByEnv() && !modelsFetchOverride) {
         void localModelsSwr.get(true).catch(() => {});
       }
       const refreshed = isAcpBranchActive()
@@ -5289,7 +5583,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const quotaAvailable = refreshed.quota?.available === true;
       const shouldHealMissingAccount =
         refreshed.refreshed === true && quotaAvailable && !currentAccountLabel();
-      if (canUseLocalAgy() && (!quotaAvailable || shouldHealMissingAccount)) {
+      if (!isAttachedLocalNode() && canUseLocalAgy() && (!quotaAvailable || shouldHealMissingAccount)) {
         try {
           const manager = ensureAuthManager();
           if (manager) await manager.refreshAccountEmail({ bypassCooldown: true });
@@ -5498,16 +5792,20 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     lastLoginAt: null,
   });
 
+  const localDisplayName = () => localNodeControl?.getLocalDisplayName() || '本地节点';
+
   const rejectBusyLocalAuth = (
     res: BridgeResponseLike, manager: AcpAuthManager, action: 'start' | 'submit' | 'logout',
   ): boolean => {
-    const generating = isAcpBranchActive() && acpController?.engine.isLocalBusy();
+    const activity = localNodeControl?.getActivity();
+    const generating = (isAcpBranchActive() && acpController?.engine.isLocalBusy()) ||
+      (activity && (activity.activeTurns || activity.activeTtTurns || activity.activeOperations || activity.maintenance));
     if (!generating && !localAuthMutating) return false;
     sendJson(res, 409, {
       ...manager.getStatus(),
       ok: false,
       activeNodeId: LOCAL_NODE_ID,
-      activeNodeName: '本机 (Local)',
+      activeNodeName: localDisplayName(),
       activeNodeType: 'local',
       authMode: 'local_web',
       error: { type: 'auth_busy' },
@@ -5523,6 +5821,51 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     return typeof id === 'string' ? id.trim() : '';
   };
 
+  const proxyAttachedAuth = async (
+    action: 'status' | 'start' | 'submit' | 'cancel' | 'logout' | 'refresh-account' | 'reconnect',
+    res: BridgeResponseLike, code?: unknown,
+  ): Promise<boolean> => {
+    setNoStore(res);
+    const node = { activeNodeId: LOCAL_NODE_ID, activeNodeName: localDisplayName(),
+      activeNodeType: 'local', authMode: 'local_web' };
+    if (action === 'submit' && (typeof code !== 'string' || !code.trim())) {
+      sendJson(res, 400, { ...authUnavailable(), ...node, message: ACP_AUTH_MESSAGES.emptyCode });
+      return true;
+    }
+    try {
+      const client = ensureNodeRouter()?.getLocalClient();
+      if (!client) throw new Error('Local client unavailable');
+      const epoch = attachedAccountEpoch;
+      const status = await {
+        status: () => client.getAuthStatus(),
+        start: () => client.startAuth(),
+        submit: () => client.submitAuthCode(String(code)),
+        cancel: () => client.cancelAuth(),
+        logout: () => client.logoutAuth(),
+        'refresh-account': () => client.refreshAccount(),
+        reconnect: () => client.reconnectAuth(),
+      }[action]();
+      if (status.ok && (action === 'logout' || action === 'reconnect' ||
+          (action === 'submit' && status.state === 'success'))) {
+        clearAttachedAccount();
+        client.invalidateAccountCaches();
+        cacheAttachedAccount(status);
+        acpController?.broadcastStatus();
+      } else if (epoch === attachedAccountEpoch) {
+        cacheAttachedAccount(status);
+      }
+      sendJson(res, 200, { ...status, ...node });
+    } catch (error) {
+      const { statusCode, code } = error as { statusCode?: number; code?: string };
+      const isolated = code === 'REMOTE_NODE_ISOLATED_ACCOUNT_AUTH_UNSUPPORTED';
+      const busy = statusCode === 409 && !isolated;
+      sendJson(res, statusCode === 409 ? 409 : 503, { ...authUnavailable(), ...node, busy,
+        message: isolated ? '请在终端管理独立隔离目录的账号。'
+          : busy ? ACP_AUTH_MESSAGES.authBusy : '无法连接独立本机节点。' });
+    }
+    return true;
+  };
+
   const proxyRemoteAuth = async (
     action: 'status' | 'start' | 'submit' | 'cancel' | 'logout' | 'refresh-account',
     res: BridgeResponseLike,
@@ -5536,7 +5879,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       sendJson(res, 409, {
         ...authUnavailable(), state: 'idle', error: { type: 'node_mismatch' },
         activeNodeId: targetId,
-        activeNodeName: active?.name ?? '本机 (Local)',
+        activeNodeName: active?.name ?? localDisplayName(),
         activeNodeType: active ? 'remote' : 'local',
         message: action === 'logout' ? '当前活跃节点已切换，请重新确认后再退出登录。'
           : '当前活跃节点已切换，请重新在当前节点发起登录。',
@@ -5544,7 +5887,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       return true;
     }
     if (!active) {
-      if (targetId === LOCAL_NODE_ID) return false;
+      if (targetId === LOCAL_NODE_ID) return isAttachedLocalNode() && proxyAttachedAuth(action, res, code);
       if (action === 'submit' && (typeof code !== 'string' || !code.trim())) {
         sendJson(res, 400, { ...authUnavailable(), message: ACP_AUTH_MESSAGES.emptyCode });
         return true;
@@ -5730,7 +6073,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       sendJson(res, 200, {
         ...withAuthenticatedOverride(manager.getStatus()),
         activeNodeId: LOCAL_NODE_ID,
-        activeNodeName: '本机 (Local)',
+        activeNodeName: localDisplayName(),
         activeNodeType: 'local',
         authMode: 'local_web',
       });
@@ -5836,7 +6179,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         sendJson(res, 200, {
           ...result,
           activeNodeId: LOCAL_NODE_ID,
-          activeNodeName: '本机 (Local)',
+          activeNodeName: localDisplayName(),
           activeNodeType: 'local',
           authMode: 'local_web',
         });
@@ -5922,6 +6265,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         sendJson(res, 200, { ...authUnavailable(), message: '请先配置并启用运行节点。' });
         return;
       }
+      if (isAttachedLocalNode()) {
+        await proxyAttachedAuth('reconnect', res);
+        return;
+      }
       const manager = requireAuthManager();
       if (!manager) {
         sendJson(res, 503, authUnavailable());
@@ -5954,10 +6301,64 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   };
 
   /** `GET /ui/acp/nodes`：读取运行节点列表与活跃节点状态（严格脱敏，绝不含明文 secret）。 */
+  function nodesSnapshot(registry: AcpNodeRegistry) {
+    const state = registry.toPublicState();
+    const local = localNodeControl?.getCachedState();
+    if (local) {
+      Object.assign(state.localNode, local, { name: local.config.name });
+      if (state.activeNodeId === LOCAL_NODE_ID) state.activeNodeName = local.config.name || '本地节点';
+    }
+    return state;
+  }
+
+  function prepareNodeRequest(req: BridgeRequestLike, res: BridgeResponseLike) {
+    setNoStore(res);
+    try {
+      (res as { setHeader?: (key: string, value: string) => void }).setHeader?.('Pragma', 'no-cache');
+    } catch {
+      // 已断连。
+    }
+    return !rejectCrossSite(req, res);
+  }
+
+  function unavailableLocalNode(res: BridgeResponseLike) {
+    sendJson(res, 503, { ok: false, errorCode: 'LOCAL_NODE_UNAVAILABLE', error: '本地节点不可用。' });
+  }
+
+  const localSettings = (action: 'read' | 'update' | 'rotate') => guard(async (req, res) => {
+    if (!prepareNodeRequest(req, res)) return;
+    const manager = localNodeControl;
+    if (!manager) return unavailableLocalNode(res);
+    if (action !== 'read') {
+      const enabled = (await manager.getPublicState()).config.sharingEnabled;
+      const willShare = action === 'rotate' ? enabled : req.body?.sharingEnabled ?? enabled;
+      if (willShare === true) {
+        try {
+          await registerHostSessions(manager, pluginDataDir);
+        } catch {
+          return sendJson(res, 503, { ok: false, errorCode: 'HOST_SESSION_CONFLICT', error: '无法隔离本机会话，共享未启动。' });
+        }
+      }
+      const result = action === 'rotate'
+        ? await manager.rotateSharingSecret()
+        : await manager.updateConfig(req.body);
+      if (!result.ok) {
+        const { statusCode, ...failure } = result;
+        return sendJson(res, statusCode, failure);
+      }
+    }
+    sendJson(res, 200, { ok: true, localNode: await manager.getPublicState() });
+  });
+  router.get('/ui/acp/local-node', localSettings('read'));
+  const updateLocalSettings = localSettings('update');
+  router.put?.('/ui/acp/local-node', updateLocalSettings);
+  router.post('/ui/acp/local-node', updateLocalSettings);
+  router.post('/ui/acp/local-node/rotate-secret', localSettings('rotate'));
+
   router.get(
     '/ui/acp/nodes',
-    guard(async (_req, res) => {
-      setNoStore(res);
+    guard(async (req, res) => {
+      if (!prepareNodeRequest(req, res)) return;
       const registry = ensureNodeRegistry();
       if (!registry) {
         sendJson(res, 503, {
@@ -5968,8 +6369,9 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         });
         return;
       }
-      const state = registry.toPublicState();
-      const email = authManagerRef?.getAccountLabel();
+      if (isAttachedLocalNode()) await localNodeControl?.getPublicState();
+      const state = nodesSnapshot(registry);
+      const email = attachedAccount?.accountLabel ?? authManagerRef?.getAccountLabel();
       if (email) state.localNode.accountEmail = email;
       sendJson(res, 200, {
         ok: true,
@@ -6044,7 +6446,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         sendJson(res, 201, {
           ok: true,
           node,
-          state: registry.toPublicState(),
+          state: nodesSnapshot(registry),
         });
       } catch (error) {
         sendNodeRegistryError(res, error);
@@ -6118,10 +6520,12 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
             ? acpController.switchActiveNode(nodeId)
             : nodeRouter.switchActiveNode(nodeId);
         await finishNodeSwitch(nodeRouter, switched);
+        const state = nodesSnapshot(registry);
         sendJson(res, 200, {
           ok: true,
           ...switched,
-          state: registry.toPublicState(),
+          activeNodeName: state.activeNodeName,
+          state,
         });
       } catch (error) {
         sendNodeRegistryError(res, error);
@@ -6152,7 +6556,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         sendJson(res, 200, {
           ok: true,
           usageNodeScope,
-          state: registry.toPublicState(),
+          state: nodesSnapshot(registry),
         });
       } catch (error) {
         sendNodeRegistryError(res, error);
@@ -6238,7 +6642,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       sendJson(res, 200, {
         ok: true,
         node,
-        state: registry.toPublicState(),
+        state: nodesSnapshot(registry),
       });
     } catch (error) {
       sendNodeRegistryError(res, error);
@@ -6278,7 +6682,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       sendJson(res, 200, {
         ok: true,
         ...result,
-        state: registry.toPublicState(),
+        state: nodesSnapshot(registry),
       });
     } catch (error) {
       sendNodeRegistryError(res, error);
@@ -6286,15 +6690,30 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
   });
 
   const handleExportRemoteNodePairing = guard(async (req, res) => {
-    if (rejectCrossSite(req, res)) return;
-    setNoStore(res);
-    const resHeaderTarget = res as { setHeader?: (name: string, value: string) => unknown } | null;
-    try {
-      if (typeof resHeaderTarget?.setHeader === 'function') {
-        resHeaderTarget.setHeader('Pragma', 'no-cache');
+    if (!prepareNodeRequest(req, res)) return;
+    const rawParams = (req as { params?: Record<string, unknown> }).params;
+    let id = typeof rawParams?.id === 'string' ? rawParams.id.trim() : '';
+    if (!id) {
+      const pathname = (String((req as { path?: string; url?: string }).path ?? req.url ?? '')
+        .split('?')[0] ?? '')
+        .replace(/^\/api\/plugins\/[^/]+/, '');
+      const m = /^\/ui\/acp\/nodes\/([^/]+)\/pairing$/.exec(pathname);
+      if (m) id = decodeURIComponent(m[1]!);
+    }
+    if (id === LOCAL_NODE_ID) {
+      if (!localNodeControl) return unavailableLocalNode(res);
+      let result;
+      try {
+        result = await localNodeControl.exportPairing();
+      } catch {
+        return sendJson(res, 400, { ok: false, errorCode: 'PAIRING_EXPORT_FAILED', error: '无法生成本地节点配对串。' });
       }
-    } catch {
-      // 测试桩 / 已断连：忽略。
+      if (!result.ok) {
+        const { statusCode, ...failure } = result;
+        return sendJson(res, statusCode, failure);
+      }
+      const { pairingUri, hasCaPem, loopbackOnly } = result;
+      return sendJson(res, 200, { ok: true, id, pairingUri, hasCaPem, loopbackOnly });
     }
     const registry = ensureNodeRegistry();
     if (!registry) {
@@ -6305,15 +6724,6 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         message: '运行节点注册表尚未就绪。',
       });
       return;
-    }
-    const rawParams = (req as { params?: Record<string, unknown> }).params;
-    let id = typeof rawParams?.id === 'string' ? rawParams.id.trim() : '';
-    if (!id) {
-      const pathname = (String((req as { path?: string; url?: string }).path ?? req.url ?? '')
-        .split('?')[0] ?? '')
-        .replace(/^\/api\/plugins\/[^/]+/, '');
-      const m = /^\/ui\/acp\/nodes\/([^/]+)\/pairing$/.exec(pathname);
-      if (m) id = decodeURIComponent(m[1]!);
     }
     try {
       const exported = registry.exportRemoteNodePairingUri(id);
@@ -6328,6 +6738,17 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     }
   });
 
+  router.post('/ui/acp/nodes/:id/pairing/reset', guard(async (req, res) => {
+    if (!prepareNodeRequest(req, res)) return;
+    const id = (req as { params?: { id?: string } }).params?.id;
+    const nodes = ensureNodeRouter();
+    if (!nodes || !id) return sendJson(res, 404, { ok: false });
+    try {
+      await nodes.resetPairing(id);
+      if (isAcpBranchActive()) acpController?.broadcastStatus();
+      sendJson(res, 200, { ok: true });
+    } catch (error) { sendNodeRegistryError(res, error); }
+  }));
   router.post('/ui/acp/nodes/:id/test', handleTestSavedNode);
   router.post('/ui/acp/nodes/:id/pairing', handleExportRemoteNodePairing);
   if (typeof router.put === 'function') {
@@ -6349,6 +6770,10 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       const rawUrl = String(req?.path ?? req?.url ?? '');
       const rawPath = (rawUrl.split('?')[0] ?? '').trim();
       const pathname = rawPath.replace(/^\/api\/plugins\/[^/]+/, '') || '/';
+      if (method === 'PUT' && !router.put && pathname === '/ui/acp/local-node') {
+        void updateLocalSettings(req, res);
+        return;
+      }
       if (method === 'POST' && /^\/ui\/acp\/nodes\/[^/]+\/pairing$/.test(pathname)) {
         void handleExportRemoteNodePairing(req, res);
         return;
@@ -6522,6 +6947,45 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
    * 红线：预约只影响**下一次人类真实触发**的发送，绝不后台静默发送任何消息，
    * 也绝不落盘。
    */
+  router.get(
+    '/ui/acp/prompt-profile',
+    guard(async (req, res) => {
+      setNoStore(res);
+      if (!isAcpBranchActive()) {
+        sendJson(res, 409, {
+          ok: false,
+          engineMode: activeMode,
+          error: { code: 'acp_unavailable', message: '当前未运行 ACP 引擎。' },
+        });
+        return;
+      }
+      await acpController!.handleGetPromptProfile(
+        req as BridgeRequestLike,
+        res as BridgeResponseLike,
+      );
+    }),
+  );
+
+  router.post(
+    '/ui/acp/prompt-profile',
+    guard(async (req, res) => {
+      if (rejectCrossSite(req, res)) return;
+      setNoStore(res);
+      if (!isAcpBranchActive()) {
+        sendJson(res, 409, {
+          ok: false,
+          engineMode: activeMode,
+          error: { code: 'acp_unavailable', message: '当前未运行 ACP 引擎。' },
+        });
+        return;
+      }
+      await acpController!.handleUpdatePromptProfile(
+        req as BridgeRequestLike,
+        res as BridgeResponseLike,
+      );
+    }),
+  );
+
   router.post(
     '/ui/acp/keepalive-now',
     guard(async (req, res) => {
@@ -6567,6 +7031,51 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     }),
   );
 
+  const readSafePromptLayersScope = (req: BridgeRequestLike): 'global' | 'chat' => {
+    const query = (req as { query?: Record<string, unknown> })?.query;
+    const fromQuery = query && typeof query.scope === 'string' ? query.scope.trim() : '';
+    if (fromQuery === 'chat') return 'chat';
+    if (fromQuery === 'global') return 'global';
+    const rawUrl = typeof (req as { url?: unknown })?.url === 'string' ? (req as { url: string }).url : '';
+    if (rawUrl && rawUrl.includes('?')) {
+      try {
+        const parsed = new URL(rawUrl, 'http://localhost');
+        const fromUrl = (parsed.searchParams.get('scope') ?? '').trim();
+        if (fromUrl === 'chat') return 'chat';
+        if (fromUrl === 'global') return 'global';
+      } catch {
+        // URL 无法解析时回落 body。
+      }
+    }
+    const body = bodyOf(req);
+    return typeof body.scope === 'string' && body.scope.trim() === 'chat' ? 'chat' : 'global';
+  };
+
+  const readSafePromptLayersChatKey = (req: BridgeRequestLike): string => {
+    const query = (req as { query?: Record<string, unknown> })?.query;
+    const fromQuery = query && typeof query.chatKey === 'string' ? query.chatKey.trim() : '';
+    if (fromQuery) return normalizeAcpChatKey(fromQuery);
+    const rawUrl = typeof (req as { url?: unknown })?.url === 'string' ? (req as { url: string }).url : '';
+    if (rawUrl && rawUrl.includes('?')) {
+      try {
+        const parsed = new URL(rawUrl, 'http://localhost');
+        const fromUrl = (parsed.searchParams.get('chatKey') ?? '').trim();
+        if (fromUrl) return normalizeAcpChatKey(fromUrl);
+      } catch {
+        // URL 无法解析时回落 body。
+      }
+    }
+    const body = bodyOf(req);
+    return typeof body.chatKey === 'string' && body.chatKey.trim()
+      ? normalizeAcpChatKey(body.chatKey)
+      : '';
+  };
+
+  const readSafePromptLayersChatLabel = (req: BridgeRequestLike): string => {
+    const body = bodyOf(req);
+    return typeof body.chatLabel === 'string' ? body.chatLabel.trim().slice(0, 120) : '';
+  };
+
   router.get(
     '/ui/acp/prompt-layers',
     guard(async (req, res) => {
@@ -6579,10 +7088,16 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         return;
       }
       const store = getPromptLayersStore();
+      const scope = readSafePromptLayersScope(req as BridgeRequestLike);
+      const chatKey = readSafePromptLayersChatKey(req as BridgeRequestLike);
       sendJson(
         res,
         200,
-        store.buildApiPayload({ systemPromptNeedsSessionRefresh: false }),
+        store.buildApiPayload({
+          scope,
+          ...(chatKey ? { chatKey } : {}),
+          systemPromptNeedsSessionRefresh: false,
+        }),
       );
     }),
   );
@@ -6591,7 +7106,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
    * PUT /ui/acp/prompt-layers：保存三层配置并立即联动运行期。
    *
    * - ACP 模式：控制器负责「持久化 → 同步 AGENTS.md → 更新 systemPrompt → 标记刷新」；
-   * - 安全模式：只落盘 + 同步 `<pluginDataDir>/acp-workspace/AGENTS.md`（无 ACP 会话）；
+   * - 安全模式：只落盘 + 全局保存时同步 `<pluginDataDir>/acp-workspace/AGENTS.md`（无 ACP 会话）；
    * - 写接口统一同源 CSRF 保护（与 /ui/acp/preferences 同口径）；
    * - `AGENTS.md` 超 24,000 B → HTTP 400 `AGENTS_MD_TOO_LARGE`（绝不含正文）。
    */
@@ -6606,16 +7121,37 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       return;
     }
     const store = getPromptLayersStore();
-    const body = bodyOf(req as BridgeRequestLike);
+    const rawBody = (req as { body?: unknown })?.body;
+    const body = rawBody && typeof rawBody === 'object' ? rawBody : {};
     const input =
-      body &&
-      typeof body === 'object' &&
-      !Array.isArray(body) &&
-      Object.prototype.hasOwnProperty.call(body, 'config')
+      !Array.isArray(body) && Object.prototype.hasOwnProperty.call(body, 'config')
         ? (body as Record<string, unknown>).config
         : body;
+    const scope = readSafePromptLayersScope(req as BridgeRequestLike);
+    const targetChatKey = readSafePromptLayersChatKey(req as BridgeRequestLike);
+    const targetChatLabel = readSafePromptLayersChatLabel(req as BridgeRequestLike);
+    const chatScope = scope === 'chat' && Boolean(targetChatKey);
+    if (scope === 'chat' && !targetChatKey) {
+      // 显式指定对话作用域但 chatKey 缺失 / 规范化后为空：绝不能回落为全局保存，
+      // 否则会意外覆盖全局配置与全局 AGENTS.md。
+      sendJson(res, 400, {
+        ok: false,
+        error: 'INVALID_CONFIG',
+        code: 'INVALID_CONFIG',
+        message: '对话作用域保存必须提供有效的 chatKey。',
+      });
+      return;
+    }
     try {
-      store.save(input);
+      if (chatScope) {
+        store.save(input, {
+          scope: 'chat',
+          chatKey: targetChatKey,
+          ...(targetChatLabel ? { label: targetChatLabel } : {}),
+        });
+      } else {
+        store.save(input);
+      }
     } catch (error) {
       const described = readPromptLayersStoreError(error);
       if (described.code === 'AGENTS_MD_TOO_LARGE') {
@@ -6644,19 +7180,26 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       });
       return;
     }
-    try {
-      // 安全模式没有 ACP 会话，但工作区 AGENTS.md 必须立即与配置同步。
-      syncWorkspaceAgentsMd(store.getWorkspaceDir(), store.getEffectiveSections().agents);
-    } catch (error) {
-      const code =
-        error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
-          ? String((error as { code: string }).code).slice(0, 64)
-          : 'UNKNOWN';
-      bridgeLog('prompt layers agents.md sync failed code=' + code);
+    if (!chatScope) {
+      try {
+        // 安全模式没有 ACP 会话，但全局保存时工作区 AGENTS.md 必须立即与配置同步；
+        // 对话专属保存绝不覆盖全局工作区 AGENTS.md。
+        syncWorkspaceAgentsMd(store.getWorkspaceDir(), store.getEffectiveSections().agents);
+      } catch (error) {
+        const code =
+          error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+            ? String((error as { code: string }).code).slice(0, 64)
+            : 'UNKNOWN';
+        bridgeLog('prompt layers agents.md sync failed code=' + code);
+      }
     }
     sendJson(res, 200, {
       ok: true,
-      ...store.buildApiPayload({ systemPromptNeedsSessionRefresh: false }),
+      ...store.buildApiPayload({
+        scope,
+        ...(targetChatKey ? { chatKey: targetChatKey } : {}),
+        systemPromptNeedsSessionRefresh: false,
+      }),
     });
   });
 
@@ -6871,179 +7414,37 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
     }),
   );
 
-  /**
-   * GET /ui/lan-access：查询本机托管 SillyTavern 的局域网访问状态与访问地址。
-   *
-   * 只读、零凭据：绝不返回密码原文，仅返回 `hasPassword` 布尔值与本机局域网 IP 列表。
-   */
   router.get(
     '/ui/lan-access',
     guard(async (req, res) => {
       setNoStore(res);
-      const loopbackClient = isStrictLoopbackRemoteAddress(req);
-      if (!canRestartLocalService(pluginDataDir)) {
-        sendJson(res, 200, {
-          ok: true,
-          supported: false,
-          enabled: false,
-          hasPassword: false,
-          username: 'user',
-          host: '127.0.0.1',
-          port: 0,
-          lanUrls: [],
-          loopbackClient,
-        });
-        return;
-      }
-      const port =
-        launcherPortOverride !== null
-          ? launcherPortOverride
-          : resolveLauncherPort(pluginDataDir);
-      const result = await requestLauncherJson(
-        port,
-        'GET',
-        {},
-        null,
-        LAUNCHER_LAN_ACCESS_PATH,
-        LAUNCHER_LAN_ACCESS_TIMEOUT_MS,
-      );
-      const body = result.body ?? {};
-      if (!result.ok || body.ok !== true) {
-        sendJson(res, 200, {
-          ok: true,
-          supported: false,
-          enabled: false,
-          hasPassword: false,
-          username: 'user',
-          host: '127.0.0.1',
-          port: 0,
-          lanUrls: [],
-          loopbackClient,
-        });
-        return;
-      }
-      sendJson(res, 200, {
-        ok: true,
-        supported: body.supported === true,
-        enabled: body.enabled === true,
-        hasPassword: body.hasPassword === true,
-        username: typeof body.username === 'string' && body.username.trim() ? body.username.trim() : 'user',
-        host: typeof body.host === 'string' ? body.host : '127.0.0.1',
-        port: Number.isFinite(Number(body.port)) ? Number(body.port) : 0,
-        lanUrls: Array.isArray(body.lanUrls)
-          ? body.lanUrls.filter((item): item is string => typeof item === 'string')
-          : [],
-        loopbackClient,
-      });
+      const access = createHostLanAccess({ local: true, launcher: () => lanLauncher(pluginDataDir) });
+      sendJson(res, 200, { ...await access.getStatus(), loopbackClient: isStrictLoopbackRemoteAddress(req) });
     }),
   );
 
-  /**
-   * POST /ui/lan-access：一键切换局域网访问并自动热重启本机托管 SillyTavern。
-   *
-   * 安全门禁：
-   * 1. 严格本机回环（禁止局域网设备修改宿主机监听/密码配置）；
-   * 2. 同源 CSRF 校验；
-   * 3. 密码只在内存中经本机回环透传给 Launcher 写入 0o600 `config.yaml`，绝不写日志、绝不回显。
-   */
   router.post(
     '/ui/lan-access',
     guard(async (req, res) => {
       if (rejectCrossSite(req, res)) return;
       setNoStore(res);
       if (!isStrictLoopbackRemoteAddress(req)) {
-        sendJson(res, 403, {
-          ok: false,
-          error: 'loopback_only',
-          message: '为保护本机安全，请在本机浏览器中修改局域网访问设置。',
-        });
+        sendJson(res, 403, { ok: false, error: 'loopback_only', message: '请在本机浏览器中修改局域网访问设置。' });
         return;
       }
-      if (!canRestartLocalService(pluginDataDir)) {
-        sendJson(res, 409, {
-          ok: false,
-          error: 'launcher_unavailable',
-          message: '当前由外部酒馆或 Docker 托管，请在其配置文件中调整监听地址。',
-        });
-        return;
-      }
-      const reqBody = bodyOf(req as BridgeRequestLike);
-      if (typeof reqBody.enabled !== 'boolean') {
-        sendJson(res, 400, {
-          ok: false,
-          error: 'invalid_body',
-          message: '请求参数非法。',
-        });
-        return;
-      }
-      const forwardPayload: Record<string, unknown> = {
-        enabled: reqBody.enabled,
-      };
-      if (reqBody.enabled) {
-        if (typeof reqBody.authMode === 'string') forwardPayload.authMode = reqBody.authMode;
-        if (typeof reqBody.username === 'string') forwardPayload.username = reqBody.username;
-        if (typeof reqBody.password === 'string') forwardPayload.password = reqBody.password;
-        if (reqBody.confirmNoPassword === true) forwardPayload.confirmNoPassword = true;
-      }
-
-      const port =
-        launcherPortOverride !== null
-          ? launcherPortOverride
-          : resolveLauncherPort(pluginDataDir);
-      const applied = await requestLauncherJson(
-        port,
-        'POST',
-        {},
-        forwardPayload,
-        LAUNCHER_LAN_ACCESS_PATH,
-        LAUNCHER_LAN_ACCESS_TIMEOUT_MS,
-      );
-      const body = applied.body ?? {};
-      if (!applied.ok || body.ok !== true) {
-        const statusCode = applied.status >= 400 && applied.status < 600 ? applied.status : 502;
-        sendJson(res, statusCode, {
-          ok: false,
-          error: typeof body.error === 'string' ? body.error : 'lan_access_failed',
-          message:
-            typeof body.message === 'string' && body.message.trim()
-              ? body.message.trim()
-              : '更新局域网配置失败，请稍后重试。',
-        });
-        return;
-      }
-
-      const extra: Record<string, unknown> = {};
-      const localPort = Number((req as BridgeRequestLike)?.socket?.localPort);
-      if (Number.isFinite(localPort) && localPort > 0) extra.port = localPort;
-      lastRestartTriggeredAt = Date.now();
+      const request = req as BridgeRequestLike;
+      const access = createHostLanAccess({
+        local: true, launcher: () => lanLauncher(pluginDataDir, Number(request.socket?.localPort)),
+      });
       try {
-        sendJson(res, 200, {
-          ok: true,
-          supported: true,
-          enabled: body.enabled === true,
-          hasPassword: body.hasPassword === true,
-          username: typeof body.username === 'string' && body.username.trim() ? body.username.trim() : 'user',
-          host: typeof body.host === 'string' ? body.host : '127.0.0.1',
-          port: Number.isFinite(Number(body.port)) ? Number(body.port) : 0,
-          lanUrls: Array.isArray(body.lanUrls)
-            ? body.lanUrls.filter((item): item is string => typeof item === 'string')
-            : [],
-          restarting: true,
+        const result = await access.update(bodyOf(request), reload => {
+          if (typeof res.once === 'function') res.once('finish', reload);
+          else setImmediate(reload);
         });
-      } catch {
-        return;
-      }
-      const fire = (): void => {
-        void triggerLauncherReload(port, extra).catch(() => undefined);
-      };
-      const once = (res as { once?: unknown }).once;
-      if (typeof once === 'function') {
-        (res as { once(event: string, listener: () => void): unknown }).once(
-          'finish',
-          fire,
-        );
-      } else {
-        setImmediate(fire);
+        sendJson(res, 200, result);
+      } catch (error) {
+        if (!(error instanceof LanConfigError)) throw error;
+        sendJson(res, error.status, { ok: false, error: error.code, message: error.message });
       }
     }),
   );
@@ -7150,6 +7551,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       if (isAcpBranchActive()) {
         await localStatus();
         if (isAcpBranchActive()) {
+          await acpController!.refreshNodePromptProfileIfStale(1500);
           acpController!.handleStatus(bridgeReq, res as BridgeResponseLike);
           return;
         }
@@ -7174,6 +7576,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
       if (isAcpBranchActive()) {
         await localStatus();
         if (isAcpBranchActive()) {
+          await acpController!.refreshNodePromptProfileIfStale(1500);
           acpController!.handleStatus(bridgeReq, res as BridgeResponseLike);
           return;
         }
@@ -7215,7 +7618,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         if (refreshed.cooldown === true) return;
         recordQuotaRefresh(refreshed, activeRemote?.id);
         if (refreshed.ok && refreshed.refreshed && refreshed.quota?.available) {
-          if (!activeRemote && canUseLocalAgy() && !currentAccountLabel()) {
+          if (!activeRemote && !isAttachedLocalNode() && canUseLocalAgy() && !currentAccountLabel()) {
             try {
               const manager = ensureAuthManager();
               if (manager) await manager.refreshAccountEmail({ bypassCooldown: true });
@@ -7439,7 +7842,7 @@ export async function init(router: RouterLike, hooks: SystemUpdateHooks = {}): P
         if (
           local && canUseLocalAgy() &&
           modelsGen === localModelCacheGeneration &&
-          authManagerRef?.isExplicitlySignedOut() !== true &&
+          authManagerRef?.isExplicitlySignedOut() !== true && attachedAccount?.remoteAuthState !== 'unauthenticated' &&
           listed?.available === true &&
           Array.isArray(listed.models) &&
           listed.models.length > 0 &&
@@ -8143,10 +8546,9 @@ export function getV1LoopbackPort(): number {
   return v1LoopbackRef ? v1LoopbackRef.port : 0;
 }
 
-export async function exit(): Promise<void> {
+async function shutdown() {
   // 仅回环的 /v1 监听器先关：绝不在关闭流程里再对外提供任何路由。
   await stopV1Loopback();
-  // ACP 分支先行销毁：关闭 agy acp 子进程与 ACP SSE 连接（幂等）。
   await disposeAcpController();
   try {
     coordinator?.shutdown();
@@ -8178,19 +8580,35 @@ export async function exit(): Promise<void> {
   }
   nodeRouterRef = null;
   nodeRegistryRef = null;
-  localAgyProbeOverride = null;
-  launcherPortOverride = null;
-  launcherReloadOverride = null;
-  accountProbeOverride = null;
-  modelsFetchOverride = null;
   localModelsSwrRef?.dispose();
   localModelsSwrRef = null;
   cachedModelsSnapshot = null;
   localModelCacheGeneration += 1;
   localAuthMutating = false;
-  v1PortOverride = null;
-  authenticatedOverride = null;
-  lastRestartTriggeredAt = 0;
+  const control = localNodeControl;
+  localNodeControl = null;
+  attachedAccount = null;
+  attachedAccountEpoch++;
+  try {
+    await control?.close();
+  } finally {
+    hostWorkspaceLock?.release();
+    hostWorkspaceLock = null;
+  }
+}
+
+export function exit(): Promise<void> {
+  return serializeLifecycle(async () => {
+    await shutdown();
+    localAgyProbeOverride = null;
+    launcherPortOverride = null;
+    launcherReloadOverride = null;
+    accountProbeOverride = null;
+    modelsFetchOverride = null;
+    v1PortOverride = null;
+    authenticatedOverride = null;
+    lastRestartTriggeredAt = 0;
+  });
 }
 
 /** 只读诊断：当前引擎模式（供外部工具 / 单测断言，绝不改状态）。 */

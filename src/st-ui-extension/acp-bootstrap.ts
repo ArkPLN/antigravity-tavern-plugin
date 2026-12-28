@@ -1068,7 +1068,16 @@ export async function bootAcpMode(
   let switching = false;
   let switchFailed = false;
   let generating = false;
+  let mainTurnEpoch = 0;
   let hostGenerating = false;
+  let activeQuietDepth = 0;
+  let quietStartedAt = 0;
+  const isQuietGenerationActive = (): boolean => {
+    if (activeQuietDepth > 0 && Date.now() - quietStartedAt > ACP_PENDING_MAIN_TURN_TTL_MS) {
+      activeQuietDepth = 0;
+    }
+    return activeQuietDepth > 0;
+  };
   let sawExternal = false;
   let settingsLoaded = false;
   const probeLifetime = new AbortController();
@@ -1146,6 +1155,11 @@ export async function bootAcpMode(
       if (status?.ok) {
         rememberActiveBridgeV1Url(status.bridgeV1Url);
         if (status.paused === true) isPaused = true;
+        if ('nodePromptProfile' in status) {
+          consoleModal?.updateState({
+            nodePromptProfile: status.nodePromptProfile ?? null,
+          });
+        }
       }
       if (status?.ok && (status.pluginCommit !== undefined || status.dockerRemoteOnly !== undefined || status.updateMode !== undefined)) {
         const { pluginVersion, pluginCommit, installedVersion, installedCommit, restartRequired,
@@ -1465,7 +1479,11 @@ export async function bootAcpMode(
         // #1：网页登录成功 / 手动重载 ACP 成功后，顺手补一次静默自动连接。
         // 红线不变：只有 custom_url 仍指向本插件且尚未绿灯时才会真正点击。
         if (opts.authenticated !== false && !switching && !bindInFlight && !switchFailed) {
-          void ensureBridgeApiConnected(false);
+          void ensureBridgeApiConnected(false).then((ok) => {
+            if (ok && !disposed && bindingState === 'configured' && snapshot().route === 'bridge') {
+              bindingState = 'connected';
+            }
+          });
         }
       },
       onAuthLogout: () => {
@@ -1807,6 +1825,7 @@ export async function bootAcpMode(
     }
     observed = current;
     route = current.route;
+    if (route === 'bridge') switchFailed = false;
     if (route === 'external') sawExternal = true;
   }
   function canSign(): boolean {
@@ -1914,12 +1933,11 @@ export async function bootAcpMode(
       dryRun?: unknown,
     ): void => {
       // dryRun 仅在前端内存计算 Prompt / Token 预览，不会发起 LLM 请求；
-      // 既不登记待签状态，也不上报 quiet:true 避免在发送夹缝中误置 3 秒拒绝窗。
+      // 既不登记待签状态，也不递增 quiet 深度、不置 hostGenerating。
       if (dryRun === true) return;
-      hostGenerating = true;
-      if (!canSign()) return;
       // 真正的后台静默请求（type='quiet' 或 options.quiet_prompt 非空字符串/true）：
-      // 既不登记，也绝不覆盖已有待签状态（并发后台插件不能把主对话挤掉）。
+      // 仅维护 activeQuietDepth，既不置 hostGenerating，也绝不覆盖已有待签状态
+      // （并发后台插件既不能把主对话挤掉，结束后也不会误清主回合的 hostGenerating）。
       const options = _options as Record<string, unknown> | undefined;
       const hasQuietPrompt =
         options?.quiet_prompt === true ||
@@ -1929,8 +1947,13 @@ export async function bootAcpMode(
         String(type ?? '').trim().toLowerCase() === 'quiet' ||
         hasQuietPrompt
       ) {
+        if (!isQuietGenerationActive()) quietStartedAt = Date.now();
+        activeQuietDepth += 1;
         return;
       }
+      mainTurnEpoch++;
+      hostGenerating = true;
+      if (!canSign()) return;
       armPendingMainTurn(type);
       // O(1) 兜底：正常挂载时零 DOM 写操作。
       statusBar?.ensureMounted?.();
@@ -1948,7 +1971,7 @@ export async function bootAcpMode(
       const target = event.target as Element | null;
       if (!target || typeof target.closest !== 'function') return;
       const trigger = target.closest(
-        '#send_but, #option_regenerate, #mes_continue, #option_continue, .mes_continue, .swipe_right',
+        '#send_but, #option_regenerate, #option_impersonate, #mes_impersonate, #mes_continue, #option_continue, .mes_continue, .swipe_right',
       );
       if (!trigger) return;
       if (trigger.closest('.swipe_left, .swipes-counter, #swipes-counter')) return;
@@ -1958,6 +1981,13 @@ export async function bootAcpMode(
       }
       if (trigger.id === 'option_regenerate') {
         triggerHumanIntent('regenerate');
+        return;
+      }
+      if (
+        trigger.id === 'option_impersonate' ||
+        trigger.id === 'mes_impersonate'
+      ) {
+        triggerHumanIntent('impersonate');
         return;
       }
       if (
@@ -1977,6 +2007,7 @@ export async function bootAcpMode(
     };
     const onDocKeyDown = (event: KeyboardEvent): void => {
       if (!isTrustedHumanGesture(event)) return;
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== 'Enter' || event.shiftKey) return;
       const target = event.target as HTMLElement | null;
       if (!target || target.id !== 'send_textarea') return;
@@ -2006,6 +2037,7 @@ export async function bootAcpMode(
     // 整段包 try/catch：这里一旦抛出，酒馆的生成链路会带着半截状态继续往下走。
     // 尤其糟糕的是「已消费 pendingMainTurn 但还没贴签」——人类的这一次点击被
     // 白白吃掉，HTTP 请求却连票据都没带上，只能收到 0ms 403。
+    const turnEpoch = mainTurnEpoch;
     let consumed: PendingMainTurn | null = null;
     let stuck = false;
     try {
@@ -2068,11 +2100,11 @@ export async function bootAcpMode(
         substituteParams: readStSubstituteParams(),
         state: toolPromptSyncState,
       });
-      if (!canSign() || armed.revision !== connectionRevision || !isAllowedMainChatSettingsPayload(generateData, identity)) return;
+      if (turnEpoch !== mainTurnEpoch || !canSign() || armed.revision !== connectionRevision || !isAllowedMainChatSettingsPayload(generateData, identity)) return;
 
       // 5) 现场签发（票据明文只在此处短暂存在，绝不打印）。
       const resp = await client.postHumanIntent(payload);
-      if (!canSign() || armed.revision !== connectionRevision || !isAllowedMainChatSettingsPayload(generateData, identity)) return;
+      if (turnEpoch !== mainTurnEpoch || !canSign() || armed.revision !== connectionRevision || !isAllowedMainChatSettingsPayload(generateData, identity)) return;
 
       // 6) 只写当次请求：拿到密签才贴，没拿到就保持原样（服务端会 0ms 403）。
       const ticketToken =
@@ -2095,7 +2127,7 @@ export async function bootAcpMode(
     } finally {
       // 收口：消费了却没能贴签 ⇒ 回滚待签状态，让人类这一次点击仍有机会被签上。
       // （下一次 CHAT_COMPLETION_SETTINGS_READY 会重新消费它。）
-      if (stuck && consumed && canSign() && consumed.revision === connectionRevision) {
+      if (stuck && consumed && turnEpoch === mainTurnEpoch && canSign() && consumed.revision === connectionRevision) {
         if (pendingMainTurn === null) pendingMainTurn = consumed;
         toast(ACP_TURN_TICKET_RETRY_TEXT);
       }
@@ -2345,6 +2377,14 @@ export async function bootAcpMode(
       statusBar?.setAutoRefreshStatus?.(latestAutoRefreshConfig, latestSessionTurnCount);
     }
     // Batch 2·2：会话保鲜提醒 —— 换新按钮的温和提示圆点与原因 tooltip。
+    if ('nodePromptProfile' in raw) {
+      consoleModal?.updateState({
+        nodePromptProfile:
+          raw.nodePromptProfile && typeof raw.nodePromptProfile === 'object'
+            ? (raw.nodePromptProfile as import('../shared/ui/acp-types').NodePromptProfileSnapshot)
+            : null,
+      });
+    }
     if ('sessionRefreshHint' in raw) {
       latestSessionRefreshHint = normalizeAcpSessionRefreshHint(raw.sessionRefreshHint);
       statusBar?.setSessionRefreshHint?.(latestSessionRefreshHint);
@@ -2605,8 +2645,19 @@ export async function bootAcpMode(
     try {
       const success = await ensureBound(true);
       updateRoute();
-      switchFailed = !success && route !== 'unknown';
-      if (!success && !disposed) toast('切回 ACP 失败，请检查连接配置后重试');
+      if (success) {
+        switchFailed = false;
+      } else if (route === 'bridge') {
+        // ST 配置已切回 Bridge，仅上游连通探测未通过（未登录 / 暂离线 / 主题缺少指示器）：
+        // 绝不将状态栏锁死在假 external 态，也不阻断 canSign() 与登录后自愈连接。
+        switchFailed = false;
+        if (!disposed) {
+          toast('已切回 ACP 配置，连通状态暂未就绪；若尚未登录请先打开控制台登录');
+        }
+      } else {
+        switchFailed = route !== 'unknown';
+        if (!disposed) toast('切回 ACP 失败，请检查连接配置后重试');
+      }
     } finally {
       switching = false;
       refreshRoute();
@@ -2638,7 +2689,7 @@ export async function bootAcpMode(
     });
   };
   const types = readStEventTypes();
-  const listen = (key: string, handler: () => void) => {
+  const listen = (key: string, handler: (...args: unknown[]) => void) => {
     const event = String(types?.[key] ?? '');
     if (!stSource?.on || !event) return;
     stSource.on(event, handler);
@@ -2666,8 +2717,21 @@ export async function bootAcpMode(
     statusBar?.ensureMounted?.();
   });
   for (const key of ['GENERATION_ENDED', 'GENERATION_STOPPED']) {
-    listen(key, () => {
+    listen(key, (event, options) => {
+      const info = typeof event === 'object' && event ? event as Record<string, unknown> : {};
+      const type = String(typeof event === 'string' ? event : info.type ?? '').trim().toLowerCase();
+      const quietPrompt = (options as Record<string, unknown> | undefined)?.quiet_prompt ?? info.quiet_prompt;
+      const quiet = type === 'quiet' || info.quiet === true || quietPrompt === true ||
+        (typeof quietPrompt === 'string' && !!quietPrompt.trim());
+      // 无类型的 ENDED 沿用嵌套顺序，STOPPED 默认中止全部生成。
+      if (quiet || (key === 'GENERATION_ENDED' && !type && info.quiet !== false && isQuietGenerationActive())) {
+        if (activeQuietDepth > 0) activeQuietDepth -= 1;
+        return;
+      }
+      if (key === 'GENERATION_STOPPED') activeQuietDepth = 0;
+      mainTurnEpoch++;
       hostGenerating = false;
+      pendingMainTurn = null;
       refreshRoute();
     });
   }
@@ -3104,6 +3168,11 @@ export async function bootAcpMode(
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      mainTurnEpoch++;
+      hostGenerating = false;
+      activeQuietDepth = 0;
+      quietStartedAt = 0;
+      pendingMainTurn = null;
       clearFreshSessionArm();
       clearFreshSessionDone();
       // Batch 2：卸载时立刻掐掉本地热度文本自调度，绝不留悬挂定时器。

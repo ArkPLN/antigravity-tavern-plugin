@@ -18,6 +18,27 @@ import type {
   ToolPromptSyncRequest,
   ToolPromptSyncResponse,
 } from '../prompt-layers.js';
+import type {
+  AcpPromptProfileDegradedReason,
+  AcpPromptProfileTier,
+  NodePromptProfileSnapshot,
+  NodePromptProfileUpdateRequest,
+} from '../prompt-profile.js';
+export type {
+  AcpPromptProfileDegradedReason,
+  AcpPromptProfileTier,
+  NodePromptProfileSnapshot,
+  NodePromptProfileUpdateRequest,
+};
+
+export interface NodePromptProfileResponse {
+  ok: boolean;
+  promptProfile?: NodePromptProfileSnapshot | null;
+  processRestarted?: boolean;
+  sessionResetRequired?: boolean;
+  errorCode?: string;
+  error?: string;
+}
 
 
 /**
@@ -79,6 +100,7 @@ export interface AcpUsageOverview {
   scope: 'chat' | 'today';
   totalTokens: number;
   cachedReadTokens: number;
+  cachedWriteTokens?: number;
   newInputTokens: number;
   outputTokens: number;
   cacheHitRate: number | null;
@@ -91,6 +113,10 @@ export type AcpUsagePeriod = 'today' | '7d' | '30d' | 'all';
 
 /** 单条 ACP 调用明细（已脱敏：绝不含正文与凭据）。 */
 export interface AcpUsageLedgerRecord {
+  turnId?: string;
+  outcome?: 'completed' | 'cancelled' | 'disconnected';
+  usageMissing?: boolean;
+  visibleOutputTokens?: number;
   rawStTokens?: number;
   estimatedSentTokens?: number;
   sourceTurnNumber?: number;
@@ -155,6 +181,7 @@ export interface AcpUsageSummary {
   cachedWriteTokens: number;
   outputTokens: number;
   thoughtTokens: number;
+  visibleOutputTokens?: number;
   outputWithThoughtTokens: number;
   cacheHitRate: number | null;
   newInputPercent: number;
@@ -313,7 +340,46 @@ export interface AcpRemoteNodePublicItem {
   updatedAt: number;
 }
 
+export interface AcpLocalNodeConfig {
+  version: 1;
+  name: string;
+  note: string;
+  sharingEnabled: boolean;
+  bindMode: 'loopback' | 'all' | 'interface';
+  bindHost: string;
+  port: number;
+  publicEndpoint: string;
+  updatedAt: number;
+}
+
+export type AcpLocalNodeUpdatePayload = Partial<Omit<AcpLocalNodeConfig, 'version' | 'updatedAt'>>;
+export interface AcpLocalNodeAddressCandidate {
+  address: string;
+  kind: 'lan' | 'vpn' | 'private' | 'docker';
+  label: string;
+  recommended: boolean;
+}
+
+export interface AcpLocalNodePublicState {
+  config: AcpLocalNodeConfig;
+  sharingActive: boolean;
+  listeningHost: string;
+  listeningPort: number;
+  effectiveEndpoint: string;
+  lastError: string;
+  candidates: AcpLocalNodeAddressCandidate[];
+  isDocker: boolean;
+}
+
+export interface AcpLocalNodeSettingsResponse {
+  ok: boolean;
+  localNode?: AcpLocalNodePublicState;
+  errorCode?: string;
+  error?: string;
+}
+
 export interface AcpNodesStateResponse {
+  localNode?: AcpLocalNodePublicState;
   savedNodeId?: string;
   activated?: boolean;
   ok: boolean;
@@ -403,6 +469,7 @@ export interface AcpNodePairingExportResponse {
   id?: string;
   pairingUri?: string;
   hasCaPem?: boolean;
+  loopbackOnly?: boolean;
   errorCode?: string;
   error?: string;
 }
@@ -742,6 +809,12 @@ export type LanAccessAuthMode = 'password' | 'keep_password' | 'no_password';
 
 /** `GET /ui/lan-access` 响应体（绝不含密码原文）。 */
 export interface LanAccessStatusResponse {
+  managedBy?: 'launcher' | 'direct' | 'docker' | 'unknown';
+  restartMode?: 'automatic' | 'manual' | 'external';
+  readable?: boolean;
+  writable?: boolean;
+  requiresManualRestart?: boolean;
+  allowNoPassword?: boolean;
   ok: boolean;
   supported: boolean;
   enabled: boolean;
@@ -847,6 +920,7 @@ export interface BridgePluginStatusResponse extends AcpVersionStatus {
   bridgeV1Url?: string;
   dockerRemoteOnly?: boolean;
   canRestartService?: boolean;
+  nodePromptProfile?: NodePromptProfileSnapshot | null;
 }
 
 /**
@@ -1005,6 +1079,7 @@ export interface AcpUiClient {
     error?: string;
   }>;
   triggerAcpKeepAliveNow(payload?: AcpKeepAliveNowRequest): Promise<AcpKeepAliveNowResponse>;
+  supportsQuotaRefresh?(): boolean;
   refreshAcpQuota(): Promise<AcpQuotaRefreshResponse>;
   getAcpAuthStatus(): Promise<AcpAuthStatusResponse>;
   startAcpWebLogin(expectedNodeId?: string): Promise<AcpAuthStatusResponse>;
@@ -1041,12 +1116,17 @@ export interface AcpUiClient {
   exportAcpNodePairing(id: string): Promise<AcpNodePairingExportResponse>;
   activateAcpNode(nodeId: string): Promise<AcpNodeActivateResponse>;
   setAcpUsageScope(nodeScope: string): Promise<AcpUsageScopeResponse>;
+  getNodePromptProfile?(nodeId?: string): Promise<NodePromptProfileResponse>;
+  updateNodePromptProfile?(
+    patch: NodePromptProfileUpdateRequest,
+  ): Promise<NodePromptProfileResponse>;
 }
 
 /** 弹窗依赖的 AcpUiClient 子集（便于单测注入假客户端）。 */
 export type ConsoleModalClient = Pick<
   AcpUiClient,
   | 'getAcpUsageDashboard'
+  | 'supportsQuotaRefresh'
   | 'refreshAcpQuota'
   | 'clearAcpUsage'
   | 'restartService'
@@ -1092,8 +1172,16 @@ export type ConsoleModalClient = Pick<
       | 'activateAcpNode'
       | 'setAcpUsageScope'
       | 'logoutAcpAuth'
+      | 'getNodePromptProfile'
+      | 'updateNodePromptProfile'
     >
-  >;
+  > & {
+    supportsPairingReset?(id: string): Promise<boolean>;
+    resetAcpNodePairing?(id: string): Promise<{ ok: boolean; error?: string }>;
+    getLocalNodeSettings?(): Promise<AcpLocalNodeSettingsResponse>;
+    updateLocalNodeSettings?(payload: AcpLocalNodeUpdatePayload): Promise<AcpLocalNodeSettingsResponse>;
+    rotateLocalNodeSecret?(): Promise<AcpLocalNodeSettingsResponse>;
+  };
 /** 弹窗依赖的 AcpUiClient 子集（便于单测注入假客户端）。 */
 export type PromptInspectorClient = Pick<AcpUiClient, 'getAcpPrompts'>;
 

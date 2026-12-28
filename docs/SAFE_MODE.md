@@ -12,7 +12,7 @@
 
 两套引擎彻底分离，切换时无需重装插件或重启 Launcher：
 
-1. **状态栏一键热切换（推荐）**：在酒馆顶部 ACP 状态栏点击 **「切换安全模式」**，插件会自动释放 ACP 子进程并恢复 Hooks 链路接管，选择会自动持久化到 `bridge-config.json`。
+1. **控制台热切换（推荐）**：在酒馆底部状态栏打开 **「控制台 → 控制中心 → 高级设置 → 引擎与服务」**，切换为 **「安全模式」**，插件会自动释放 ACP 子进程并恢复 Hooks 链路接管，选择会自动持久化到 `bridge-config.json`。
 2. **配置文件**：在 `<PLUGIN_DATA>/bridge-config.json` 中显式写入：
 
    ```json
@@ -33,7 +33,7 @@
 
 1. 启动 Antigravity 桌面端，在侧边栏 **Aux Pane** 打开内嵌酒馆（或用本机/局域网浏览器打开酒馆地址）；
 2. 在酒馆中进入你要游玩的**角色卡聊天**；
-3. 在顶部安全模式状态栏的**模型下拉菜单**中选好模型（新建会话时会自动使用所选模型）。
+3. 在安全模式状态栏的**模型下拉菜单**中选好模型（新建会话时会自动使用所选模型）。
 
 ### 第 2 步：开启桥接并新建 / 绑定会话
 
@@ -107,20 +107,14 @@
 | **对话承载** | 官方未修改的 `agy acp --stdio` 子进程 | Antigravity 桌面端官方对话（Hooks 全量链路） |
 | **触发入口** | 酒馆输入框原生直接输入（三端一致） | Aux Pane 单页签解锁直发；外部浏览器 / 手机锁框，从 AGY 官方输入框发送 |
 | **思维链与打断** | 真流式思维链（`delta.reasoning_content`）+ 一键实时打断 | 跟随宿主原生输出与行为 |
-| **超长输入** | 65KB+ 直发免落盘 | 46KB 溢出分片保护 |
+| **超长输入** | 超 188 KB 自动无损分片直发（最多 6 片、约 1.1 MB） | 46KB 溢出分片保护 |
 | **宿主 Hooks** | 子进程内静默旁路（`AGY_TAVERN_ACP_CHILD=1`） | 100% 生效（核心链路） |
 | **工具护栏** | `.agents/hooks.json` 物理硬拦截 + 客户端侧拒签 | `PreToolUse` Hook 白名单（`run_command` 一律拒绝） |
 
 ---
 
-## 五、回退旧版安全模式分支
+## 五、切回安全模式或查阅早期版本
 
-如需从代码分支层面整体退回旧版安全模式实现：
+无需切换代码分支，直接按第一节在 `bridge-config.json` 中将 `engineMode` 设为 `"safe"`（或设置环境变量 `AGY_TAVERN_ENGINE_MODE=safe`）即可在当前版本内启用安全模式；`acp-sessions.json` 与 `acp-workspace/` 可直接删除，不影响酒馆存档与角色卡。
 
-```bash
-git checkout v1-safe-mode
-npm run build
-node scripts/install.mjs
-```
-
-> 退回后建议同步将 `bridge-config.json` 中的 `engineMode` 设为 `"safe"`；`acp-sessions.json` 与 `acp-workspace/` 可直接删除，不影响酒馆存档与角色卡。
+如需查阅引入 ACP 模式之前的早期历史版本，请直接前往 GitHub Releases 历史标签（如 `v0.0.1` / `v0.0.2`）。

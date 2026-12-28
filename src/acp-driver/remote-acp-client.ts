@@ -10,6 +10,8 @@
  */
 import crypto from 'node:crypto';
 import type { AcpAuthStatusResponse } from '../shared/protocol.js';
+import { lookup } from 'node:dns';
+import { isIP, type LookupFunction } from 'node:net';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -44,6 +46,12 @@ import {
   writeAcpSessionNodeBucketSync,
 } from './session-manager.js';
 import {
+  buildLegacyNodePromptProfileSnapshot,
+  doesSessionPromptBindingMatch,
+  normalizeNodePromptProfileSnapshot,
+  type NodePromptProfileSnapshot,
+} from '../shared/prompt-profile.js';
+import {
   ACP_AGENTS_DIR_NAME,
   ACP_MANAGED_SKILL_PREFIX,
   ACP_PROMPT_LIBRARY_DIR_NAME,
@@ -67,6 +75,8 @@ import {
   type RemoteEnsureSessionRequest,
   type RemoteEnsureSessionResponse,
   type RemoteNodeHealthResponse,
+  type RemoteNodePromptProfileResponse,
+  type RemoteNodePromptProfileUpdateRequest,
   type RemoteNodeUpdateCheckResponse,
   type RemoteNodeUpdateResponse,
   type RemoteNodeAgyUpgradeResponse,
@@ -83,6 +93,15 @@ import {
   type RemoteWorkspaceSyncRequest,
   type RemoteWorkspaceSyncResponse,
 } from '../shared/remote-node-protocol.js';
+
+export const MAX_REMOTE_JSON_BYTES = 32 * 1024 * 1024;
+export const MAX_REMOTE_ERROR_BYTES = 256 * 1024;
+export const MAX_REMOTE_SSE_FRAME_BYTES = 16 * 1024 * 1024;
+
+function oversizedResponse(limit: number): RemoteNodeProtocolError {
+  return new RemoteNodeProtocolError('Remote response exceeded ' + limit + ' bytes.',
+    'REMOTE_NODE_RESPONSE_TOO_LARGE', { details: { limit } });
+}
 
 export const DEFAULT_REMOTE_QUOTA_TIMEOUT_MS = 35_000;
 export const DEFAULT_REMOTE_MODELS_TIMEOUT_MS = 25_000;
@@ -147,7 +166,22 @@ export class RemoteNodeProtocolError extends AcpProtocolError {
   }
 }
 
+export type EmbeddedLocalTarget = () => Promise<{
+  endpoint: string;
+  secret: string;
+  /** Standalone listeners can be replaced independently of the host. */
+  revalidate?: boolean;
+  replacement?: RemoteAcpNodeClient;
+}>;
+
 export interface RemoteAcpNodeClientOptions {
+  lookup?: LookupFunction;
+  allowInsecurePublicHttp?: boolean;
+  maxJsonBytes?: number;
+  maxErrorBytes?: number;
+  maxSseFrameBytes?: number;
+  /** 单轮正文与思考合计的 UTF-8 字节上限。 */
+  maxTurnBytes?: number;
   nodeId: string;
   endpoint: string;
   secret: string;
@@ -162,6 +196,7 @@ export interface RemoteAcpNodeClientOptions {
   toolGuardrailMode?: NarrativeToolGuardrailMode;
   requestTimeoutMs?: number;
   promptTimeoutMs?: number;
+  abortGraceMs?: number;
   cancelRetryDelaysMs?: readonly number[];
   /** Fix 04: 解析指定对话生效的 `prompt-library/<scopeDir>` 目录名白名单，防止同步其它对话的私有工具提示词。 */
   resolvePromptLibraryScopes?: (chatKey?: string) => readonly string[];
@@ -179,6 +214,8 @@ export interface RemoteNodeConnectionTestResult {
 
 export interface RemoteAcpPromptStreamOptions extends AcpPromptStreamOptions {
   tailDispatchText?: string;
+  toolReadScopeDir?: string | null;
+  toolReadAllowManagedSkills?: boolean;
 }
 
 export interface RemoteWorkspaceSyncOutcome {
@@ -543,8 +580,10 @@ export function scanLocalManagedWorkspace(
 export class RemoteAcpNodeClient {
   readonly nodeId: string;
 
-  private readonly endpoint: string;
-  private readonly secret: string;
+  private endpoint: string;
+  private secret: string;
+  private readonly getEmbeddedLocalTarget?: EmbeddedLocalTarget;
+  private revalidateTarget = false;
   private readonly clientInstanceId: string;
   private readonly tlsCaPath?: string;
   private readonly tlsCaPem?: string;
@@ -558,7 +597,12 @@ export class RemoteAcpNodeClient {
   private customSystemPromptAppend: string;
   private toolGuardrailMode: NarrativeToolGuardrailMode;
   private readonly requestTimeoutMs: number;
+  private readonly abortGraceMs: number;
   private readonly promptTimeoutMs: number;
+  private readonly maxJsonBytes: number;
+  private readonly maxErrorBytes: number;
+  private readonly maxSseFrameBytes: number;
+  private readonly maxTurnBytes: number;
   private readonly cancelRetryDelaysMs: readonly number[];
   private readonly resolvePromptLibraryScopes?: (chatKey?: string) => readonly string[];
   private readonly logger: AcpLogger;
@@ -567,6 +611,7 @@ export class RemoteAcpNodeClient {
   private disposed = false;
   private handshakeVerified = false;
   private lastHealth: RemoteNodeHealthResponse | null = null;
+  private lastPromptProfile: NodePromptProfileSnapshot | null = null;
   private lastConfirmedManifestHash: string | null = null;
   private lastSyncedFileHashes = new Map<string, string>();
   private readonly sessions = new Map<string, AcpSessionRecord>();
@@ -574,11 +619,72 @@ export class RemoteAcpNodeClient {
   private readonly busyChats = new Set<string>();
   private cachedModels: AcpModelInfo[] = [];
   private readonly activeRequests = new Set<http.ClientRequest>();
+  private readonly queues = new Map<string, Promise<void>>();
+  private readonly checkedLookup: LookupFunction;
 
-  constructor(options: RemoteAcpNodeClientOptions) {
+  constructor(options: RemoteAcpNodeClientOptions | (
+    Omit<RemoteAcpNodeClientOptions, 'endpoint' | 'secret' | 'workspaceDir'> & {
+      getEmbeddedLocalTarget: EmbeddedLocalTarget;
+    }
+  )) {
     this.nodeId = String(options.nodeId ?? '').trim() || 'remote';
-    this.endpoint = String(options.endpoint ?? '').trim();
-    this.secret = String(options.secret ?? '');
+    // Host status and persisted sessions are synchronous. Bind only on the first HTTP request.
+    this.getEmbeddedLocalTarget = 'getEmbeddedLocalTarget' in options ? options.getEmbeddedLocalTarget : undefined;
+    this.endpoint = 'endpoint' in options ? String(options.endpoint ?? '').trim() : 'http://127.0.0.1';
+    // Public HTTP names already pass registry confirmation. A private alias
+    // must not silently acquire that privilege through DNS.
+    const confirmedPublicName = isPublicHttpEndpoint(this.endpoint) &&
+      !/\.local\.?$/i.test(new URL(this.endpoint).hostname);
+    const restrictHttp = /^http:/i.test(this.endpoint) &&
+      !(options.allowInsecurePublicHttp ?? confirmedPublicName);
+    const resolve: LookupFunction = options.lookup ?? lookup;
+    this.checkedLookup = (host, opts, callback) => {
+      resolve(host, { ...opts, all: true }, (error, addresses, family) => {
+        if (error) return callback(error, '');
+        const results =
+          typeof addresses === 'string'
+            ? [{ address: addresses, family: family || isIP(addresses) }]
+            : Array.isArray(addresses)
+              ? addresses
+              : [];
+        if (results.length === 0) {
+          return callback(
+            new RemoteNodeProtocolError(
+              'DNS lookup returned no valid IP address.',
+              'REMOTE_NODE_UNREACHABLE',
+            ),
+            '',
+          );
+        }
+        for (const entry of results) {
+          const address = typeof entry?.address === 'string' ? entry.address : '';
+          const ip = isIP(address);
+          const sec = classifyEndpointSecurity('http://' + (ip === 6 ? '[' + address + ']' : address));
+          if (!ip || !sec.ok || (restrictHttp && sec.category === 'public_http')) {
+            return callback(new RemoteNodeProtocolError(
+              !ip || !sec.ok ? 'DNS address blocked for SSRF protection.' :
+                'DNS resolved to an unapproved public HTTP address.',
+              'REMOTE_NODE_UNREACHABLE',
+            ), '');
+          }
+        }
+        const wantsAll = typeof opts === 'object' && opts !== null && opts.all === true;
+        if (wantsAll) {
+          const normalized = results.map((entry) => ({
+            address: entry.address,
+            family: entry.family || isIP(entry.address),
+          }));
+          (callback as unknown as (err: NodeJS.ErrnoException | null, addresses: typeof normalized) => void)(
+            null,
+            normalized,
+          );
+          return;
+        }
+        const first = results[0]!;
+        callback(null, first.address, first.family || isIP(first.address));
+      });
+    };
+    this.secret = 'secret' in options ? String(options.secret ?? '') : '';
     this.clientInstanceId =
       normalizeClientInstanceId(options.clientInstanceId) || 'client-00000000';
     if (typeof options.tlsCaPath === 'string' && options.tlsCaPath.trim().length > 0) {
@@ -587,7 +693,7 @@ export class RemoteAcpNodeClient {
     if (typeof options.tlsCaPem === 'string' && options.tlsCaPem.trim().length > 0) {
       this.tlsCaPem = options.tlsCaPem.trim();
     }
-    if (typeof options.workspaceDir === 'string' && options.workspaceDir.trim().length > 0) {
+    if (!this.getEmbeddedLocalTarget && 'workspaceDir' in options && typeof options.workspaceDir === 'string' && options.workspaceDir.trim().length > 0) {
       this.workspaceDir = options.workspaceDir.trim();
     }
     this.sessionsFile =
@@ -606,12 +712,36 @@ export class RemoteAcpNodeClient {
       options.requestTimeoutMs > 0
         ? Math.trunc(options.requestTimeoutMs)
         : DEFAULT_REMOTE_REQUEST_TIMEOUT_MS;
+    this.abortGraceMs = typeof options.abortGraceMs === 'number' && Number.isFinite(options.abortGraceMs)
+      ? Math.max(0, Math.trunc(options.abortGraceMs)) : 2500;
     this.promptTimeoutMs =
       typeof options.promptTimeoutMs === 'number' &&
       Number.isFinite(options.promptTimeoutMs) &&
       options.promptTimeoutMs > 0
         ? Math.trunc(options.promptTimeoutMs)
         : DEFAULT_REMOTE_PROMPT_TIMEOUT_MS;
+    this.maxJsonBytes =
+      typeof options.maxJsonBytes === 'number' &&
+      Number.isFinite(options.maxJsonBytes) &&
+      options.maxJsonBytes > 0
+        ? Math.trunc(options.maxJsonBytes)
+        : MAX_REMOTE_JSON_BYTES;
+    this.maxErrorBytes =
+      typeof options.maxErrorBytes === 'number' &&
+      Number.isFinite(options.maxErrorBytes) &&
+      options.maxErrorBytes > 0
+        ? Math.trunc(options.maxErrorBytes)
+        : MAX_REMOTE_ERROR_BYTES;
+    this.maxSseFrameBytes =
+      typeof options.maxSseFrameBytes === 'number' &&
+      Number.isFinite(options.maxSseFrameBytes) &&
+      options.maxSseFrameBytes > 0
+        ? Math.trunc(options.maxSseFrameBytes)
+        : MAX_REMOTE_SSE_FRAME_BYTES;
+    this.maxTurnBytes = typeof options.maxTurnBytes === 'number' &&
+      Number.isFinite(options.maxTurnBytes) && options.maxTurnBytes >= 1
+      ? Math.trunc(options.maxTurnBytes)
+      : 64 * 1024 * 1024;
     this.cancelRetryDelaysMs =
       Array.isArray(options.cancelRetryDelaysMs) && options.cancelRetryDelaysMs.length > 0
         ? options.cancelRetryDelaysMs.map((ms) => Math.max(0, Math.trunc(ms)))
@@ -698,13 +828,26 @@ export class RemoteAcpNodeClient {
     };
   }
 
-  private requestJson<T>(
+  private async requestJson<T>(
     method: 'GET' | 'POST',
     routePath: string,
     body?: unknown,
     timeoutMs = this.requestTimeoutMs,
   ): Promise<T> {
     this.assertUsable();
+    if (this.getEmbeddedLocalTarget && (!this.secret || this.revalidateTarget)) {
+      const { endpoint, secret, replacement, revalidate } = await this.getEmbeddedLocalTarget();
+      // Discovery may have retired this client before any bytes were sent.
+      if (replacement) return replacement.requestJson<T>(method, routePath, body, timeoutMs);
+      this.assertUsable();
+      const url = new URL(endpoint);
+      if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || !secret) {
+        throw new Error('Invalid internal listener');
+      }
+      this.revalidateTarget = revalidate === true;
+      this.endpoint = url.origin;
+      this.secret = secret;
+    }
     const targetUrl = this.resolveValidatedTargetUrl(routePath);
     const ca = this.loadCustomCaIfNeeded(targetUrl);
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
@@ -736,6 +879,7 @@ export class RemoteAcpNodeClient {
             {
               method,
               headers,
+              lookup: this.checkedLookup, agent: false,
               rejectUnauthorized: true,
               ...(ca ? { ca } : {}),
             },
@@ -746,14 +890,23 @@ export class RemoteAcpNodeClient {
             {
               method,
               headers,
+              lookup: this.checkedLookup, agent: false,
             },
             onResponse,
           );
 
-      this.activeRequests.add(req);
       const cleanupReq = (): void => {
         this.activeRequests.delete(req);
       };
+      req.on('error', (err) => {
+        cleanupReq();
+        const mapped = mapNetworkError(err);
+        if (mapped.code === 'REMOTE_NODE_VERSION_MISMATCH') {
+          this.handshakeVerified = false;
+        }
+        done(mapped);
+      });
+      this.activeRequests.add(req);
 
       // Socket idle timeouts alone do not bound DNS, TCP connect or trickle responses.
       const deadline = setTimeout(() => {
@@ -765,15 +918,8 @@ export class RemoteAcpNodeClient {
       }, timeoutMs);
       req.once('close', () => clearTimeout(deadline));
 
-      req.on('error', (err) => {
-        cleanupReq();
-        const mapped = mapNetworkError(err);
-        if (mapped.code === 'REMOTE_NODE_VERSION_MISMATCH') {
-          this.handshakeVerified = false;
-        }
-        done(mapped);
-      });
-
+      const maxJsonBytes = this.maxJsonBytes;
+      const maxErrorBytes = this.maxErrorBytes;
       function onResponse(res: http.IncomingMessage): void {
         const statusCode = res.statusCode ?? 0;
         if (REDIRECT_STATUS_CODES.has(statusCode)) {
@@ -790,7 +936,18 @@ export class RemoteAcpNodeClient {
         }
 
         const chunks: Buffer[] = [];
+        let bytes = 0;
+        const maxBytes = statusCode >= 200 && statusCode < 300 ? maxJsonBytes : maxErrorBytes;
         res.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          bytes += Buffer.byteLength(chunk);
+          if (bytes > maxBytes) {
+            cleanupReq();
+            done(oversizedResponse(maxBytes));
+            res.destroy();
+            req.destroy();
+            return;
+          }
           chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
         });
         res.on('error', (err) => {
@@ -859,6 +1016,7 @@ export class RemoteAcpNodeClient {
     this.handshakeVerified = true;
     this.connected = true;
     this.lastHealth = health;
+    this.capturePromptProfileFromHealth(health);
     // Fix 07: If remote disk manifest hash drifted (e.g. remote workspace was wiped), invalidate local cache immediately.
     if (
       typeof health?.workspaceManifestHash === 'string' &&
@@ -874,6 +1032,15 @@ export class RemoteAcpNodeClient {
   /**
    * 非抛错连通性测试（供控制台「测试连接」按钮使用）。
    */
+  preparePairingReset() {
+    return this.requestJson<{ ok: boolean; operationId: string; nextSecret: string }>(
+      'POST', '/node/v1/pairing/reset/prepare', {}, 8000);
+  }
+
+  commitPairingReset(operationId: string) {
+    return this.requestJson<{ ok: boolean }>('POST', '/node/v1/pairing/reset/commit', { operationId }, 8000);
+  }
+
   async testConnection(): Promise<RemoteNodeConnectionTestResult> {
     const startedAt = Date.now();
     try {
@@ -958,6 +1125,10 @@ export class RemoteAcpNodeClient {
     return this.requestUpdateJson('/node/v1/restart', options?.timeoutMs ?? 15_000);
   }
 
+  reconnectAuth(): Promise<AcpAuthStatusResponse> {
+    return this.requestJson('POST', '/node/v1/auth/reconnect', {}, 45_000);
+  }
+
   getAuthStatus(): Promise<AcpAuthStatusResponse> {
     return this.requestJson('GET', '/node/v1/auth/status', undefined, 8_000);
   }
@@ -992,6 +1163,92 @@ export class RemoteAcpNodeClient {
 
   refreshAccount(): Promise<AcpAuthStatusResponse> {
     return this.requestJson('POST', '/node/v1/auth/refresh-account', {});
+  }
+
+  private setCachedPromptProfileMonotonic(
+    next: NodePromptProfileSnapshot,
+    allowReset = false,
+  ): void {
+    const stamped: NodePromptProfileSnapshot = { ...next, nodeId: this.nodeId };
+    if (
+      !allowReset &&
+      this.lastPromptProfile &&
+      this.lastPromptProfile.supported &&
+      stamped.supported &&
+      this.lastPromptProfile.nodeId === stamped.nodeId &&
+      stamped.revision < this.lastPromptProfile.revision
+    ) {
+      return;
+    }
+    this.lastPromptProfile = stamped;
+  }
+
+  private capturePromptProfileFromHealth(health: RemoteNodeHealthResponse | null): void {
+    if (!health) return;
+    const version = Number(health.capabilities?.promptProfileVersion ?? 0);
+    if (version >= 1) {
+      const normalized = normalizeNodePromptProfileSnapshot(health.promptProfile);
+      if (normalized) {
+        this.setCachedPromptProfileMonotonic(normalized);
+        return;
+      }
+    }
+    this.lastPromptProfile = buildLegacyNodePromptProfileSnapshot(this.nodeId);
+  }
+
+  getCachedPromptProfile(): NodePromptProfileSnapshot | null {
+    return this.lastPromptProfile ? { ...this.lastPromptProfile } : null;
+  }
+
+  async getPromptProfile(): Promise<NodePromptProfileSnapshot> {
+    this.assertUsable();
+    try {
+      const resp = await this.requestJson<RemoteNodePromptProfileResponse>(
+        'GET',
+        '/node/v1/prompt-profile',
+        undefined,
+        this.requestTimeoutMs,
+      );
+      const normalized = normalizeNodePromptProfileSnapshot(resp?.promptProfile);
+      if (normalized) {
+        this.setCachedPromptProfileMonotonic(normalized);
+        return this.getCachedPromptProfile()!;
+      }
+    } catch (error) {
+      if (
+        error instanceof RemoteNodeProtocolError &&
+        (error.statusCode === 404 || error.code === 'REMOTE_NODE_NOT_FOUND')
+      ) {
+        this.lastPromptProfile = buildLegacyNodePromptProfileSnapshot(this.nodeId);
+        return this.getCachedPromptProfile()!;
+      }
+      throw error;
+    }
+    this.lastPromptProfile = buildLegacyNodePromptProfileSnapshot(this.nodeId);
+    return this.getCachedPromptProfile()!;
+  }
+
+  async updatePromptProfile(
+    patch: RemoteNodePromptProfileUpdateRequest,
+  ): Promise<RemoteNodePromptProfileResponse> {
+    this.assertUsable();
+    const resp = await this.requestJson<RemoteNodePromptProfileResponse>(
+      'POST',
+      '/node/v1/prompt-profile',
+      patch,
+      Math.max(this.requestTimeoutMs, 20_000),
+    );
+    const normalized = normalizeNodePromptProfileSnapshot(resp?.promptProfile);
+    if (normalized) {
+      this.setCachedPromptProfileMonotonic(normalized);
+    }
+    if (resp?.processRestarted || resp?.sessionResetRequired) {
+      this.loadedSessions.clear();
+    }
+    return {
+      ...resp,
+      promptProfile: this.getCachedPromptProfile() ?? resp.promptProfile,
+    };
   }
 
   /** 清空客户端侧账号关联缓存（登出 / 换号时调用），使在途模型请求失效。 */
@@ -1123,10 +1380,47 @@ export class RemoteAcpNodeClient {
     };
   }
 
+  private async runExclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(key);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    this.queues.set(key, pending);
+    try {
+      if (previous) await previous;
+      this.assertUsable();
+      return await fn();
+    } finally {
+      release();
+      if (this.queues.get(key) === pending) this.queues.delete(key);
+    }
+  }
+
   async ensureSession(
     chatKey: string,
     requestedModel?: string,
-    options?: AcpEnsureSessionOptions & { forceNew?: boolean },
+    options?: AcpEnsureSessionOptions & {
+      forceNew?: boolean;
+      toolReadScopeDir?: string | null;
+      toolReadAllowManagedSkills?: boolean;
+    },
+  ): Promise<AcpEnsureSessionResult> {
+    this.assertUsable();
+    const key = normalizeAcpChatKey(chatKey);
+    if (!key) {
+      throw new RemoteNodeProtocolError('ensureSession requires valid chatKey', 'ACP_BAD_ARGUMENT');
+    }
+    return this.runExclusive(key, () =>
+      this.ensureSessionLocked(key, requestedModel, options));
+  }
+
+  private async ensureSessionLocked(
+    chatKey: string,
+    requestedModel?: string,
+    options?: AcpEnsureSessionOptions & {
+      forceNew?: boolean;
+      toolReadScopeDir?: string | null;
+      toolReadAllowManagedSkills?: boolean;
+    },
   ): Promise<AcpEnsureSessionResult> {
     this.assertUsable();
     const key = normalizeAcpChatKey(chatKey);
@@ -1140,20 +1434,45 @@ export class RemoteAcpNodeClient {
     const syncOutcome = await this.syncWorkspace(false, { chatKey: key });
 
     const existing = this.sessions.get(key);
+    const cachedEffectiveTier =
+      this.lastPromptProfile?.supported === true ? this.lastPromptProfile.effectiveTier : null;
+    const bindingMismatch = Boolean(
+      existing &&
+      cachedEffectiveTier &&
+      !doesSessionPromptBindingMatch(existing.promptBinding, cachedEffectiveTier, toolGuardrailMode),
+    );
+    if (options?.expectedSessionId && bindingMismatch) {
+      throw new RemoteNodeProtocolError(
+        '节点提示词档位或工具模式已变更，当前会话已失效，请重新发送以新建会话。',
+        'REMOTE_NODE_PROFILE_CHANGED',
+      );
+    }
+    let forceNewNow = options?.forceNew === true || (!options?.expectedSessionId && bindingMismatch);
+    const deriveExpected = (forceNewFlag: boolean): string | undefined =>
+      options?.expectedSessionId ||
+      (this.nodeId === 'local' && !forceNewFlag ? existing?.sessionId : undefined);
+    let expectedSessionId = deriveExpected(forceNewNow);
     const normalizedReqModel = normalizeAcpModelId(requestedModel);
     const desiredModel =
       options?.switchModel === false
         ? existing?.modelId || normalizedReqModel || this.selectedModel
         : normalizedReqModel || existing?.modelId || this.selectedModel;
 
-    const sendEnsure = async (forceNewFlag: boolean): Promise<RemoteEnsureSessionResponse> => {
+    const sendEnsure = async (
+      forceNewFlag: boolean,
+      expId: string | undefined,
+    ): Promise<RemoteEnsureSessionResponse> => {
       const reqBody: RemoteEnsureSessionRequest = {
         chatKey: key,
-        ...(options?.expectedSessionId ? { expectedSessionId: options.expectedSessionId } : {}),
+        ...(expId ? { expectedSessionId: expId } : {}),
         ...(existing?.sessionId && !forceNewFlag ? { sessionId: existing.sessionId } : {}),
         ...(desiredModel ? { modelId: desiredModel } : {}),
         ...(systemPromptAppend || options?.systemPromptAppend !== undefined ? { systemPromptAppend } : {}),
         toolGuardrailMode,
+        ...(options?.toolReadScopeDir !== undefined ? { toolReadScopeDir: options.toolReadScopeDir } : {}),
+        ...(options?.toolReadAllowManagedSkills !== undefined
+          ? { toolReadAllowManagedSkills: options.toolReadAllowManagedSkills }
+          : {}),
         ...(forceNewFlag ? { forceNew: true } : {}),
       };
       return this.requestJson<RemoteEnsureSessionResponse>(
@@ -1163,7 +1482,24 @@ export class RemoteAcpNodeClient {
       );
     };
 
-    let resp = await sendEnsure(options?.forceNew === true);
+    let resp: RemoteEnsureSessionResponse;
+    try {
+      resp = await sendEnsure(forceNewNow, expectedSessionId);
+    } catch (error) {
+      // 若另一客户端刚刚切换了节点档位导致本地缓存滞后且本次未显式锁 expectedSessionId，则刷新并自动重建一次。
+      if (
+        !options?.expectedSessionId &&
+        !forceNewNow &&
+        error instanceof RemoteNodeProtocolError &&
+        error.code === 'REMOTE_NODE_PROFILE_CHANGED'
+      ) {
+        forceNewNow = true;
+        expectedSessionId = undefined;
+        resp = await sendEnsure(true, undefined);
+      } else {
+        throw error;
+      }
+    }
 
     // Fix 07: Detect remote workspace wipe/drift even when local files had 0 changes!
     if (
@@ -1175,14 +1511,21 @@ export class RemoteAcpNodeClient {
       this.lastConfirmedManifestHash = null;
       this.lastSyncedFileHashes.clear();
       await this.syncWorkspace(true, { chatKey: key });
-      if (resp.recreated && !options?.expectedSessionId) {
-        resp = await sendEnsure(true);
+      if (resp.recreated && !expectedSessionId) {
+        resp = await sendEnsure(true, undefined);
+      }
+    }
+
+    if (resp.promptProfile) {
+      const normalizedProfile = normalizeNodePromptProfileSnapshot(resp.promptProfile);
+      if (normalizedProfile) {
+        this.setCachedPromptProfileMonotonic(normalizedProfile);
       }
     }
 
     const sessionId = normalizeAcpSessionId(resp.sessionId);
     // Older nodes may ignore expectedSessionId. Reject before replacing the bucket.
-    if (options?.expectedSessionId && (resp.recreated || sessionId !== options.expectedSessionId)) {
+    if (expectedSessionId && (resp.recreated || sessionId !== expectedSessionId)) {
       throw new RemoteNodeProtocolError('远端会话恢复失败，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
     }
     if (!sessionId) {
@@ -1200,6 +1543,7 @@ export class RemoteAcpNodeClient {
           modelId: effectiveModel,
           title: options?.title?.trim() || existing.title || key,
           updatedAt: now,
+          ...(resp.promptBinding ? { promptBinding: resp.promptBinding } : {}),
         }
       : {
           sessionId,
@@ -1209,6 +1553,7 @@ export class RemoteAcpNodeClient {
           updatedAt: now,
           lastUsage: null,
           lastContextUsage: null,
+          ...(resp.promptBinding ? { promptBinding: resp.promptBinding } : {}),
         };
     this.sessions.set(key, record);
     this.loadedSessions.add(key);
@@ -1220,6 +1565,9 @@ export class RemoteAcpNodeClient {
       modelId: effectiveModel,
       resumed: resp.resumed === true,
       recreated: resp.recreated === true,
+      ...(resp.effectivePromptProfile ? { effectivePromptProfile: resp.effectivePromptProfile } : {}),
+      ...(resp.promptProfile ? { promptProfileRevision: resp.promptProfile.revision } : {}),
+      ...(resp.promptBinding ? { promptBinding: resp.promptBinding } : {}),
     };
   }
 
@@ -1281,13 +1629,33 @@ export class RemoteAcpNodeClient {
       throw new RemoteNodeProtocolError('promptStream requires non-empty text', 'ACP_BAD_ARGUMENT');
     }
 
-    const ensured = await this.ensureSession(key, options.modelId, {
+    if (options.abortSignal?.aborted) return this.cancelledPrompt(key);
+    return this.runExclusive(key, () => this.promptLocked(key, promptText, options));
+  }
+
+  private cancelledPrompt(key: string, ensured?: AcpEnsureSessionResult): AcpPromptResult {
+    return {
+      text: '', thought: '', cancelled: true, stopReason: 'cancelled', notSent: true,
+      sessionId: ensured?.sessionId ?? this.sessions.get(key)?.sessionId ?? '',
+      modelId: ensured?.modelId ?? this.sessions.get(key)?.modelId ?? this.selectedModel,
+      recreated: ensured?.recreated ?? false,
+    };
+  }
+
+  private async promptLocked(key: string, promptText: string, options: RemoteAcpPromptStreamOptions): Promise<AcpPromptResult> {
+    if (options.abortSignal?.aborted) return this.cancelledPrompt(key);
+    const ensured = await this.ensureSessionLocked(key, options.modelId, {
       toolGuardrailMode: options.toolGuardrailMode,
       systemPromptAppend: options.systemPromptAppend,
       expectedSessionId: options.expectedSessionId,
       switchModel: options.switchModel,
       title: options.title,
+      forceNew: options.forceNew,
+      toolReadScopeDir: options.toolReadScopeDir,
+      toolReadAllowManagedSkills: options.toolReadAllowManagedSkills,
     });
+
+    if (options.abortSignal?.aborted) return this.cancelledPrompt(key, ensured);
 
     const tailDispatchText =
       typeof options.tailDispatchText === 'string' && options.tailDispatchText.trim().length > 0
@@ -1302,6 +1670,11 @@ export class RemoteAcpNodeClient {
       text: promptText,
       modelId: ensured.modelId,
       ...(tailDispatchText ? { tailDispatchText } : {}),
+      ...(options.toolGuardrailMode !== undefined ? { toolGuardrailMode: options.toolGuardrailMode } : {}),
+      ...(options.toolReadScopeDir !== undefined ? { toolReadScopeDir: options.toolReadScopeDir } : {}),
+      ...(options.toolReadAllowManagedSkills !== undefined
+        ? { toolReadAllowManagedSkills: options.toolReadAllowManagedSkills }
+        : {}),
     };
 
     this.busyChats.add(key);
@@ -1321,7 +1694,12 @@ export class RemoteAcpNodeClient {
         let accumulatedThought = '';
         let streamedContextUsage: AcpContextUsage | null = null;
         let abortTriggered = false;
+        let abortTimer: NodeJS.Timeout | undefined;
+        let streamedTurnUsage: AcpUsageStats | undefined;
         let sseBuffer = '';
+        let frameBytes = 0;
+        let turnBytes = 0;
+        let response: http.IncomingMessage | undefined;
 
         const finishResolve = (resVal: AcpPromptResult): void => {
           if (settled) return;
@@ -1332,6 +1710,7 @@ export class RemoteAcpNodeClient {
 
         const finishReject = (err: unknown): void => {
           if (settled) return;
+          if (abortTriggered) return finishCancelled();
           settled = true;
           cleanupListeners();
           reject(err);
@@ -1344,6 +1723,7 @@ export class RemoteAcpNodeClient {
               {
                 method: 'POST',
                 headers,
+                lookup: this.checkedLookup, agent: false,
                 rejectUnauthorized: true,
                 ...(ca ? { ca } : {}),
               },
@@ -1354,32 +1734,41 @@ export class RemoteAcpNodeClient {
               {
                 method: 'POST',
                 headers,
+                lookup: this.checkedLookup, agent: false,
               },
               onResponse,
             );
 
+        req.on('error', (err) => {
+          finishReject(mapNetworkError(err));
+        });
         this.activeRequests.add(req);
 
+        const finishCancelled = (): void => finishResolve({
+          text: accumulatedText,
+          thought: accumulatedThought,
+          stopReason: 'cancelled',
+          sessionId: ensured.sessionId,
+          modelId: ensured.modelId,
+          recreated: ensured.recreated,
+          cancelled: true,
+          ...(streamedTurnUsage ? { usage: streamedTurnUsage } : {}),
+          ...(streamedContextUsage ? { contextUsage: streamedContextUsage } : {}),
+        });
+
         const onAbort = (): void => {
-          if (abortTriggered) return;
+          if (abortTriggered || settled) return;
           abortTriggered = true;
-          req.destroy();
-          void this.cancelTurnWithRetry(turnId).finally(() => {
-            finishResolve({
-              text: accumulatedText,
-              thought: accumulatedThought,
-              stopReason: 'cancelled',
-              sessionId: ensured.sessionId,
-              modelId: ensured.modelId,
-              recreated: ensured.recreated,
-              cancelled: true,
-              ...(streamedContextUsage ? { contextUsage: streamedContextUsage } : {}),
-            });
-          });
+          // 停止输出，保留 SSE 接收上游结算，取消请求独立重试。
+          abortTimer = setTimeout(finishCancelled, this.abortGraceMs);
+          void this.cancelTurnWithRetry(turnId).catch(() => false);
         };
 
         const cleanupListeners = (): void => {
+          clearTimeout(abortTimer);
           this.activeRequests.delete(req);
+          if (response && !response.destroyed) response.destroy();
+          if (!req.destroyed) req.destroy();
           if (options.abortSignal) {
             try {
               options.abortSignal.removeEventListener('abort', onAbort);
@@ -1391,7 +1780,9 @@ export class RemoteAcpNodeClient {
 
         if (options.abortSignal) {
           if (options.abortSignal.aborted) {
-            onAbort();
+            abortTriggered = true;
+            req.destroy();
+            finishResolve(this.cancelledPrompt(key, ensured));
             return;
           }
           options.abortSignal.addEventListener('abort', onAbort, { once: true });
@@ -1406,12 +1797,15 @@ export class RemoteAcpNodeClient {
           );
         });
 
-        req.on('error', (err) => {
-          if (abortTriggered) return;
-          finishReject(mapNetworkError(err));
-        });
-
         const handleSseEvent = (ev: RemoteTurnSseEvent): void => {
+          if (abortTriggered && (ev.type === 'thought' || ev.type === 'content')) return;
+          if ((ev.type === 'thought' || ev.type === 'content') && typeof ev.text === 'string') {
+            turnBytes += Buffer.byteLength(ev.text);
+            if (turnBytes > this.maxTurnBytes) {
+              finishReject(oversizedResponse(this.maxTurnBytes));
+              return;
+            }
+          }
           if (ev.type === 'thought') {
             if (typeof ev.text === 'string' && ev.text.length > 0) {
               accumulatedThought += ev.text;
@@ -1437,6 +1831,7 @@ export class RemoteAcpNodeClient {
           }
 
           if (ev.type === 'usage') {
+            streamedTurnUsage = normalizeAcpUsageStats(ev.turnUsage) ?? streamedTurnUsage;
             const normalized = normalizeAcpContextUsage(ev.contextUsage);
             if (normalized) {
               streamedContextUsage = normalized;
@@ -1466,15 +1861,15 @@ export class RemoteAcpNodeClient {
           }
 
           if (ev.type === 'done') {
-            const usage = normalizeAcpUsageStats(ev.usage);
+            const usage = normalizeAcpUsageStats(ev.usage) ?? streamedTurnUsage;
             const finalContextUsage =
               normalizeAcpContextUsage(ev.contextUsage) ?? streamedContextUsage ?? undefined;
-            const cancelled = ev.cancelled === true || ev.stopReason === 'cancelled';
+            const cancelled = abortTriggered || ev.cancelled === true || ev.stopReason === 'cancelled';
 
             const record = this.sessions.get(key);
             if (record) {
               record.updatedAt = Date.now();
-              if (usage && !cancelled) record.lastUsage = usage;
+              if (usage && !cancelled && !options.intermediateChunk) record.lastUsage = usage;
               if (finalContextUsage) record.lastContextUsage = finalContextUsage;
               this.persistSessions();
             }
@@ -1482,7 +1877,7 @@ export class RemoteAcpNodeClient {
             finishResolve({
               text: accumulatedText,
               thought: accumulatedThought,
-              stopReason: ev.stopReason || 'end_turn',
+              stopReason: cancelled ? 'cancelled' : ev.stopReason || 'end_turn',
               sessionId: normalizeAcpSessionId(ev.sessionId) || ensured.sessionId,
               modelId: normalizeAcpModelId(ev.modelId) || ensured.modelId,
               recreated: ensured.recreated,
@@ -1521,7 +1916,11 @@ export class RemoteAcpNodeClient {
           }
         };
 
+        const maxErrorBytes = this.maxErrorBytes;
+        const maxSseFrameBytes = this.maxSseFrameBytes;
         function onResponse(res: http.IncomingMessage): void {
+          if (settled) { res.destroy(); return; }
+          response = res;
           const statusCode = res.statusCode ?? 0;
           if (REDIRECT_STATUS_CODES.has(statusCode)) {
             res.resume();
@@ -1537,7 +1936,14 @@ export class RemoteAcpNodeClient {
 
           if (statusCode < 200 || statusCode >= 300) {
             const errChunks: Buffer[] = [];
+            let bytes = 0;
             res.on('data', (chunk: Buffer | string) => {
+              if (settled) return;
+              bytes += Buffer.byteLength(chunk);
+              if (bytes > maxErrorBytes) {
+                finishReject(oversizedResponse(maxErrorBytes));
+                return;
+              }
               errChunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk);
             });
             res.on('end', () => {
@@ -1545,7 +1951,7 @@ export class RemoteAcpNodeClient {
               finishReject(mapHttpError(statusCode, raw));
             });
             res.on('error', (err) => {
-              if (!abortTriggered) finishReject(mapNetworkError(err));
+              finishReject(mapNetworkError(err));
             });
             return;
           }
@@ -1553,20 +1959,35 @@ export class RemoteAcpNodeClient {
           res.setEncoding('utf8');
           res.on('data', (chunk: string) => {
             if (settled) return;
+            // Scan only new data plus a potentially split CRLF separator.
+            const separator = /\r?\n\r?\n/g;
+            separator.lastIndex = Math.max(0, sseBuffer.length - 3);
             sseBuffer += chunk;
-            let sepIdx = sseBuffer.search(/\r?\n\r?\n/);
-            while (sepIdx >= 0 && !settled) {
-              const frame = sseBuffer.slice(0, sepIdx);
-              const match = /\r?\n\r?\n/.exec(sseBuffer.slice(sepIdx));
-              const sepLen = match ? match[0].length : 2;
-              sseBuffer = sseBuffer.slice(sepIdx + sepLen);
+            frameBytes += Buffer.byteLength(chunk);
+            let match: RegExpExecArray | null;
+            while (!settled && (match = separator.exec(sseBuffer))) {
+              const frame = sseBuffer.slice(0, match.index);
+              if (Buffer.byteLength(frame) > maxSseFrameBytes) {
+                sseBuffer = '';
+                finishReject(oversizedResponse(maxSseFrameBytes));
+                return;
+              }
+              sseBuffer = sseBuffer.slice(separator.lastIndex);
+              separator.lastIndex = 0;
+              frameBytes = Buffer.byteLength(sseBuffer);
               processSseFrame(frame);
-              sepIdx = sseBuffer.search(/\r?\n\r?\n/);
+            }
+            if (!settled && frameBytes > maxSseFrameBytes) {
+              const tail = /\r?\n\r?$|\r$/.exec(sseBuffer.slice(-3))?.[0] ?? '';
+              if (frameBytes - tail.length > maxSseFrameBytes) {
+                sseBuffer = '';
+                finishReject(oversizedResponse(maxSseFrameBytes));
+              }
             }
           });
 
           res.on('error', (err) => {
-            if (abortTriggered || settled) return;
+            if (settled) return;
             finishReject(
               new RemoteNodeProtocolError(
                 'Remote node SSE stream interrupted.',
@@ -1579,23 +2000,15 @@ export class RemoteAcpNodeClient {
           res.on('end', () => {
             if (settled) return;
             if (sseBuffer.trim().length > 0) {
+              if (frameBytes > maxSseFrameBytes) {
+                finishReject(oversizedResponse(maxSseFrameBytes));
+                return;
+              }
               processSseFrame(sseBuffer);
               sseBuffer = '';
             }
             if (settled) return;
-            if (abortTriggered) {
-              finishResolve({
-                text: accumulatedText,
-                thought: accumulatedThought,
-                stopReason: 'cancelled',
-                sessionId: ensured.sessionId,
-                modelId: ensured.modelId,
-                recreated: ensured.recreated,
-                cancelled: true,
-                ...(streamedContextUsage ? { contextUsage: streamedContextUsage } : {}),
-              });
-              return;
-            }
+            if (abortTriggered) return finishCancelled();
             finishReject(
               new RemoteNodeProtocolError(
                 'Remote node SSE stream ended unexpectedly before done event.',
@@ -1605,7 +2018,8 @@ export class RemoteAcpNodeClient {
           });
 
           res.on('close', () => {
-            if (settled || abortTriggered) return;
+            if (settled) return;
+            if (abortTriggered) return finishCancelled();
             if (!res.complete) {
               finishReject(
                 new RemoteNodeProtocolError(
@@ -1660,10 +2074,10 @@ export class RemoteAcpNodeClient {
     }
   }
 
-  async refreshOfficialQuota(): Promise<RemoteNodeQuotaRefreshResponse> {
+  async refreshOfficialQuota(options?: { bypassCooldown?: boolean; minIntervalMs?: number }): Promise<RemoteNodeQuotaRefreshResponse> {
     this.assertUsable();
     await this.ensureHandshake();
-    return this.requestJson<RemoteNodeQuotaRefreshResponse>('POST', '/node/v1/quota/refresh', {}, DEFAULT_REMOTE_QUOTA_TIMEOUT_MS);
+    return this.requestJson<RemoteNodeQuotaRefreshResponse>('POST', '/node/v1/quota/refresh', options ?? {}, DEFAULT_REMOTE_QUOTA_TIMEOUT_MS);
   }
 
   async reconnect(): Promise<boolean> {
@@ -1693,13 +2107,22 @@ export class RemoteAcpNodeClient {
     this.assertUsable();
     const key = normalizeAcpChatKey(chatKey);
     if (!key) return;
-    this.sessions.delete(key);
-    this.loadedSessions.delete(key);
-    const normalized = normalizeAcpModelId(requestedModel);
-    if (normalized) {
-      this.selectedModel = normalized;
-    }
-    this.persistSessions();
+    await this.runExclusive(key, async () => {
+      const sessionId = this.sessions.get(key)?.sessionId;
+      this.sessions.delete(key);
+      this.loadedSessions.delete(key);
+      const normalized = normalizeAcpModelId(requestedModel);
+      if (normalized) this.selectedModel = normalized;
+      this.persistSessions();
+      if (sessionId) {
+        try {
+          await this.requestJson('POST', '/node/v1/sessions/close', { sessionId, chatKey: key },
+            Math.min(this.requestTimeoutMs, 3000));
+        } catch {
+          // Older or offline nodes cannot close. Never restore the discarded mapping.
+        }
+      }
+    });
   }
 
   setGlobalModel(modelId: string): string {

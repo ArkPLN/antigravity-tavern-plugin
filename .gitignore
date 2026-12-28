@@ -36,7 +36,14 @@ docs/phase0-findings.md
 # Installer-generated launchers
 /启动酒馆.bat
 /启动酒馆-浏览器模式.bat
+/启动本机节点.bat
+/停止本机节点.bat
 /启动远端节点.bat
 /停止远端节点.bat
+/查看AGY配对串.bat
+/启动TauriTavern(含AGY).bat
 /start-tavern.sh
+/start-tauritavern.sh
+/show-agy-pair.sh
+/.agy-preserve-tt
 /.agy-node-data-path

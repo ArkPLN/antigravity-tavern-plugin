@@ -1,4 +1,5 @@
 import { estimatePromptTextTokens } from '../shared/token-estimator.js';
+import { isTransientResumeError } from '../acp-driver/session-manager.js';
 import {
   ACP_AUTH_MESSAGES,
   AcpAuthManager,
@@ -13,6 +14,7 @@ import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import {
+  ACP_NARRATIVE_AGENT_NAME,
   HEADLESS_CLI_APP_DATA_DIR,
   LEGACY_ACP_GEMINI_DIR,
   hasAgyAuthFile,
@@ -26,6 +28,9 @@ import {
   getWorkspaceNarrativeAgentPath,
   syncWorkspaceNarrativeAgent,
   withNarrativeAgentLock,
+  writeToolReadGrant,
+  cleanupStaleToolReadGrants,
+  resolvePromptLibraryScopeDirName,
   normalizeAcpChatKey,
   normalizeAcpModelId,
   normalizeAcpSessionId,
@@ -33,6 +38,23 @@ import {
   resolveAcpGeminiRootDir,
   resolveDefaultAcpAppDataDirName,
 } from '../acp-driver/index.js';
+import {
+  NODE_PROMPT_PROFILE_CAPABILITY_VERSION,
+  NODE_PROMPT_PROFILE_FILE_NAME,
+  buildNodePromptProfileSnapshot,
+  createSessionPromptBinding,
+  defaultNodePromptProfileRecord,
+  doesSessionPromptBindingMatch,
+  doesSessionReadPolicyMatch,
+  normalizeNodePromptProfileRecord,
+  normalizeSessionPromptBinding,
+  usesCustomNarrativeAgent,
+  validateAndApplyNodePromptProfileUpdate,
+  type AcpPromptProfileDegradedReason,
+  type NodePromptProfileRecord,
+  type NodePromptProfileSnapshot,
+  type SessionPromptBinding,
+} from '../shared/prompt-profile.js';
 import type {
   AcpLogger,
   AcpModelInfo,
@@ -53,6 +75,7 @@ import {
   checkProtocolCompatibility,
   normalizeClientInstanceId,
 } from '../shared/remote-node-protocol.js';
+import { buildRemoteNodePairingExport, normalizePairingEndpoint } from './pair-meta.js';
 import type {
   RemoteEnsureSessionRequest,
   RemoteEnsureSessionResponse,
@@ -97,7 +120,9 @@ import {
   verifyBearerSecret,
 } from './auth-rate-limit.js';
 import type { AuthRateLimiterOptions } from './auth-rate-limit.js';
-import { TT_BRIDGE_DIR_NAME, createTtBridge } from './tt-bridge.js';
+import { TT_BRIDGE_DIR_NAME, createTtBridge, embeddedHostOnlyRoutes } from './tt-bridge.js';
+import { secureTtTransport, getIp as extractClientIp } from './tt-auth.js';
+import { writeJsonAtomicSync } from '../shared/atomic-fs.js';
 import { TtOwnershipIndex, type SessionOwner } from './tt-owners.js';
 import type { TtBridge } from './tt-bridge.js';
 import type { AcpFallbackModels } from '../st-server-plugin/acp-handler.js';
@@ -139,19 +164,36 @@ export function resolveRemoteCliAppDataDir(
   return resolveAcpCliDirConfig(options).appDataDir;
 }
 
-export interface RemoteNodeServerOptions {
+export interface RemoteNodeListenerOptions {
+  role: 'internal' | 'sharing';
+  /** A staged listener accepts no requests until its configuration is committed. */
+  isEnabled?: () => boolean;
+  pairingDefaults?: () => { name: string; endpoint: string };
   host?: string;
   port?: number;
   secret: string;
-  dataDir: string;
-  appDataDir?: string;
   tlsCertPath?: string;
   tlsKeyPath?: string;
   tlsCert?: string;
   tlsKey?: string;
+}
+
+export interface RemoteNodeServerOptions extends Omit<RemoteNodeListenerOptions, 'role' | 'isEnabled' | 'pairingDefaults'> {
+  dataDir: string;
+  appDataDir?: string;
+  hostMode?: 'standalone' | 'embedded-st';
+  hostWorkspaceDir?: string;
+  acpCommand?: string;
+  acpArgs?: string[];
+  hostAuth?: AcpAuthManager;
+  nextSharingSecret?: () => string;
+  persistSharingSecret?: (secret: string) => void;
+  refreshHostQuota?: (options: { bypassCooldown?: boolean; minIntervalMs?: number }) => Promise<RemoteNodeQuotaRefreshResponse>;
+  hostAuthMutating?: () => boolean;
   nodeVersion?: string;
   repoRoot?: string;
   runtimeDistDir?: string;
+  env?: NodeJS.ProcessEnv;
   updateDeps?: UpdateDeps;
   checkUpdateFn?: typeof checkRemoteRepoLatest;
   runUpdateFn?: typeof runRemoteNodeUpdate;
@@ -179,6 +221,7 @@ export interface RemoteNodeServerOptions {
   ttFallbackModels?: () => Promise<AcpFallbackModels>;
   ttProbeCacheTtlMs?: number;
   ttMaxRuntimes?: number;
+  onPromptProfileChanged?: (snapshot: NodePromptProfileSnapshot) => void;
   now?: () => number;
 }
 
@@ -196,7 +239,40 @@ export interface RemoteNodeServerHandle {
   getActiveTurnCount(): number;
 }
 
+export type RemoteNodeRuntimeOptions = Omit<RemoteNodeServerOptions, keyof RemoteNodeListenerOptions> & {
+  hostLanAccess?: import('./tt-bridge.js').TtBridgeHost['hostLanAccess'];
+  secret?: string;
+};
+
+export interface RemoteNodeRuntimeHandle {
+  createListener(options: RemoteNodeListenerOptions): RemoteNodeServerHandle;
+  registerHostSessions(ids: readonly string[]): void;
+  resetAccount(): Promise<void>;
+  refreshOfficialQuota(options?: { bypassCooldown?: boolean; minIntervalMs?: number }): Promise<RemoteNodeQuotaRefreshResponse>;
+  getQuotaSnapshot(): OfficialQuotaSnapshot | null;
+  releaseTransport(): Promise<void>;
+  rotateTtCredentials(secret: string): Promise<void>;
+  isBusy(): boolean;
+  getActivity(): {
+    activeTurns: number;
+    activeTtTurns: number;
+    activeOperations: number;
+    maintenance: boolean;
+    busy: boolean;
+  };
+  close(): Promise<void>;
+}
+
+interface ListenerContext extends RemoteNodeListenerOptions {
+  address: RemoteNodeServerAddress | null;
+  tls: ReturnType<typeof resolveTlsCredentials>;
+  limiter: AuthRateLimiter;
+}
+
+const HOST_OWNER = 'embedded-st-host';
+
 interface ActiveTurnEntry {
+  clientId: string;
   sessionId: string;
   abortController: AbortController;
   cancel: () => void;
@@ -305,14 +381,6 @@ class HttpBodyError extends Error {
     this.statusCode = statusCode;
     this.code = code;
   }
-}
-
-function extractClientIp(req: http.IncomingMessage): string {
-  const raw = req.socket.remoteAddress ?? 'unknown';
-  if (raw.startsWith('::ffff:')) {
-    return raw.slice(7);
-  }
-  return raw;
 }
 
 function getHeaderString(req: http.IncomingMessage, headerName: string): string {
@@ -463,6 +531,19 @@ function normalizeGuardrailMode(raw: unknown): NarrativeToolGuardrailMode {
   return 'none';
 }
 
+function transientResumeHttpError(error: unknown): HttpBodyError {
+  const info = isRecord(error) ? error : {};
+  const code = typeof info.code === 'string' && /^[A-Z0-9_-]{1,64}$/.test(info.code)
+    ? info.code : 'REMOTE_NODE_UNREACHABLE';
+  const detail = [code, info.upstreamCode, info.message].filter(v => typeof v === 'string').join(' ');
+  let status = 502;
+  if (/\b429\b|RATE_LIMIT|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|TOO_MANY_REQUESTS/i.test(detail)) status = 429;
+  else if (/\b401\b|UNAUTHENTICATED|AUTH_REQUIRED|AUTH_FAILED|UNAUTHORIZED|TOKEN_EXPIRED|LOGIN_REQUIRED/i.test(detail)) status = 401;
+  else if (/\b(?:408|504)\b|TIMEOUT|TIMED ?OUT|DEADLINE_EXCEEDED/i.test(detail)) status = 504;
+  else if (/\b503\b|UNAVAILABLE|OVERLOADED/i.test(detail)) status = 503;
+  return new HttpBodyError(status, code, '远端会话暂时无法恢复，请稍后重试。');
+}
+
 function sanitizeTurnError(
   err: unknown,
   aborted: boolean,
@@ -496,7 +577,7 @@ function safeDecodePathSegment(segment: string): string | null {
 }
 
 function resolveTlsCredentials(
-  options: RemoteNodeServerOptions,
+  options: RemoteNodeListenerOptions,
 ): { cert: string; key: string } | null {
   const certInline = typeof options.tlsCert === 'string' ? options.tlsCert.trim() : '';
   const keyInline = typeof options.tlsKey === 'string' ? options.tlsKey.trim() : '';
@@ -524,17 +605,41 @@ function resolveTlsCredentials(
 }
 
 export function createRemoteNodeServer(options: RemoteNodeServerOptions): RemoteNodeServerHandle {
-  const secret = options.secret.trim();
-  if (!secret) {
-    throw new Error('RemoteNodeServer requires a non-empty secret');
-  }
+  if (!options.secret.trim()) throw new Error('RemoteNodeServer requires a non-empty secret');
+  const runtime = createRemoteNodeRuntime(options);
+  const listener = runtime.createListener({ ...options, role: 'sharing' });
+  return { ...listener, close: runtime.close };
+}
 
-  const host = options.host ?? REMOTE_NODE_DEFAULT_HOST;
-  const port = options.port ?? REMOTE_NODE_DEFAULT_PORT;
+export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): RemoteNodeRuntimeHandle {
+  const embedded = options.hostMode === 'embedded-st';
+  // Only requestClientId can assign HOST_OWNER on an embedded listener.
+  const hostWorkspace = embedded && options.hostWorkspaceDir ? path.resolve(options.hostWorkspaceDir) : undefined;
+  const isHostWorkspace = (id: string) => !!hostWorkspace && id === HOST_OWNER;
+  const workspaceFor = (id: string) => {
+    if (hostWorkspace && id === HOST_OWNER) {
+      fs.mkdirSync(hostWorkspace, { recursive: true });
+      return hostWorkspace;
+    }
+    return ensureClientWorkspace(dataDir, id).workspaceDir;
+  };
+  const listeners = new Map<RemoteNodeServerHandle, ListenerContext>();
+  const requestListeners = new WeakMap<http.ServerResponse, ListenerContext>();
+  // A slow upload can finish after another request has replaced its bearer.
+  const readAuthorizedBody = async (req: http.IncomingMessage, res: http.ServerResponse, limit: number) => {
+    const listener = requestListeners.get(res)!;
+    const before = listener.secret;
+    const body = await readJsonBody(req, limit);
+    if (listener.secret !== before || listener.isEnabled?.() === false) {
+      throw new HttpBodyError(401, 'REMOTE_NODE_AUTH_FAILED', 'Unauthorized');
+    }
+    return body;
+  };
+  let pendingRequests = 0;
   const dataDir = path.resolve(options.dataDir);
   const nodeVersion = options.nodeVersion ?? PLUGIN_VERSION;
   const deps = options.updateDeps ?? {};
-  const env = deps.env ?? process.env;
+  const env = options.env ?? deps.env ?? process.env;
   const runtimeDistDir = options.runtimeDistDir || env.AGY_REMOTE_NODE_RUNTIME_DIST_DIR ||
     (env.AGY_REMOTE_NODE_DOCKER === '1' ? '/data/runtime-dist' : undefined);
   const updateConfig = {
@@ -609,12 +714,91 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
 
+  /* ---- 节点级官方提示词档位持久化（唯一真相源，默认 official_default） ---- */
+  const promptProfileFile = path.join(dataDir, NODE_PROMPT_PROFILE_FILE_NAME);
+  const readPersistedPromptProfile = (): NodePromptProfileRecord => {
+    try {
+      if (!fs.existsSync(promptProfileFile)) return defaultNodePromptProfileRecord();
+      const parsed: unknown = JSON.parse(fs.readFileSync(promptProfileFile, 'utf8'));
+      return normalizeNodePromptProfileRecord(parsed);
+    } catch {
+      return defaultNodePromptProfileRecord();
+    }
+  };
+  let promptProfile: NodePromptProfileRecord = readPersistedPromptProfile();
+  let profileChanging = false;
+
+  const persistPromptProfile = (next: NodePromptProfileRecord): void => {
+    writeJsonAtomicSync(promptProfileFile, next, { mode: 0o600 });
+  };
+
+  /* ---- 节点级会话绑定持久化（确保切档与老版本升级后旧会话无法绕过校验） ---- */
+  const NODE_SESSION_BINDINGS_FILE = path.join(dataDir, 'node-session-bindings.json');
+  const MAX_PERSISTED_SESSION_BINDINGS = 4096;
+  const sessionBindings = new Map<string, SessionPromptBinding>();
+  try {
+    if (fs.existsSync(NODE_SESSION_BINDINGS_FILE)) {
+      const parsed: unknown = JSON.parse(fs.readFileSync(NODE_SESSION_BINDINGS_FILE, 'utf8'));
+      if (isRecord(parsed) && isRecord(parsed.bindings)) {
+        for (const [k, v] of Object.entries(parsed.bindings)) {
+          const key = k.trim().toLowerCase();
+          if (key) sessionBindings.set(key, normalizeSessionPromptBinding(v));
+        }
+      }
+    }
+  } catch {
+    // 损坏或缺失时按空表处理，老会话一律按 unknown 触发安全重建。
+  }
+  const persistSessionBindings = (): void => {
+    try {
+      while (sessionBindings.size > MAX_PERSISTED_SESSION_BINDINGS) {
+        const oldest = sessionBindings.keys().next().value;
+        if (!oldest) break;
+        sessionBindings.delete(oldest);
+      }
+      const out: Record<string, SessionPromptBinding> = {};
+      for (const [k, v] of sessionBindings.entries()) out[k] = v;
+      writeJsonAtomicSync(NODE_SESSION_BINDINGS_FILE, { version: 1, bindings: out }, { mode: 0o600 });
+    } catch {
+      // 持久化失败不阻断当前请求，内存绑定依然有效。
+    }
+  };
+  const recordSessionBinding = (sessionId: string, binding: SessionPromptBinding): void => {
+    const key = normalizeSessionOwnerKey(sessionId);
+    if (!key) return;
+    sessionBindings.delete(key);
+    sessionBindings.set(key, binding);
+    persistSessionBindings();
+  };
+  const getSessionBinding = (sessionId: string): SessionPromptBinding | undefined => {
+    const key = normalizeSessionOwnerKey(sessionId);
+    return key ? sessionBindings.get(key) : undefined;
+  };
+
+  const getPromptProfileSnapshot = (): NodePromptProfileSnapshot => {
+    const hasCustomArgs = Boolean(options.acpArgs?.length);
+    let degradedReason: AcpPromptProfileDegradedReason | null = null;
+    if (hasCustomArgs) {
+      degradedReason = 'custom_args';
+    } else if (usesCustomNarrativeAgent(promptProfile.tier) && transport?.wasAgentFlagFallback?.() === true) {
+      degradedReason = 'agent_flag_unsupported';
+    }
+    return buildNodePromptProfileSnapshot(promptProfile, {
+      supported: true,
+      writable: !hasCustomArgs,
+      degradedReason,
+    });
+  };
+
   const transportFactory =
     options.transportFactory ??
     (() => {
       const cliDir = resolveRemoteCliConfig();
+      const useCustomAgent = !options.acpArgs?.length && usesCustomNarrativeAgent(promptProfile.tier);
       return new AcpClient({
-        cwd: agentHostDir,
+        ...(options.acpArgs?.length ? { args: options.acpArgs } : { cwd: agentHostDir }),
+        ...(useCustomAgent ? { agentName: ACP_NARRATIVE_AGENT_NAME } : { agentName: null }),
+        ...(options.acpCommand ? { command: options.acpCommand } : {}),
         logger,
         ...(cliDir.appDataDir ? { appDataDir: cliDir.appDataDir } : {}),
         ...(cliDir.geminiDir ? { geminiDir: cliDir.geminiDir } : {}),
@@ -622,6 +806,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     });
 
   let transport: AcpTransport | null = options.transport ?? null;
+  const hasInjectedTransportOnly = Boolean(options.transport && !options.transportFactory);
+  let pendingExitingTransport: AcpTransport | null = null;
+  let pendingTransportExit: Promise<boolean> | null = null;
+  let lingeringExitTimer: ReturnType<typeof setTimeout> | null = null;
   let lastConnectionEpoch = -1;
   let transportGeneration = 0;
   const sessionOwners = new Map<string, SessionOwner>();
@@ -641,7 +829,6 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   let authMutating = false;
   let reconnecting = false;
   let closing = false;
-  let closed = false;
   let ttBridge: TtBridge | null = null;
   const sessionMutex = new SessionMutex();
 
@@ -670,7 +857,28 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
 
   const ownership = new TtOwnershipIndex(path.join(dataDir, TT_BRIDGE_DIR_NAME));
-  const nodeOwner = { kind: 'node' } as const;
+  // Keep historical ownership independent of the bounded transport cache.
+  const bindingsFile = path.join(dataDir, 'node-session-owners.json');
+  const bindings = new Map<string, string>();
+  let nodeOwnersCorrupted = false;
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(bindingsFile, 'utf8'));
+    if (!isRecord(parsed)) throw new Error('Invalid node ownership map');
+    for (const [id, client] of Object.entries(parsed)) {
+      const key = normalizeSessionOwnerKey(id);
+      if (!key || typeof client !== 'string' || !client.trim() || bindings.has(key)) {
+        throw new Error('Invalid node ownership entry');
+      }
+      bindings.set(key, client);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      bindings.clear();
+      nodeOwnersCorrupted = true;
+      logger('warn', 'Cannot read node-session-owners.json; blocking unknown sessions and preserving the file');
+    }
+  }
+  const nodeOwner = (clientId: string): SessionOwner => ({ kind: 'node', clientId });
 
   const ownershipConflictError = (): AcpProtocolError =>
     new AcpProtocolError(
@@ -700,13 +908,21 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     } catch { return true; }
   };
 
-  const isTtOwnedTranscriptCandidate = (sessionId: string): boolean => {
+  // Call after refreshing TT ownership. An incomplete index cannot authorize historical sessions.
+  const blockedByIncompleteIndex = (clientId: string, sessionId: string): boolean => {
+    if (!nodeOwnersCorrupted && !ownership.corruptedClients.size) return false;
+    const live = sessionOwners.get(normalizeSessionOwnerKey(sessionId));
+    return live?.kind !== 'node' || live.clientId !== clientId;
+  };
+
+  const foreignTranscript = (clientId: string, sessionId: string): boolean => {
     const key = normalizeSessionOwnerKey(sessionId);
     if (!key) return false;
     try {
+      for (const [id, client] of bindings) if (client !== clientId && id.startsWith(key)) return true;
       for (const id of ownership.refresh().keys()) if (id.startsWith(key)) return true;
       for (const [id, owner] of sessionOwners) {
-        if (owner.kind === 'tt' && id.startsWith(key)) return true;
+        if ((owner.kind === 'tt' || owner.clientId !== clientId) && id.startsWith(key)) return true;
       }
       return false;
     } catch { return true; }
@@ -743,22 +959,37 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const assertSessionOwner = (sessionId: string, owner: SessionOwner, creating = false): void => {
     const key = normalizeSessionOwnerKey(sessionId);
     if (!key) throw ownershipConflictError();
+    const live = sessionOwners.get(key);
+    const bound = bindings.get(key);
+    // External clients must present a complete ID previously allocated to them.
+    // Never ask ACP to resolve an unknown ID or a prefix into a host session.
+    if (embedded && owner.kind === 'node' && owner.clientId !== HOST_OWNER && !creating && !bound) {
+      throw ownershipConflictError();
+    }
+    if (live && (live.kind !== owner.kind || live.clientId !== owner.clientId)) throw ownershipConflictError();
+    if (bound && (owner.kind !== 'node' || bound !== owner.clientId)) throw ownershipConflictError();
     if (owner.kind === 'node') {
       if (isTtOwnedSession(key)) throw ownershipConflictError();
+      if (!creating && blockedByIncompleteIndex(owner.clientId, key)) throw ownershipConflictError();
       return;
     }
-    const live = sessionOwners.get(key);
-    if (live && (live.kind !== 'tt' || live.clientId !== owner.clientId)) throw ownershipConflictError();
     try {
       const stored = ownership.refresh().get(key);
+      if (ownership.corruptedClients.has(owner.clientId)) throw ownershipConflictError();
       if (stored ? stored.clientId !== owner.clientId : !live && !creating) throw ownershipConflictError();
     } catch { throw ownershipConflictError(); }
   };
 
-  const claimSessionOwner = (sessionId: string, owner: SessionOwner): void => {
+  const claimSessionOwner = (sessionId: string, owner: SessionOwner, temporary = false): void => {
     assertSessionOwner(sessionId, owner, true);
     const key = normalizeSessionOwnerKey(sessionId);
     if (owner.kind === 'tt') ownership.remember(owner.clientId, [sessionId]);
+    if (owner.kind === 'node' && !temporary && !bindings.has(key)) {
+      if (!nodeOwnersCorrupted) {
+        writeJsonAtomicSync(bindingsFile, { ...Object.fromEntries(bindings), [key]: owner.clientId }, { mode: 0o600 });
+      }
+      bindings.set(key, owner.clientId);
+    }
     sessionOwners.delete(key);
     sessionOwners.set(key, owner);
     if (owner.kind === 'node') ownedIds.clear();
@@ -767,7 +998,8 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
   const releaseSessionOwner = (sessionId: string, owner: SessionOwner): void => {
     const key = normalizeSessionOwnerKey(sessionId);
-    if (sessionOwners.get(key) === owner) {
+    const current = sessionOwners.get(key);
+    if (current?.kind === owner.kind && current.clientId === owner.clientId) {
       sessionOwners.delete(key);
       if (owner.kind === 'node') ownedIds.clear();
     }
@@ -777,21 +1009,99 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   let modelsInFlight: Promise<{ models: AcpModelInfo[]; defaultModelId: string }> | null = null;
 
   let lastQuotaSnapshot: OfficialQuotaSnapshot | null = null;
+  let lastQuotaAttemptAtMs = 0;
   let lastQuotaFetchedAtMs = 0;
   let quotaInFlight: Promise<OfficialQuotaSnapshot> | null = null;
-
-  let listeningAddress: RemoteNodeServerAddress | null = null;
 
   const capabilities: RemoteNodeCapabilities = {
     streaming: true,
     cancel: true,
     workspaceSync: true,
     quotaRefresh: true,
+    pairingReset: embedded ? !!options.persistSharingSecret : !env.AGY_REMOTE_NODE_SECRET?.trim(),
     transcript: true,
     tailDispatch: true,
+    promptProfileVersion: NODE_PROMPT_PROFILE_CAPABILITY_VERSION,
+  };
+
+  const clearLingeringExitTimer = (): void => {
+    if (lingeringExitTimer !== null) {
+      clearTimeout(lingeringExitTimer);
+      lingeringExitTimer = null;
+    }
+  };
+
+  /**
+   * P1-A：旧进程退出超时后启动后台自愈复查，确保仅由 TT 使用的节点在旧进程
+   * 后续真实退出后也能自动解除阻塞，不再永久停在忙碌态。
+   */
+  const scheduleLingeringExitRecheck = (lingering: AcpTransport): void => {
+    if (closing || pendingExitingTransport !== lingering || lingeringExitTimer !== null) return;
+    lingeringExitTimer = setTimeout(() => {
+      lingeringExitTimer = null;
+      if (closing || pendingExitingTransport !== lingering) return;
+      if (typeof lingering.disposeAndWait !== 'function') {
+        pendingExitingTransport = null;
+        return;
+      }
+      void Promise.resolve(lingering.disposeAndWait(1000))
+        .catch(() => false)
+        .then((ok) => {
+          if (ok && pendingExitingTransport === lingering) {
+            pendingExitingTransport = null;
+            clearLingeringExitTimer();
+          } else if (!closing && pendingExitingTransport === lingering) {
+            scheduleLingeringExitRecheck(lingering);
+          }
+        });
+    }, 1000);
+    lingeringExitTimer.unref?.();
+  };
+
+  const awaitPreviousTransportExit = async (timeoutMs = 1500): Promise<void> => {
+    if (pendingTransportExit) {
+      const exited = await pendingTransportExit;
+      if (!exited) {
+        throw new HttpBodyError(
+          503,
+          'ACP_PROCESS_EXIT_TIMEOUT',
+          '旧 ACP 子进程尚未退出，已阻止拉起重复进程，请稍后重试。',
+        );
+      }
+    }
+    if (pendingExitingTransport) {
+      const lingering = pendingExitingTransport;
+      const recheck =
+        typeof lingering.disposeAndWait === 'function'
+          ? await Promise.resolve(lingering.disposeAndWait(timeoutMs)).catch(() => false)
+          : true;
+      if (!recheck) {
+        scheduleLingeringExitRecheck(lingering);
+        throw new HttpBodyError(
+          503,
+          'ACP_PROCESS_EXIT_TIMEOUT',
+          '旧 ACP 子进程尚未退出，已阻止拉起重复进程，请稍后重试。',
+        );
+      }
+      if (pendingExitingTransport === lingering) {
+        pendingExitingTransport = null;
+        clearLingeringExitTimer();
+      }
+    }
   };
 
   const getOrCreateTransport = (): AcpTransport => {
+    if (closing) throw new Error('Runtime closed');
+    if (profileChanging) {
+      throw new AcpProtocolError('节点正在切换提示词档位，请稍后重试。', 'REMOTE_NODE_BUSY');
+    }
+    if (pendingTransportExit || pendingExitingTransport) {
+      throw new HttpBodyError(
+        503,
+        'ACP_PROCESS_EXIT_TIMEOUT',
+        '旧 ACP 子进程尚未退出，已阻止拉起重复进程，请稍后重试。',
+      );
+    }
     if (!transport) {
       transport = transportFactory();
     }
@@ -810,6 +1120,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
 
   const ensureTransportConnected = async (): Promise<AcpTransport> => {
+    await awaitPreviousTransportExit();
     const activeTransport = getOrCreateTransport();
     await activeTransport.ensureConnected();
     if (transport !== activeTransport) {
@@ -822,7 +1133,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     return activeTransport;
   };
 
-  const disposeTransport = async (): Promise<void> => {
+  const disposeTransport = async (resetTt = true, waitForExit = false): Promise<void> => {
     const current = transport;
     transport = null;
     loadedSessions.clear();
@@ -831,8 +1142,35 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     if (current) {
       transportGeneration += 1;
     }
-    ttBridge?.notifyAccountReset();
+    if (resetTt) ttBridge?.notifyAccountReset();
     if (current) {
+      if (typeof current.disposeAndWait === 'function') {
+        const exitPromise = Promise.resolve(current.disposeAndWait(8000)).catch(() => false);
+        pendingExitingTransport = current;
+        pendingTransportExit = exitPromise;
+        void exitPromise.then((ok) => {
+          if (pendingTransportExit === exitPromise) {
+            pendingTransportExit = null;
+          }
+          if (ok && pendingExitingTransport === current) {
+            pendingExitingTransport = null;
+            clearLingeringExitTimer();
+          } else if (!ok && pendingExitingTransport === current) {
+            scheduleLingeringExitRecheck(current);
+          }
+        });
+        if (waitForExit) {
+          const exited = await exitPromise;
+          if (!exited) {
+            throw new HttpBodyError(
+              503,
+              'ACP_PROCESS_EXIT_TIMEOUT',
+              '旧 ACP 子进程尚未退出，已阻止拉起重复进程，请稍后重试。',
+            );
+          }
+        }
+        return;
+      }
       try {
         await Promise.resolve(current.dispose());
       } catch {
@@ -892,13 +1230,13 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
   let transportResetPending = false;
   let transportReset: Promise<void> | null = null;
-  const flushTransportReset = async (): Promise<void> => {
+  const flushTransportReset = async (resetTt = false): Promise<void> => {
     if (isBusy()) return;
     transportResetPending = false;
-    transportReset ??= disposeTransport().finally(() => { transportReset = null; });
+    transportReset ??= disposeTransport(resetTt).finally(() => { transportReset = null; });
     await transportReset;
   };
-  const authTransition = () => authMutating || transportResetPending || transportReset !== null;
+  const authTransition = () => authMutating || !!options.hostAuthMutating?.() || transportResetPending || transportReset !== null;
 
   const beginNodeOperation = (): (() => Promise<void>) => {
     activeNodeOperations += 1;
@@ -923,6 +1261,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     modelsInFlight = null;
     lastQuotaSnapshot = null;
     quotaInFlight = null;
+    lastQuotaAttemptAtMs = 0;
     lastQuotaFetchedAtMs = 0;
   };
 
@@ -933,7 +1272,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     await flushTransportReset();
   };
   let ttAuthInvalidated = false;
-  const auth = new AcpAuthManager({
+  const auth = options.hostAuth ?? new AcpAuthManager({
     ...options.authOptions,
     canProbeGlobalAccount: usesOfficialDir,
     pluginDataDir: dataDir,
@@ -1036,6 +1375,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       if (token === 'unauthenticated') {
         if (!freshQuota()) {
           lastQuotaSnapshot = null;
+          lastQuotaAttemptAtMs = 0;
           lastQuotaFetchedAtMs = 0;
         }
         if (!freshModels()) modelsCache = null;
@@ -1065,6 +1405,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     const accountLabel = remoteAuthState === 'unauthenticated' ? '' : status.accountLabel;
     sendJson(res, 200, {
       ...status,
+      ...(embedded && requestListeners.get(res)?.role === 'sharing' ? { authUrl: null } : {}),
       accountLabelSource: auth.getAccountEvidence().source,
       accountLabel,
       ...(accountLabel ? { accountEmail: accountLabel } : {}),
@@ -1074,7 +1415,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
 
   const mutateAuth = async (res: http.ServerResponse, action: AuthWrite, code?: unknown) => {
-    if ((action === 'start' || action === 'logout') && usesIsolatedAccount() && !options.authOptions) {
+    if ((action === 'start' || action === 'logout') && usesIsolatedAccount() && !options.authOptions && !options.hostAuth) {
       throw new HttpBodyError(
         409,
         'REMOTE_NODE_ISOLATED_ACCOUNT_AUTH_UNSUPPORTED',
@@ -1088,7 +1429,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       throw new HttpBodyError(409, 'REMOTE_NODE_BUSY',
         action === 'logout' ? ACP_AUTH_MESSAGES.logoutBusy : ACP_AUTH_MESSAGES.loginBusy);
     }
-    if (authMutating || maintenance || reconnecting) {
+    if (authMutating || maintenance || reconnecting || profileChanging) {
       throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
     }
     authMutating = true;
@@ -1098,6 +1439,13 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     } finally {
       authMutating = false;
     }
+  };
+
+  const requestClientId = (req: http.IncomingMessage, listener: ListenerContext) => {
+    if (embedded && listener.role === 'internal') return HOST_OWNER;
+    const id = req.headers[REMOTE_NODE_CLIENT_ID_HEADER] === undefined ? 'default'
+      : normalizeClientInstanceId(getHeaderString(req, REMOTE_NODE_CLIENT_ID_HEADER));
+    return embedded && id.toLowerCase() === HOST_OWNER ? '' : id;
   };
 
   const handleHealth = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -1115,13 +1463,11 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       readAuthState(true),
     ]);
     const accountEmail = authState === 'unauthenticated' ? '' : auth.getAccountLabel();
-    const clientId = normalizeClientInstanceId(
-      getHeaderString(req, REMOTE_NODE_CLIENT_ID_HEADER),
-    );
+    const clientId = requestClientId(req, requestListeners.get(res)!);
     let workspaceManifestHash: string | undefined;
     if (clientId) {
       try {
-        workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
+        if (!isHostWorkspace(clientId)) workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
       } catch {
         workspaceManifestHash = undefined;
       }
@@ -1145,8 +1491,99 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       capabilities,
       agyAvailable,
       ...(workspaceManifestHash !== undefined ? { workspaceManifestHash } : {}),
+      promptProfile: getPromptProfileSnapshot(),
     };
     sendJson(res, 200, payload);
+  };
+
+  const handleUpdatePromptProfile = async (
+    body: unknown,
+    res: http.ServerResponse,
+  ): Promise<void> => {
+    if (options.acpArgs?.length) {
+      sendJson(res, 409, {
+        ok: false,
+        error: {
+          code: 'CUSTOM_ARGS_ACTIVE',
+          message: '当前节点配置了自定义 acpArgs，无法通过控制台切换提示词档位。',
+        },
+        promptProfile: getPromptProfileSnapshot(),
+      });
+      return;
+    }
+    const updateState = getUpdateState();
+    // P0-2：完成读体与鉴权后，无 await 同步校验全部忙碌状态并独占 profileChanging。
+    if (
+      closing ||
+      maintenance ||
+      reconnecting ||
+      authTransition() ||
+      profileChanging ||
+      isBusy() ||
+      updateState.updateInProgress ||
+      updateState.agyUpgradeInProgress
+    ) {
+      sendJson(res, 409, {
+        ok: false,
+        error: {
+          code: 'REMOTE_NODE_BUSY',
+          message: '节点当前正在生成回复或执行维护任务，请稍后重试。',
+        },
+        promptProfile: getPromptProfileSnapshot(),
+      });
+      return;
+    }
+    const validated = validateAndApplyNodePromptProfileUpdate(promptProfile, body, now());
+    if (!validated.ok) {
+      sendJson(res, validated.status, {
+        ok: false,
+        error: { code: validated.code, message: validated.message },
+        promptProfile: getPromptProfileSnapshot(),
+      });
+      return;
+    }
+    profileChanging = true;
+    try {
+      if (validated.changed) {
+        persistPromptProfile(validated.next);
+        promptProfile = validated.next;
+      }
+      let processRestarted = false;
+      if (validated.processRestartRequired) {
+        if (hasInjectedTransportOnly) {
+          // 仅注入单测桩 transport（无 transportFactory）：仅清会话缓存，绝不销毁桩并误拉真实 agy 进程。
+          loadedSessions.clear();
+          sessionModels.clear();
+          lastConnectionEpoch = -1;
+          transportGeneration += 1;
+        } else {
+          // P0-1 & P1-8：仅释放单 ACP 进程并等待其真正退出；绝不误触发账号重置 / 清空 TT 状态。
+          await disposeTransport(false, true);
+          processRestarted = true;
+        }
+      } else if (validated.sessionResetRequired) {
+        // 第二档 ↔ 第三档不杀进程，但立即清空已加载会话缓存，避免绕过绑定重建。
+        loadedSessions.clear();
+      }
+      const snapshot = getPromptProfileSnapshot();
+      try {
+        options.onPromptProfileChanged?.(snapshot);
+      } catch {
+        // 忽略外部监听器异常，不影响本次响应。
+      }
+      logger(
+        'info',
+        `prompt profile updated tier=${snapshot.tier} effective=${snapshot.effectiveTier} rev=${snapshot.revision} restarted=${processRestarted}`,
+      );
+      sendJson(res, 200, {
+        ok: true,
+        promptProfile: snapshot,
+        processRestarted,
+        sessionResetRequired: validated.sessionResetRequired,
+      });
+    } finally {
+      profileChanging = false;
+    }
   };
 
   const checkUpdate = async (res: http.ServerResponse) => {
@@ -1165,7 +1602,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       throw new UpdateError(400, operation + '_PARAMS_FORBIDDEN', '更新或升级请求不接受自定义参数。');
     }
     const state = getUpdateState();
-    if (maintenance || authTransition() || reconnecting || state.updateInProgress || state.agyUpgradeInProgress) {
+    if (maintenance || authTransition() || reconnecting || profileChanging || state.updateInProgress || state.agyUpgradeInProgress) {
       throw new UpdateError(409, operation + '_IN_PROGRESS', '已有更新或升级正在进行。');
     }
     if (isBusy()) {
@@ -1176,7 +1613,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     try {
       if (action === 'upgrade') {
         const result = await (options.runAgyUpgradeFn ?? runAgyCliUpgrade)({
-          ...config, isBusy, onReloadAcp: disposeTransport,
+          ...config, isBusy, onBeforeReplaceAcp: () => disposeTransport(false), onReloadAcp: disposeTransport,
         });
         return sendJson(res, 200, result);
       }
@@ -1209,7 +1646,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       throw new UpdateError(400, 'REMOTE_NODE_RESTART_PARAMS_FORBIDDEN', '重启请求不接受自定义参数。');
     }
     const state = getUpdateState();
-    if (maintenance || authTransition() || reconnecting || state.updateInProgress || state.agyUpgradeInProgress) {
+    if (maintenance || authTransition() || reconnecting || profileChanging || state.updateInProgress || state.agyUpgradeInProgress) {
       throw new UpdateError(409, 'REMOTE_NODE_RESTART_IN_PROGRESS', '已有更新、升级或重启正在进行。');
     }
     if (isBusy()) {
@@ -1248,29 +1685,43 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   const fetchModelsFromTransport = async (
     clientId: string,
   ): Promise<{ models: AcpModelInfo[]; defaultModelId: string }> => {
+    // A deferred reset leaves the previous account's transport alive only for active turns.
+    if (transportResetPending || transportReset || profileChanging || pendingTransportExit || pendingExitingTransport) {
+      return { models: [], defaultModelId: DEFAULT_ACP_MODEL_ID };
+    }
     if (options.fetchModels) {
       return options.fetchModels();
     }
-    // A deferred reset leaves the previous account's transport alive only for active turns.
-    if (transportResetPending || transportReset) return { models: [], defaultModelId: DEFAULT_ACP_MODEL_ID };
     const endOperation = beginNodeOperation();
     try {
       const activeTransport = await ensureTransportConnected();
-      const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
-      const created = await withNarrativeAgentLock(agentHostDir, async () => {
-        syncWorkspaceNarrativeAgent(agentHostDir, false);
-        return activeTransport.createSession({
-          cwd: workspaceDir,
-          systemPromptAppend: composeNarrativeSystemPromptAppend('', 'none'),
-        });
+      const workspaceDir = workspaceFor(clientId);
+      const effectiveTier = getPromptProfileSnapshot().effectiveTier;
+      const useCustomAgent = !options.acpArgs?.length && usesCustomNarrativeAgent(effectiveTier);
+      const probeAppend = composeNarrativeSystemPromptAppend('', 'none', {
+        omitBuiltinWhenNoTools: effectiveTier === 'exclude_default',
       });
-      claimSessionOwner(created.sessionId, nodeOwner);
+      const createProbe = () =>
+        activeTransport.createSession({
+          cwd: workspaceDir,
+          systemPromptAppend: probeAppend,
+        });
+      const created = useCustomAgent
+        ? await withNarrativeAgentLock(agentHostDir, async () => {
+            syncWorkspaceNarrativeAgent(agentHostDir, {
+              allowReadFile: false,
+              excludeDefaultComponents: effectiveTier === 'exclude_default',
+            });
+            return createProbe();
+          })
+        : await createProbe();
+      claimSessionOwner(created.sessionId, nodeOwner(clientId), true);
       try {
         await activeTransport.closeSession(created.sessionId);
       } catch {
         // Best-effort cleanup of probe session
       } finally {
-        releaseSessionOwner(created.sessionId, nodeOwner);
+        releaseSessionOwner(created.sessionId, nodeOwner(clientId));
       }
       const models = created.models?.availableModels ?? [];
       const defaultModelId =
@@ -1284,6 +1735,16 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
 
   const handleModels = async (clientId: string, res: http.ServerResponse): Promise<void> => {
+    if (profileChanging) {
+      sendJson(res, 409, {
+        ok: false,
+        error: { code: 'REMOTE_NODE_BUSY', message: '节点正在切换提示词档位，请稍后重试。' },
+      });
+      return;
+    }
+    if (pendingTransportExit || pendingExitingTransport) {
+      await awaitPreviousTransportExit();
+    }
     const nowMs = now();
     if (modelsCache && nowMs - modelsCache.fetchedAtMs < modelsCacheTtlMs) {
       const payload: RemoteNodeModelsResponse = {
@@ -1345,7 +1806,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
   const getCurrentQuotaSnapshot = (): OfficialQuotaSnapshot | null => {
     if (!lastQuotaSnapshot) return null;
-    const elapsed = now() - lastQuotaFetchedAtMs;
+    const elapsed = now() - lastQuotaAttemptAtMs;
     const remainingSec = Number.isFinite(elapsed) && elapsed >= 0 && elapsed < quotaCooldownMs
       ? Math.ceil((quotaCooldownMs - elapsed) / 1000)
       : 0;
@@ -1362,21 +1823,20 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     };
   };
 
-  const refreshQuota = async (res: http.ServerResponse): Promise<void> => {
+  const refreshOfficialQuota: RemoteNodeRuntimeHandle['refreshOfficialQuota'] = async (opts = {}) => {
     const cached = getCurrentQuotaSnapshot();
-    if (cached?.available && !cached.error && !quotaInFlight && cached.cooldownRemainingSec > 0) {
-      const payload: RemoteNodeQuotaRefreshResponse = {
-        ok: true,
-        refreshed: false,
-        cooldown: true,
-        quota: cached,
-      };
-      sendJson(res, 200, payload);
-      return;
+    if (cached && !quotaInFlight && opts.bypassCooldown !== true) {
+      const ok = cached.available && !cached.error;
+      const interval = opts.minIntervalMs ?? 0;
+      if (cached.cooldownRemainingSec > 0 ||
+          (interval > 0 && ok && cached.fetchedAt !== null && now() - cached.fetchedAt < interval)) {
+        return { ok, refreshed: false, cooldown: true, quota: cached };
+      }
     }
 
     if (!quotaInFlight) {
       const epoch = accountEpoch;
+      lastQuotaAttemptAtMs = now();
       quotaInFlight = (async (): Promise<OfficialQuotaSnapshot> => {
         let error = 'OFFICIAL_QUOTA_UNPARSEABLE';
         try {
@@ -1396,15 +1856,20 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         } catch (err) {
           error = describeQuotaError(err);
         }
-        // Only successful samples advance the cache timestamp and start cooldown.
         const previous = getCurrentQuotaSnapshot();
-        return {
+        const elapsedMs = Math.max(0, now() - lastQuotaAttemptAtMs);
+        const failureCooldownSec = elapsedMs < quotaCooldownMs
+          ? Math.max(0, Math.ceil((quotaCooldownMs - elapsedMs) / 1000))
+          : 0;
+        const failure: OfficialQuotaSnapshot = {
           available: previous?.available ?? false,
           pools: previous?.pools ?? [],
           fetchedAt: previous?.fetchedAt ?? null,
-          cooldownRemainingSec: previous?.cooldownRemainingSec ?? 0,
+          cooldownRemainingSec: failureCooldownSec,
           error,
         };
+        if (accountEpoch === epoch) lastQuotaSnapshot = failure;
+        return failure;
       })().finally(() => {
         if (accountEpoch === epoch) quotaInFlight = null;
       });
@@ -1419,21 +1884,19 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         fetchedAt: null,
         cooldownRemainingSec: 0,
       };
-      sendJson(res, 200, {
+      return {
         ok: false,
         refreshed: false,
         cooldown: false,
         quota: emptyQuota,
-      } satisfies RemoteNodeQuotaRefreshResponse);
-      return;
+      };
     }
-    const payload: RemoteNodeQuotaRefreshResponse = {
+    return {
       ok: quota.available && !quota.error,
       refreshed: quota.available && !quota.error,
       cooldown: false,
       quota,
     };
-    sendJson(res, 200, payload);
   };
 
   const handleWorkspaceSync = async (
@@ -1441,7 +1904,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> => {
-    const body = await readJsonBody(req, maxBodyBytes);
+    const body = await readAuthorizedBody(req, res, maxBodyBytes);
     if (!isRecord(body)) {
       sendJson(res, 400, {
         ok: false,
@@ -1450,6 +1913,9 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
 
+    if ([...activeTurns.values()].some(turn => turn.clientId === clientId)) {
+      throw new HttpBodyError(409, 'REMOTE_NODE_BUSY', 'Workspace in use');
+    }
     const syncReq = body as unknown as RemoteWorkspaceSyncRequest;
     try {
       const result: RemoteWorkspaceSyncResponse = syncClientWorkspace({
@@ -1478,6 +1944,49 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
+  const handleSessionClose = async (clientId: string, req: http.IncomingMessage, res: http.ServerResponse) => {
+    const body = await readAuthorizedBody(req, res, maxBodyBytes);
+    const id = isRecord(body) ? normalizeAcpSessionId(body.sessionId) : '';
+    if (!id || !isValidAcpSessionId(id)) {
+      throw new HttpBodyError(400, 'REMOTE_NODE_INVALID_SESSION_ID', 'Invalid sessionId');
+    }
+    try { assertSessionOwner(id, nodeOwner(clientId)); }
+    catch { throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT', 'Foreign session'); }
+    const key = normalizeSessionOwnerKey(id);
+    if (isSessionInActiveTurn(key) || reconnecting || maintenance || authTransition() || profileChanging) {
+      throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_BUSY', 'Session busy');
+    }
+    const releaseLock = await sessionMutex.acquire(id, 0);
+    if (!releaseLock) {
+      throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_BUSY', 'Session busy');
+    }
+    const end = beginNodeOperation();
+    try {
+      if (isSessionInActiveTurn(key) || reconnecting || maintenance || authTransition() || profileChanging) {
+        throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_BUSY', 'Session busy');
+      }
+      const loaded = [...loadedSessions].find(s => normalizeSessionOwnerKey(s) === key);
+      if (loaded) {
+        try {
+          await transport?.closeSession?.(loaded);
+        } catch {
+          // Best-effort close on underlying driver.
+        }
+        loadedSessions.delete(loaded);
+      }
+      for (const modelKey of [...sessionModels.keys()]) {
+        if (normalizeSessionOwnerKey(modelKey) === key) {
+          sessionModels.delete(modelKey);
+        }
+      }
+      releaseSessionOwner(id, nodeOwner(clientId));
+      sendJson(res, 200, { ok: true, closed: !!loaded });
+    } finally {
+      releaseLock();
+      await end();
+    }
+  };
+
   const handleSessionsEnsure = async (
     clientId: string,
     req: http.IncomingMessage,
@@ -1488,10 +1997,13 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       if (epoch !== accountEpoch || authTransition()) {
         throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
       }
+      if (profileChanging) {
+        throw new HttpBodyError(409, 'REMOTE_NODE_BUSY', '节点正在切换提示词档位，请稍后重试。');
+      }
     };
     const assertNodeOwnershipOrConflictHttp = (sessionId: string): void => {
       try {
-        assertSessionOwner(sessionId, nodeOwner);
+        assertSessionOwner(sessionId, nodeOwner(clientId));
       } catch (error) {
         if (
           error instanceof AcpProtocolError &&
@@ -1509,7 +2021,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     checkAccount();
     const endOperation = beginNodeOperation();
     try {
-      const body = await readJsonBody(req, maxBodyBytes);
+      const body = await readAuthorizedBody(req, res, maxBodyBytes);
       if (!isRecord(body)) {
         sendJson(res, 400, {
           ok: false,
@@ -1541,7 +2053,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         assertNodeOwnershipOrConflictHttp(requestedSessionId);
       }
 
-      const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
+      const workspaceDir = workspaceFor(clientId);
       let activeTransport: AcpTransport;
       try {
         activeTransport = await ensureTransportConnected();
@@ -1551,16 +2063,59 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       }
 
       checkAccount();
+      const snapshotBefore = getPromptProfileSnapshot();
+      const desiredTier = snapshotBefore.effectiveTier;
+      const expectedChatScopeKey = resolvePromptLibraryScopeDirName('chat', chatKey);
+      const resolveTrustedReadPolicyForEnsure = (): {
+        allowRead: boolean;
+        allowedScopeDir: string | null;
+        allowManagedSkills: boolean;
+      } => {
+        if (guardrailMode === 'none') {
+          return { allowRead: false, allowedScopeDir: null, allowManagedSkills: false };
+        }
+        if (ensureReq.toolReadAllowManagedSkills === true) {
+          return { allowRead: true, allowedScopeDir: null, allowManagedSkills: true };
+        }
+        const rawScope =
+          typeof ensureReq.toolReadScopeDir === 'string' ? ensureReq.toolReadScopeDir.trim() : '';
+        const allowedScopeDir =
+          rawScope === 'global' || rawScope === expectedChatScopeKey ? rawScope : null;
+        return { allowRead: true, allowedScopeDir, allowManagedSkills: false };
+      };
+      const trustedReadPolicy = resolveTrustedReadPolicyForEnsure();
       let sessionId = '';
       let resumed = false;
       let recreated = false;
       let currentModelId = '';
+      let binding: SessionPromptBinding | undefined;
 
       if (!forceNew && requestedSessionId) {
         assertNodeOwnershipOrConflictHttp(requestedSessionId);
-        if (loadedSessions.has(requestedSessionId)) {
+        const existingBinding = getSessionBinding(requestedSessionId);
+        // P0-A：复用已有会话必须同时满足档位/工具模式与原会话读取授权范围/对话身份完全一致，
+        // 绝不允许通过重复 ensure 改写或扩大已有会话的读取授权。
+        const bindingValid =
+          doesSessionPromptBindingMatch(existingBinding, desiredTier, guardrailMode) &&
+          doesSessionReadPolicyMatch(existingBinding, {
+            allowedReadScopeDir: trustedReadPolicy.allowedScopeDir,
+            allowManagedSkills: trustedReadPolicy.allowManagedSkills,
+            chatScopeKey: expectedChatScopeKey,
+          });
+        if (!bindingValid) {
+          if (ensureReq.expectedSessionId) {
+            throw new HttpBodyError(
+              409,
+              'REMOTE_NODE_PROFILE_CHANGED',
+              '节点提示词档位、工具模式或读取授权范围已变更，当前会话已失效，请重新发送以新建会话。',
+            );
+          }
+          // 旧会话无绑定或与当前节点档位/工具模式/授权范围不匹配：跳过复用/恢复，直接走新建分支。
+          loadedSessions.delete(requestedSessionId);
+        } else if (loadedSessions.has(requestedSessionId)) {
           sessionId = requestedSessionId;
           currentModelId = sessionModels.get(sessionId) ?? '';
+          binding = existingBinding;
         } else {
           try {
             const resumedSession = await activeTransport.resumeSession({
@@ -1568,9 +2123,13 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
               cwd: workspaceDir,
             });
             checkAccount();
+            if (ensureReq.expectedSessionId && resumedSession.sessionId !== ensureReq.expectedSessionId) {
+              throw new Error('Unexpected resumed session');
+            }
             sessionId = resumedSession.sessionId;
             resumed = true;
-            claimSessionOwner(sessionId, nodeOwner);
+            binding = existingBinding;
+            claimSessionOwner(sessionId, nodeOwner(clientId));
             loadedSessions.add(sessionId);
             currentModelId = normalizeAcpModelId(resumedSession.models?.currentModelId);
             updateModelsCache(
@@ -1589,6 +2148,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
               );
             }
             checkAccount();
+            if (isTransientResumeError(error)) throw transientResumeHttpError(error);
             // Fall back to creating a fresh session below.
           }
         }
@@ -1598,22 +2158,58 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_LOST', '远端会话恢复失败，请重新发送。');
       }
       if (!sessionId) {
-        const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode);
-        const created = await withNarrativeAgentLock(agentHostDir, async () => {
-          checkAccount();
-          syncWorkspaceNarrativeAgent(agentHostDir, guardrailMode !== 'none');
-          return activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
+        const snapshotForCreate = getPromptProfileSnapshot();
+        const createTier = snapshotForCreate.effectiveTier;
+        const useCustomAgent = !options.acpArgs?.length && usesCustomNarrativeAgent(createTier);
+        const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode, {
+          omitBuiltinWhenNoTools: createTier === 'exclude_default',
         });
+        const created = useCustomAgent
+          ? await withNarrativeAgentLock(agentHostDir, async () => {
+              checkAccount();
+              syncWorkspaceNarrativeAgent(agentHostDir, {
+                allowReadFile: guardrailMode !== 'none',
+                excludeDefaultComponents: createTier === 'exclude_default',
+              });
+              return activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
+            })
+          : await activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
         checkAccount();
         sessionId = created.sessionId;
         recreated = true;
         resumed = false;
-        claimSessionOwner(sessionId, nodeOwner);
+        const actualTier = getPromptProfileSnapshot().effectiveTier;
+        binding = createSessionPromptBinding(actualTier, guardrailMode, {
+          allowedReadScopeDir: trustedReadPolicy.allowedScopeDir,
+          allowManagedSkills: trustedReadPolicy.allowManagedSkills,
+          chatScopeKey: expectedChatScopeKey,
+        });
+        recordSessionBinding(sessionId, binding);
+        claimSessionOwner(sessionId, nodeOwner(clientId));
         loadedSessions.add(sessionId);
         currentModelId = normalizeAcpModelId(created.models?.currentModelId);
         updateModelsCache(created.models?.availableModels, created.models?.currentModelId);
       } else {
-        claimSessionOwner(sessionId, nodeOwner);
+        claimSessionOwner(sessionId, nodeOwner(clientId));
+      }
+
+      // P0-A：写入/刷新会话 PreToolUse 只读授权策略；对既有会话先拿同一把 sessionMutex，防止并发生成竞态。
+      const boundGrantPolicy = {
+        allowRead: (binding?.toolGuardrailMode ?? guardrailMode) !== 'none',
+        allowedScopeDir: binding?.allowedReadScopeDir ?? null,
+        allowManagedSkills: binding?.allowManagedSkills === true,
+      };
+      const releaseEnsureGrantLock = recreated ? null : await sessionMutex.acquire(sessionId, sessionLockWaitMs);
+      if (!recreated && !releaseEnsureGrantLock) {
+        throw new HttpBodyError(409, 'REMOTE_NODE_SESSION_BUSY', '当前会话正在生成，请稍后重试。');
+      }
+      try {
+        cleanupStaleToolReadGrants(workspaceDir);
+        writeToolReadGrant(workspaceDir, sessionId, boundGrantPolicy);
+      } catch {
+        throw new HttpBodyError(500, 'TOOL_READ_GRANT_WRITE_FAILED', '工具读取权限策略写入失败，已取消本次会话准备。');
+      } finally {
+        releaseEnsureGrantLock?.();
       }
 
       let effectiveModelId = currentModelId || DEFAULT_ACP_MODEL_ID;
@@ -1626,11 +2222,12 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
       let workspaceManifestHash: string | undefined;
       try {
-        workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
+        if (!isHostWorkspace(clientId)) workspaceManifestHash = computeClientWorkspaceManifestHash(dataDir, clientId);
       } catch {
         workspaceManifestHash = undefined;
       }
 
+      const finalSnapshot = getPromptProfileSnapshot();
       const payload: RemoteEnsureSessionResponse = {
         ok: true,
         sessionId,
@@ -1638,6 +2235,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         recreated,
         resumed,
         ...(workspaceManifestHash !== undefined ? { workspaceManifestHash } : {}),
+        effectivePromptProfile: finalSnapshot.effectiveTier,
+        promptProfileDegradedReason: finalSnapshot.degradedReason ?? null,
+        promptProfile: finalSnapshot,
+        ...(binding ? { promptBinding: binding } : {}),
       };
       sendJson(res, 200, payload);
     } finally {
@@ -1652,7 +2253,8 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   ): Promise<void> => {
     const epoch = accountEpoch;
     if (authTransition()) throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
-    const body = await readJsonBody(req, maxBodyBytes);
+    if (profileChanging) throw new HttpBodyError(409, 'REMOTE_NODE_BUSY', '节点正在切换提示词档位，请稍后重试。');
+    const body = await readAuthorizedBody(req, res, maxBodyBytes);
     if (!isRecord(body)) {
       sendJson(res, 400, {
         ok: false,
@@ -1689,7 +2291,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
 
     try {
-      assertSessionOwner(sessionId, nodeOwner);
+      assertSessionOwner(sessionId, nodeOwner(clientId));
     } catch (error) {
       if (
         error instanceof AcpProtocolError &&
@@ -1736,7 +2338,60 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       releaseLock();
       throw new HttpBodyError(409, 'REMOTE_NODE_AUTH_BUSY', ACP_AUTH_MESSAGES.authBusy);
     }
-    const { workspaceDir } = ensureClientWorkspace(dataDir, clientId);
+    if (profileChanging) {
+      releaseLock();
+      throw new HttpBodyError(409, 'REMOTE_NODE_BUSY', '节点正在切换提示词档位，请稍后重试。');
+    }
+    // P0-3 & P0-4：turns/prompt 入口统一执行完整会话绑定与只读作用域校验，严禁未绑定旧会话绕过或扩大权限。
+    const turnEffectiveTier = getPromptProfileSnapshot().effectiveTier;
+    const existingTurnBinding = getSessionBinding(sessionId);
+    const requestedTurnGuardrail =
+      promptReq.toolGuardrailMode !== undefined
+        ? normalizeGuardrailMode(promptReq.toolGuardrailMode)
+        : (existingTurnBinding?.toolGuardrailMode ?? 'none');
+    if (
+      !existingTurnBinding ||
+      !doesSessionPromptBindingMatch(existingTurnBinding, turnEffectiveTier, requestedTurnGuardrail)
+    ) {
+      releaseLock();
+      throw new HttpBodyError(
+        409,
+        'REMOTE_NODE_PROFILE_CHANGED',
+        '节点提示词档位或工具模式已变更，当前会话已失效，请重新发送以新建会话。',
+      );
+    }
+    const boundScope = existingTurnBinding.allowedReadScopeDir ?? null;
+    const boundSkills = existingTurnBinding.allowManagedSkills === true;
+    const reqScope =
+      promptReq.toolReadScopeDir !== undefined
+        ? (typeof promptReq.toolReadScopeDir === 'string' && promptReq.toolReadScopeDir.trim()
+            ? promptReq.toolReadScopeDir.trim()
+            : null)
+        : undefined;
+    if (
+      (reqScope !== undefined && reqScope !== boundScope) ||
+      (promptReq.toolReadAllowManagedSkills === true && !boundSkills)
+    ) {
+      releaseLock();
+      throw new HttpBodyError(
+        409,
+        'REMOTE_NODE_PROFILE_CHANGED',
+        '当前会话的工具读取授权范围已变更，请重新发送以刷新会话授权。',
+      );
+    }
+    const workspaceDir = workspaceFor(clientId);
+    // 在建立 SSE 之前按绑定策略刷新会话只读授权（只可沿用原绑定策略，写盘失败直接阻断）。
+    try {
+      cleanupStaleToolReadGrants(workspaceDir);
+      writeToolReadGrant(workspaceDir, sessionId, {
+        allowRead: existingTurnBinding.toolGuardrailMode !== 'none',
+        allowedScopeDir: boundScope,
+        allowManagedSkills: boundSkills,
+      });
+    } catch {
+      releaseLock();
+      throw new HttpBodyError(500, 'TOOL_READ_GRANT_WRITE_FAILED', '工具读取权限策略写入失败，已取消本轮生成。');
+    }
     const abortController = new AbortController();
     let turnFinished = false;
     let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1755,6 +2410,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     };
 
     activeTurns.set(turnId, {
+      clientId,
       sessionId,
       abortController,
       cancel: triggerCancel,
@@ -1800,17 +2456,17 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     res.on('close', onClose);
 
     try {
-      await withClientTailDispatch(workspaceDir, sessionId, tailDispatchText, async () => {
-        assertSessionOwner(sessionId, nodeOwner);
+      await withClientTailDispatch(workspaceDir, sessionId, isHostWorkspace(clientId) ? undefined : tailDispatchText, async () => {
+        assertSessionOwner(sessionId, nodeOwner(clientId));
         if (promptReq.expectedSessionId && promptReq.expectedSessionId !== sessionId) {
           throw new AcpProtocolError('远端会话已更换，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
         }
         const activeTransport = await ensureTransportConnected();
-        assertSessionOwner(sessionId, nodeOwner);
+        assertSessionOwner(sessionId, nodeOwner(clientId));
         if (promptReq.expectedSessionId && !loadedSessions.has(sessionId)) {
           let reservedOwnership = false;
           if (sessionOwners.get(normalizeSessionOwnerKey(sessionId))?.kind !== 'node') {
-            claimSessionOwner(sessionId, nodeOwner);
+            claimSessionOwner(sessionId, nodeOwner(clientId), true);
             reservedOwnership = true;
           }
           try {
@@ -1818,7 +2474,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
             if (resumed.sessionId !== sessionId) throw new Error();
           } catch (error) {
             if (reservedOwnership) {
-              releaseSessionOwner(sessionId, nodeOwner);
+              releaseSessionOwner(sessionId, nodeOwner(clientId));
             }
             if (
               error instanceof AcpProtocolError &&
@@ -1828,10 +2484,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
             }
             throw new AcpProtocolError('远端会话恢复失败，请重新发送。', 'REMOTE_NODE_SESSION_LOST');
           }
-          claimSessionOwner(sessionId, nodeOwner);
+          claimSessionOwner(sessionId, nodeOwner(clientId));
           loadedSessions.add(sessionId);
         } else {
-          claimSessionOwner(sessionId, nodeOwner);
+          claimSessionOwner(sessionId, nodeOwner(clientId));
         }
         if (requestedModelId && requestedModelId !== sessionModels.get(sessionId)) {
           await activeTransport.setModel({ sessionId, modelId: requestedModelId });
@@ -1847,6 +2503,9 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
             },
             onContentDelta: (delta) => {
               writeSseEvent(res, { type: 'content', text: delta });
+            },
+            onTurnUsage: (turnUsage) => {
+              writeSseEvent(res, { type: 'usage', turnUsage });
             },
             onUsageUpdate: (contextUsage) => {
               writeSseEvent(res, { type: 'usage', contextUsage });
@@ -1897,7 +2556,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
-  const handleTurnCancel = (turnIdRaw: string, res: http.ServerResponse): void => {
+  const handleTurnCancel = (clientId: string, turnIdRaw: string, res: http.ServerResponse): void => {
     const turnId = safeDecodePathSegment(turnIdRaw);
     if (!turnId || turnId.length > MAX_TURN_ID_LENGTH) {
       sendJson(res, 400, {
@@ -1908,6 +2567,9 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
 
     const active = activeTurns.get(turnId);
+    if (active && active.clientId !== clientId) {
+      throw new HttpBodyError(403, 'REMOTE_NODE_SESSION_OWNERSHIP_CONFLICT', 'Turn belongs to another client');
+    }
     if (active) {
       active.cancel();
       const payload: RemoteTurnCancelResponse = { ok: true, cancelled: true };
@@ -1921,13 +2583,14 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
 
   const reconnectAcp = async (
     res: http.ServerResponse,
-    reconnectOptions: { rejectActiveTurns?: boolean; ttResponse?: boolean } = {},
+    reconnectOptions: { rejectActiveTurns?: boolean; ttResponse?: boolean; resetTt: boolean },
   ): Promise<void> => {
     const { rejectActiveTurns = false, ttResponse = false } = reconnectOptions;
     if (
       maintenance ||
       authTransition() ||
       reconnecting ||
+      profileChanging ||
       activeNodeOperations > 0 ||
       activeTtTurns > 0 ||
       activeTtOperations > 0 ||
@@ -1945,7 +2608,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         active.cancel();
       }
       clearAccountCaches();
-      await disposeTransport();
+      await disposeTransport(reconnectOptions.resetTt, !hasInjectedTransportOnly);
       const activeTransport = await ensureTransportConnected();
       const connectionEpoch = activeTransport.getConnectionEpoch();
       if (ttResponse && !auth.isBusy() && (!options.probeAuthState || options.authOptions?.probeAccountEmailDetailed)) {
@@ -1985,7 +2648,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
   };
 
-  const handleTranscript = (sessionIdRaw: string, res: http.ServerResponse): void => {
+  const handleTranscript = (clientId: string, sessionIdRaw: string, res: http.ServerResponse): void => {
     const sessionId = safeDecodePathSegment(sessionIdRaw);
     if (!sessionId || !isValidAcpSessionId(sessionId)) {
       sendJson(res, 400, {
@@ -2000,8 +2663,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     // Reject TT-owned transcripts (both runtime and persisted ownership, full IDs
     // and resolved/raw unique prefixes) before ever touching transcript_full.jsonl.
     if (
-      isTtOwnedTranscriptCandidate(sessionId) ||
-      isTtOwnedTranscriptCandidate(resolvedId)
+      (embedded && clientId !== HOST_OWNER && bindings.get(normalizeSessionOwnerKey(resolvedId)) !== clientId) ||
+      foreignTranscript(clientId, sessionId) ||
+      foreignTranscript(clientId, resolvedId) ||
+      blockedByIncompleteIndex(clientId, resolvedId)
     ) {
       sendJson(res, 403, {
         ok: false,
@@ -2035,8 +2700,70 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
 
   const getAuthStatus = (res: http.ServerResponse) => sendAuth(res, 'status');
-  const refreshAccount = async (res: http.ServerResponse) =>
-    sendAuth(res, 'refresh-account', await auth.refreshAccountEmail());
+  const refreshAccount = async (res: http.ServerResponse) => {
+    if (profileChanging) {
+      throw new HttpBodyError(409, 'REMOTE_NODE_BUSY', '节点正在切换提示词档位，请稍后重试。');
+    }
+    return sendAuth(res, 'refresh-account', await auth.refreshAccountEmail());
+  };
+
+  const exportPairing = async (body: unknown, res: http.ServerResponse): Promise<void> => {
+    const record = isRecord(body) ? body : {};
+    const rawEndpoint = typeof record.endpoint === 'string' ? record.endpoint.trim() : '';
+    let overrideEndpoint: string | undefined;
+    if (rawEndpoint) {
+      const normalized = normalizePairingEndpoint(rawEndpoint);
+      if (!normalized) {
+        sendJson(res, 400, {
+          ok: false,
+          error: { code: 'INVALID_ENDPOINT', message: 'Invalid endpoint URL for pairing export.' },
+        });
+        return;
+      }
+      overrideEndpoint = normalized;
+    }
+    const rawName = typeof record.name === 'string' ? record.name.trim() : '';
+    const overrideName = rawName ? rawName.slice(0, 48) : undefined;
+    try {
+      const target = embedded || requestListeners.get(res)?.role === 'internal'
+        ? [...listeners.values()].find(l => l.role === 'sharing' && l.address && (l.isEnabled?.() ?? true))
+        : requestListeners.get(res);
+      if (!target?.address) throw new HttpBodyError(409, 'SHARING_DISABLED', 'Sharing is disabled');
+      const { secret, address, tls: tlsCredentials, tlsCertPath } = target;
+      const defaults = target.pairingDefaults?.();
+      const exported = buildRemoteNodePairingExport({
+        dataDir,
+        secret,
+        bindHost: address.host,
+        port: address.port,
+        useTls: Boolean(tlsCredentials),
+        ...(tlsCredentials?.cert ? { tlsCert: tlsCredentials.cert } : {}),
+        ...(tlsCertPath ? { tlsCertPath } : {}),
+        overrideName: overrideName ?? defaults?.name,
+        overrideEndpoint: overrideEndpoint ?? defaults?.endpoint,
+      });
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          pairingUri: exported.pairingUri,
+          hasCaPem: exported.hasCaPem,
+          endpoint: exported.endpoint,
+          name: exported.name,
+          loopbackOnly: exported.loopbackOnly,
+        },
+        { 'Pragma': 'no-cache' },
+      );
+    } catch (error) {
+      if (error instanceof HttpBodyError) throw error;
+      const message = error instanceof Error ? error.message : 'Failed to build pairing URI';
+      sendJson(res, 500, {
+        ok: false,
+        error: { code: 'PAIRING_EXPORT_FAILED', message },
+      });
+    }
+  };
 
   // Both front doors authenticate and parse the body before entering these operations.
   const manage = async (route: string, res: http.ServerResponse, body: unknown): Promise<void> => {
@@ -2047,12 +2774,15 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       case 'auth/logout': return mutateAuth(res, 'logout');
       case 'auth/cancel': return mutateAuth(res, 'cancel');
       case 'auth/refresh-account': return refreshAccount(res);
-      case 'auth/reconnect': return reconnectAcp(res, { rejectActiveTurns: true, ttResponse: true });
-      case 'quota/refresh': return refreshQuota(res);
+      case 'auth/reconnect': return reconnectAcp(res, { rejectActiveTurns: true, ttResponse: true, resetTt: true });
+      case 'quota/refresh':
+        if (embedded && options.refreshHostQuota) return sendJson(res, 200, await options.refreshHostQuota({}));
+        return sendJson(res, 200, await refreshOfficialQuota({}));
       case 'update/check': return checkUpdate(res);
       case 'update': return runUpdate(body, res);
       case 'agy/upgrade': return runAgyUpgrade(body, res);
       case 'restart': return restartNode(body, res);
+      case 'pairing/export': return exportPairing(body, res);
       default: throw new HttpBodyError(404, 'NOT_FOUND', 'Unknown operation');
     }
   };
@@ -2061,14 +2791,18 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> => {
+    const listener = requestListeners.get(res)!;
+    const { secret, limiter: rateLimiter } = listener;
     const rawUrl = req.url ?? '/';
     const pathname = rawUrl.split('?')[0] ?? '/';
 
     // TT bridge routes live under an isolated namespace and never touch the
     // remote-node Bearer/rate-limit pipeline or /node/v1/* legacy semantics.
+    if (pathname.startsWith('/tt/ui/pairing/')) res.setHeader('Cache-Control', 'no-store');
     if (pathname === '/tt' || pathname.startsWith('/tt/')) {
       if (ttBridge) {
-        await ttBridge.handleRequest(req, res, pathname);
+        // Device tokens are shared across listeners and never convey host authority.
+        await ttBridge.handleRequest(req, res, pathname, { get secret() { return listener.secret; }, embedded });
         return;
       }
       sendJson(res, 500, {
@@ -2078,7 +2812,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
 
-    const ip = extractClientIp(req);
+    const ip = extractClientIp(req, env);
 
     // 1. Fail-closed rate limit + constant-time Bearer auth on EVERY route (including health & unknown).
     const preCheck = rateLimiter.check(ip);
@@ -2099,7 +2833,9 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
 
     const token = extractBearerToken(req.headers.authorization);
-    if (!verifyBearerSecret(token, secret)) {
+    const staged = pathname === '/node/v1/pairing/reset/commit' && listener.role === 'sharing'
+      ? ttBridge?.pendingSecret() : undefined;
+    if (!verifyBearerSecret(token, secret) && !(staged && verifyBearerSecret(token, staged))) {
       const failureStatus = rateLimiter.recordFailure(ip);
       if (!failureStatus.allowed) {
         sendJson(
@@ -2127,6 +2863,12 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
 
     rateLimiter.recordSuccess(ip);
+    if (embedded && listener.role === 'sharing' && pathname.startsWith('/node/v1/') &&
+        embeddedHostOnlyRoutes.has(pathname.slice('/node/v1/'.length))) {
+      return sendJson(res, 403, {
+        ok: false, error: { code: 'EMBEDDED_HOST_FORBIDDEN', message: 'Host-only operation' },
+      });
+    }
 
     const method = (req.method ?? 'GET').toUpperCase();
 
@@ -2188,9 +2930,7 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
 
     // 5. Client instance ID check on all non-health /node/v1/* routes.
-    const clientId = normalizeClientInstanceId(
-      getHeaderString(req, REMOTE_NODE_CLIENT_ID_HEADER),
-    );
+    const clientId = requestClientId(req, listener);
     if (!clientId) {
       sendJson(res, 400, {
         ok: false,
@@ -2202,15 +2942,28 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
 
+    if (method === 'POST' && pathname.startsWith('/node/v1/pairing/')) {
+      if (!secureTtTransport(req, env)) return sendJson(res, 403, { ok: false, error: { code: 'INSECURE_TRANSPORT' } });
+      const body = await readAuthorizedBody(req, res, 16384);
+      if (pathname === '/node/v1/pairing/export') return exportPairing(body, res);
+      if (ttBridge && /^\/node\/v1\/pairing\/reset\/(prepare|commit)$/.test(pathname)) {
+        return ttBridge.resetPairing(res, pathname, isRecord(body) ? body.operationId : undefined, 'st:' + clientId);
+      }
+      return sendJson(res, 404, { ok: false });
+    }
     if (method === 'GET' && pathname === '/node/v1/auth/status') return getAuthStatus(res);
     if (method === 'POST') {
       switch (pathname) {
         case '/node/v1/update':
         case '/node/v1/agy/upgrade':
         case '/node/v1/restart':
-          return manage(pathname.slice('/node/v1/'.length), res, await readJsonBody(req, maxBodyBytes));
+          return manage(pathname.slice('/node/v1/'.length), res, await readAuthorizedBody(req, res, maxBodyBytes));
         case '/node/v1/auth/submit':
-          return manage('auth/submit', res, await readJsonBody(req, Math.min(maxBodyBytes, 16_384)));
+          return manage('auth/submit', res, await readAuthorizedBody(req, res, Math.min(maxBodyBytes, 16_384)));
+        case '/node/v1/auth/reconnect':
+          if (!embedded || listener.role !== 'internal') break;
+          req.resume();
+          return manage('auth/reconnect', res, {});
         case '/node/v1/update/check':
         case '/node/v1/auth/start':
         case '/node/v1/auth/cancel':
@@ -2222,16 +2975,49 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     }
 
     // 6. Dispatch /node/v1/* routes.
+    if (method === 'GET' && pathname === '/node/v1/prompt-profile') {
+      sendJson(res, 200, { ok: true, promptProfile: getPromptProfileSnapshot() });
+      return;
+    }
+    if (method === 'POST' && pathname === '/node/v1/prompt-profile') {
+      if (!(embedded && listener.role === 'internal') && !secureTtTransport(req, env)) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: { code: 'INSECURE_TRANSPORT', message: '公网明文 HTTP 不允许修改节点提示词档位。' },
+        });
+      }
+      const body = await readAuthorizedBody(req, res, Math.min(maxBodyBytes, 16_384));
+      await handleUpdatePromptProfile(body, res);
+      return;
+    }
     if (method === 'GET' && pathname === '/node/v1/models') {
       await handleModels(clientId, res);
       return;
     }
     if (method === 'POST' && pathname === '/node/v1/quota/refresh') {
-      await refreshQuota(res);
+      if (embedded && listener.role === 'internal') {
+        const body = await readAuthorizedBody(req, res, 16384);
+        const input = isRecord(body) ? body : {};
+        if (options.refreshHostQuota) return sendJson(res, 200, await options.refreshHostQuota(input));
+        return sendJson(res, 200, await refreshOfficialQuota({
+          bypassCooldown: input.bypassCooldown === true,
+          minIntervalMs: typeof input.minIntervalMs === 'number' ? input.minIntervalMs : undefined,
+        }));
+      }
+      req.resume();
+      await manage('quota/refresh', res, {});
       return;
     }
     if (method === 'POST' && pathname === '/node/v1/workspace/sync') {
+      if (isHostWorkspace(clientId)) {
+        req.resume();
+        return sendJson(res, 403, { ok: false, error: { code: 'HOST_WORKSPACE_MANAGED' } });
+      }
       await handleWorkspaceSync(clientId, req, res);
+      return;
+    }
+    if (method === 'POST' && pathname === '/node/v1/sessions/close') {
+      await handleSessionClose(clientId, req, res);
       return;
     }
     if (method === 'POST' && pathname === '/node/v1/sessions/ensure') {
@@ -2243,19 +3029,19 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       return;
     }
     if (method === 'POST' && pathname === '/node/v1/reconnect') {
-      await reconnectAcp(res);
+      await reconnectAcp(res, { rejectActiveTurns: true, resetTt: embedded });
       return;
     }
 
     const cancelMatch = TURN_CANCEL_PATH_RE.exec(pathname);
     if (method === 'POST' && cancelMatch && cancelMatch[1]) {
-      handleTurnCancel(cancelMatch[1], res);
+      handleTurnCancel(clientId, cancelMatch[1], res);
       return;
     }
 
     const transcriptMatch = TRANSCRIPT_PATH_RE.exec(pathname);
     if (method === 'GET' && transcriptMatch && transcriptMatch[1]) {
-      handleTranscript(transcriptMatch[1], res);
+      handleTranscript(clientId, transcriptMatch[1], res);
       return;
     }
 
@@ -2365,8 +3151,10 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
   };
 
   ttBridge = createTtBridge({
+    hostLanAccess: embedded ? options.hostLanAccess : undefined,
     dataDir,
-    nodeSecret: secret,
+    embedded,
+    nodeSecret: options.secret?.trim() || randomUUID(),
     pluginVersion: currentVersion,
     logger,
     now,
@@ -2382,26 +3170,38 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
       // Backfill Wave 4 bindings before resetSession can remove them from the store.
       const ids = [...ownership.refresh().values()].filter(row => row.clientId === clientId &&
         !sessionOwners.has(normalizeSessionOwnerKey(row.id))).map(row => row.id);
+      if (ownership.corruptedClients.has(clientId)) throw ownershipConflictError();
       if (ids.length) ownership.remember(clientId, ids);
     },
     resolveSession(key) {
       const stored = ownership.refresh();
       const exact = stored.get(key);
       if (exact) return exact.id;
-      const candidates = new Set([...stored.keys(), ...sessionOwners.keys()].filter(id => id.startsWith(key)));
+      const candidates = new Set([
+        ...stored.keys(),
+        ...sessionOwners.keys(),
+        ...bindings.keys(),
+      ].filter(id => id.startsWith(key)));
       if (candidates.size !== 1) return undefined;
       return stored.get([...candidates][0]!)?.id;
     },
     ownedSessions(clientId) {
       const current = ownership.refresh();
+      if (ownership.corruptedClients.has(clientId)) {
+        throw new AcpProtocolError('TT session store unavailable', 'TT_OWNERSHIP_UNAVAILABLE');
+      }
       if (current !== indexedOwners) {
         indexedOwners = current;
         ownedIds.clear();
       }
       let ids = ownedIds.get(clientId);
       if (!ids) {
-        ids = [...current.values()].filter(row => row.clientId === clientId &&
-          sessionOwners.get(normalizeSessionOwnerKey(row.id))?.kind !== 'node').map(row => row.id);
+        ids = [...current.values()].filter(row => {
+          const k = normalizeSessionOwnerKey(row.id);
+          return row.clientId === clientId &&
+            sessionOwners.get(k)?.kind !== 'node' &&
+            !bindings.has(k);
+        }).map(row => row.id);
         ownedIds.set(clientId, ids);
       }
       return ids;
@@ -2410,9 +3210,36 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     maxRuntimes: options.ttMaxRuntimes ?? 8,
     accountSnapshot,
     manage,
+    pairingReset: capabilities.pairingReset === true,
+    nextSharingSecret: embedded ? options.nextSharingSecret : undefined,
+    rotationBusy: () => {
+      const state = getUpdateState();
+      return closing || maintenance || reconnecting || profileChanging || authTransition() || isBusy() ||
+        state.updateInProgress || state.agyUpgradeInProgress;
+    },
+    persistSecret(secret) {
+      if (embedded) {
+        if (!options.persistSharingSecret) throw new Error('Missing sharing credential store');
+        options.persistSharingSecret(secret);
+      } else {
+        const file = path.join(dataDir, 'node-config.json');
+        const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { version: 1, createdAt: now() };
+        writeJsonAtomicSync(file, { ...previous, secret }, { mode: 0o600 });
+      }
+      for (const listener of listeners.values()) if (listener.role === 'sharing') listener.secret = secret;
+    },
     pinTtSession,
+    getPromptProfileSnapshot,
+    updatePromptProfile: (body, res) => handleUpdatePromptProfile(body, res),
+    recordSessionBinding,
+    getSessionBinding,
     isAdmissionBlocked: () =>
-      maintenance || authTransition() || reconnecting || closing,
+      maintenance ||
+      authTransition() ||
+      reconnecting ||
+      profileChanging ||
+      Boolean(pendingTransportExit || pendingExitingTransport) ||
+      closing,
     beginTtTurn,
     beginTtOperation,
     isTtAuthRequired,
@@ -2424,101 +3251,141 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
     ...(options.ttFallbackModels ? { fallbackModels: options.ttFallbackModels } : {}),
   });
 
-  const tlsCredentials = resolveTlsCredentials(options);
-  const scheme = tlsCredentials ? 'https' : 'http';
+  const createListener = (options: RemoteNodeListenerOptions): RemoteNodeServerHandle => {
+    const secret = options.secret.trim();
+    if (!secret) throw new Error('RemoteNodeServer requires a non-empty secret');
+    if (closing) throw new Error('Runtime already closed');
+    const internal = options.role === 'internal';
+    const host = options.host ?? REMOTE_NODE_DEFAULT_HOST;
+    const port = options.port ?? REMOTE_NODE_DEFAULT_PORT;
+    if (embedded && !internal && options.role !== 'sharing') throw new Error('Invalid listener role');
+    if (internal && host !== '127.0.0.1') throw new Error('Internal listener requires 127.0.0.1');
+    for (const other of listeners.values()) {
+      if (other.role !== options.role && other.secret === secret) throw new Error('Distinct listener secrets required');
+    }
+    const context: ListenerContext = {
+      ...options, secret, address: null, tls: resolveTlsCredentials(options),
+      limiter: internal ? new AuthRateLimiter({ now }) : rateLimiter,
+    };
+    const tlsCredentials = context.tls;
+    let stopped = false;
+    const scheme = tlsCredentials ? 'https' : 'http';
 
-  const requestListener = (req: http.IncomingMessage, res: http.ServerResponse): void => {
-    void handleRequest(req, res).catch((err) => {
-      if (err instanceof UpdateError) {
-        const details = {
-          ...(err.manualCommand ? { manualCommand: err.manualCommand } : {}),
-          ...(err.rolledBack !== undefined ? { rolledBack: err.rolledBack } : {}),
-        };
-        return sendJson(res, err.statusCode, {
-          ok: false, error: { code: err.code, message: err.message, details },
-        });
+    const requestListener = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+      if (stopped || closing || options.isEnabled?.() === false) {
+        return sendJson(res, 503, { ok: false, error: { code: 'NODE_UNAVAILABLE' } });
       }
-      if (err instanceof HttpBodyError) {
-        sendJson(res, err.statusCode, {
+      requestListeners.set(res, context);
+      pendingRequests++;
+      void handleRequest(req, res).finally(() => { pendingRequests--; }).catch((err) => {
+        if (err instanceof UpdateError) {
+          const details = {
+            ...(err.manualCommand ? { manualCommand: err.manualCommand } : {}),
+            ...(err.rolledBack !== undefined ? { rolledBack: err.rolledBack } : {}),
+          };
+          return sendJson(res, err.statusCode, {
+            ok: false, error: { code: err.code, message: err.message, details },
+          });
+        }
+        if (err instanceof HttpBodyError) {
+          sendJson(res, err.statusCode, {
+            ok: false,
+            error: { code: err.code, message: err.message },
+          });
+          return;
+        }
+        logger('error', 'unhandled remote-node request error');
+        sendJson(res, 500, {
           ok: false,
-          error: { code: err.code, message: err.message },
+          error: { code: 'REMOTE_NODE_INTERNAL_ERROR', message: 'Internal server error' },
         });
-        return;
-      }
-      logger('error', 'unhandled remote-node request error');
-      sendJson(res, 500, {
-        ok: false,
-        error: { code: 'REMOTE_NODE_INTERNAL_ERROR', message: 'Internal server error' },
       });
+    };
+
+    const server: http.Server | https.Server = tlsCredentials
+      ? https.createServer({ cert: tlsCredentials.cert, key: tlsCredentials.key }, requestListener)
+      : http.createServer(requestListener);
+
+    // Harden HTTP/TCP keep-alive for mobile LAN / VPN SSE streaming so idle
+    // NAT/VPN hops or long thinking turns do not drop responses prematurely.
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 70_000;
+    server.requestTimeout = 0;
+    server.on('connection', (socket) => {
+      try {
+        socket.setKeepAlive(true, 15_000);
+      } catch {
+        // Best-effort TCP keep-alive for mocked or already-closed sockets.
+      }
     });
+
+    const bind = (): Promise<RemoteNodeServerAddress> =>
+      new Promise<RemoteNodeServerAddress>((resolve, reject) => {
+        if (closing || stopped) {
+          reject(new Error('Server already closed'));
+          return;
+        }
+        const onError = (err: Error): void => {
+          server.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = (): void => {
+          server.off('error', onError);
+          const addr = server.address();
+          const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+          const boundHost = typeof addr === 'object' && addr ? addr.address : host;
+          const formattedHost = boundHost.includes(':') ? `[${boundHost}]` : boundHost;
+          context.address = {
+            host: boundHost,
+            port: boundPort,
+            url: `${scheme}://${formattedHost}:${boundPort}`,
+          };
+          resolve(context.address);
+        };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(port, host);
+      });
+
+    let starting: Promise<RemoteNodeServerAddress> | undefined;
+    let stopping: Promise<void> | undefined;
+    const close = async () => {
+      stopped = true;
+      if (starting) await starting.catch(() => undefined);
+      context.address = null;
+      await new Promise<void>((resolve) => {
+        if (!server.listening) {
+          resolve();
+          return;
+        }
+        server.close(() => resolve());
+        server.closeIdleConnections?.();
+        server.closeAllConnections?.();
+      });
+      listeners.delete(handle);
+    };
+    const handle: RemoteNodeServerHandle = {
+      server,
+      start: () => stopped || closing ? Promise.reject(new Error('Server already closed'))
+        : starting ??= bind().catch(err => { starting = undefined; throw err; }),
+      close: () => stopping ??= close(),
+      getAddress: () => context.address,
+      getActiveTurnCount: () => activeTurns.size + activeTtTurns,
+    };
+    listeners.set(handle, context);
+    return handle;
   };
 
-  const server: http.Server | https.Server = tlsCredentials
-    ? https.createServer({ cert: tlsCredentials.cert, key: tlsCredentials.key }, requestListener)
-    : http.createServer(requestListener);
-
-  // Harden HTTP/TCP keep-alive for mobile LAN / VPN SSE streaming so idle
-  // NAT/VPN hops or long thinking turns do not drop responses prematurely.
-  server.keepAliveTimeout = 65_000;
-  server.headersTimeout = 70_000;
-  server.requestTimeout = 0;
-  server.on('connection', (socket) => {
-    try {
-      socket.setKeepAlive(true, 15_000);
-    } catch {
-      // Best-effort TCP keep-alive for mocked or already-closed sockets.
-    }
-  });
-
-  const start = (): Promise<RemoteNodeServerAddress> =>
-    new Promise<RemoteNodeServerAddress>((resolve, reject) => {
-      if (closed) {
-        reject(new Error('Server already closed'));
-        return;
-      }
-      const onError = (err: Error): void => {
-        server.off('listening', onListening);
-        reject(err);
-      };
-      const onListening = (): void => {
-        server.off('error', onError);
-        const addr = server.address();
-        const boundPort = typeof addr === 'object' && addr ? addr.port : port;
-        const boundHost = typeof addr === 'object' && addr ? addr.address : host;
-        const formattedHost = boundHost.includes(':') ? `[${boundHost}]` : boundHost;
-        listeningAddress = {
-          host: boundHost,
-          port: boundPort,
-          url: `${scheme}://${formattedHost}:${boundPort}`,
-        };
-        resolve(listeningAddress);
-      };
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(port, host);
-    });
-
   const close = async (): Promise<void> => {
-    if (closed) {
-      return;
-    }
-    closed = true;
     closing = true;
-    auth.dispose();
+    clearLingeringExitTimer();
+    if (!options.hostAuth) auth.dispose();
     for (const active of activeTurns.values()) {
       active.cancel();
     }
     activeTurns.clear();
     sessionMutex.clearAll();
-    await new Promise<void>((resolve) => {
-      if (!server.listening) {
-        resolve();
-        return;
-      }
-      server.close(() => resolve());
-      server.closeIdleConnections?.();
-      server.closeAllConnections?.();
-    });
+    await Promise.all([...listeners.keys()].map(listener => listener.close()));
     const bridge = ttBridge;
     ttBridge = null;
     if (bridge) {
@@ -2528,15 +3395,60 @@ export function createRemoteNodeServer(options: RemoteNodeServerOptions): Remote
         // Best-effort TT bridge disposal.
       }
     }
-    await disposeTransport();
-    listeningAddress = null;
+    // P0-B：关闭与节点交接必须等待当前与遗留 ACP 子进程退出屏障，避免释放服务锁后与新 runtime 双进程重叠。
+    try {
+      try {
+        await disposeTransport(false, !hasInjectedTransportOnly);
+      } catch (error) {
+        // A timeout leaves the transport pending for one final exit check.
+        if (!(error instanceof HttpBodyError && error.code === 'ACP_PROCESS_EXIT_TIMEOUT')) throw error;
+      }
+      await awaitPreviousTransportExit(5000);
+    } finally {
+      clearLingeringExitTimer();
+    }
   };
 
+  const getActivity = () => ({
+    activeTurns: activeTurns.size,
+    activeTtTurns,
+    activeOperations: activeNodeOperations + activeTtOperations,
+    maintenance,
+    busy: isBusy() || maintenance || authTransition() || auth.isBusy() || reconnecting ||
+      pendingRequests > 0 || !!quotaInFlight || !!modelsInFlight,
+  });
+  let shutdown: Promise<void> | undefined;
   return {
-    server,
-    start,
-    close,
-    getAddress: () => listeningAddress,
-    getActiveTurnCount: () => activeTurns.size + activeTtTurns,
+    createListener,
+    refreshOfficialQuota,
+    getQuotaSnapshot: getCurrentQuotaSnapshot,
+    async resetAccount() {
+      ttAuthInvalidated = false;
+      await resetAccountRuntimeState();
+    },
+    async releaseTransport() {
+      transportResetPending = true;
+      await flushTransportReset();
+    },
+    getActivity,
+    isBusy: () => getActivity().busy,
+    close: () => shutdown ??= close(),
+    async rotateTtCredentials(secret) {
+      if (!ttBridge || closing) throw new Error('Runtime closed');
+      await ttBridge.rotateCredentials(secret);
+    },
+    registerHostSessions(ids) {
+      if (!embedded || closing || nodeOwnersCorrupted) throw ownershipConflictError();
+      const next = new Map(bindings);
+      for (const id of ids) {
+        const key = normalizeSessionOwnerKey(normalizeAcpSessionId(id));
+        assertSessionOwner(key, nodeOwner(HOST_OWNER));
+        next.set(key, HOST_OWNER);
+      }
+      if (next.size === bindings.size) return;
+      writeJsonAtomicSync(bindingsFile, Object.fromEntries(next), { mode: 0o600 });
+      for (const [key, owner] of next) bindings.set(key, owner);
+      ownedIds.clear();
+    },
   };
 }

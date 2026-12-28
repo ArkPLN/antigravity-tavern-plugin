@@ -8,6 +8,7 @@ import tls from 'node:tls';
 import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { buildWindowsCmdInvocation } from './windows-cmd.js';
 import {
   PLUGIN_VERSION, PLUGIN_COMMIT, OFFICIAL_PLUGIN_REPO_URL,
   OFFICIAL_AGY_INSTALL_SH_URL, OFFICIAL_AGY_INSTALL_PS1_URL,
@@ -43,6 +44,7 @@ export interface UpdateDeps extends FileDeps {
   agyBinPath?: string;
   execFileFn?: (file: string, args: string[], opts: {
     cwd?: string; env: NodeJS.ProcessEnv; timeout: number; windowsHide: true; encoding: 'utf8';
+    windowsVerbatimArguments?: boolean;
   }) => Promise<string | { stdout: string | Buffer; code?: number }>;
   downloadText?: (url: string) => Promise<string>;
   downloadBuffer?: (url: string) => Promise<Buffer>;
@@ -125,8 +127,11 @@ async function runRaw(d: UpdateDeps, file: string, args: string[], cwd = d.cwd, 
       env.GIT_HTTP_LOW_SPEED_TIME = String(Math.max(5, Math.min(20, Math.floor(timeout / 1000) - 2)));
     }
   }
-  const result = await (d.execFileFn ?? execute)(file, args, {
+  const shim = normalizeRuntimePlatform(d.platform) === 'win32' && /\.(cmd|bat)$/i.test(file)
+    ? buildWindowsCmdInvocation(file, args, env) : undefined;
+  const result = await (d.execFileFn ?? execute)(shim?.command ?? file, shim?.args ?? args, {
     cwd, env, timeout, windowsHide: true, encoding: 'utf8',
+    ...(shim && { windowsVerbatimArguments: true }),
   });
   if (typeof result === 'string') return result;
   if ('code' in result && result.code) throw new Error('命令执行失败');
@@ -183,7 +188,7 @@ function atomicWrite(io: typeof fs, file: string, data: string | Buffer, executa
   try {
     io.writeFileSync(tmp, data, { flag: 'wx' });
     if (executable) io.chmodSync(tmp, 0o755);
-    io.renameSync(tmp, file);
+    renameSyncWithRetry(io, tmp, file);
   } finally {
     cleanup(() => io.rmSync(tmp, { force: true }));
   }
@@ -365,15 +370,46 @@ export function detectUpdateMode(o: UpdateOptions & { target: Target }): {
 const versions = new Map<string, Promise<string>>();
 export function invalidateAgyVersionCache() { versions.clear(); }
 
-function persistentBin(env: NodeJS.ProcessEnv) {
+function persistentBin(env: NodeJS.ProcessEnv, platform = normalizeRuntimePlatform()) {
   const dir = env.AGY_TAVERN_AGY_BIN_DIR || env.AGY_REMOTE_NODE_AGY_BIN_DIR;
-  return dir ? path.join(dir, 'agy') : '';
+  return dir ? path.join(dir, platform === 'win32' ? 'agy.exe' : 'agy') : '';
+}
+
+function agyInstallPaths(env: NodeJS.ProcessEnv, windows: boolean) {
+  const home = (windows && env.USERPROFILE) || env.HOME || os.homedir();
+  const name = windows ? 'agy.exe' : 'agy';
+  const local = (env.LOCALAPPDATA ?? env.LocalAppData)?.trim();
+  return [
+    ...(windows && local ? [path.join(local, 'agy', 'bin', name)] : []),
+    path.join(home, '.local', 'bin', name), path.join(home, '.agy', 'bin', name),
+  ];
+}
+
+function configuredAgy(d: UpdateDeps, windows: boolean, persistent: string) {
+  const io = d.fs ?? fs;
+  if (persistent && io.existsSync(persistent)) return persistent;
+  if (d.agyBinPath && d.agyBinPath !== 'agy') return d.agyBinPath;
+  if (!windows) return 'agy';
+  // Match resolveAcpSpawnSpec: search each PATH directory before user installs.
+  const env = d.env ?? process.env;
+  for (const entry of (env.PATH ?? env.Path ?? env.path ?? '').split(';')) {
+    const dir = entry.trim().replace(/^"(.*)"$/, '$1');
+    if (!dir) continue;
+    for (const name of ['agy.exe', 'agy.cmd', 'agy.bat', 'agy']) {
+      const file = path.resolve(d.cwd ?? process.cwd(), dir, name);
+      try {
+        if (io.statSync(file).isFile()) return file;
+      } catch { /* Missing or inaccessible PATH entry. */ }
+    }
+  }
+  return agyInstallPaths(env, true).find(file => io.existsSync(file)) || 'agy';
 }
 
 export async function probeAgyVersion(d: UpdateDeps & { timeoutMs?: number; forceRefresh?: boolean } = {}) {
   const env = d.env ?? process.env;
-  const persistent = persistentBin(env);
-  const bin = d.agyBinPath || (persistent && (d.fs ?? fs).existsSync(persistent) ? persistent : 'agy');
+  const platform = normalizeRuntimePlatform(d.platform);
+  const persistent = persistentBin(env, platform);
+  const bin = configuredAgy(d, platform === 'win32', persistent);
   const key = path.isAbsolute(bin) ? bin : JSON.stringify([bin, d.cwd ?? process.cwd(), env.PATH]);
   const cached = versions.get(key);
   if (cached && !d.forceRefresh) return cached;
@@ -885,7 +921,10 @@ async function build(o: UpdateOptions, target: Target, root: string, docker: boo
 }
 
 const rootLaunchers = new Set([
-  '启动酒馆.bat', '启动酒馆-浏览器模式.bat', '启动远端节点.bat', '停止远端节点.bat', 'start-tavern.sh'
+  '启动本机节点.bat', '停止本机节点.bat',
+  '启动酒馆.bat', '启动酒馆-浏览器模式.bat', '启动远端节点.bat', '停止远端节点.bat',
+  '查看AGY配对串.bat', '启动TauriTavern(含AGY).bat',
+  'start-tavern.sh', 'start-tauritavern.sh', 'show-agy-pair.sh', '.agy-preserve-tt', '.agy-node-data-path',
 ]);
 
 function dirtyEntries(status: string) {
@@ -911,6 +950,58 @@ function onlyRootLicenseAdded(head: string, worktree: Buffer): boolean {
   const offset = start + prefix.length;
   const expected = head.slice(0, offset) + '      "license": "Apache-2.0",\n' + head.slice(offset);
   return worktree.equals(Buffer.from(expected));
+}
+
+// Keep in sync with Write-LocalNodeLaunchers in scripts/setup-windows.ps1.
+function writeLocalNodeLaunchers(io: typeof fs, root: string) {
+  const marker = ':: AGY-TAVERN-MANAGED-LAUNCHER';
+  const common = [
+    '@echo off',
+    marker,
+    'chcp 65001 >nul',
+    'setlocal DisableDelayedExpansion',
+    'set "PATH=%LOCALAPPDATA%\\agy\\bin;%ProgramFiles%\\nodejs;%ProgramFiles%\\Git\\cmd;%PATH%"',
+    'set "AGY_NODE=' + process.execPath.replaceAll('%', '%%') + '"',
+    'if not exist "%AGY_NODE%" set "AGY_NODE=node.exe"',
+    'set "ENTRY=%~dp0dist\\local-node\\index.mjs"',
+    'if exist "%ENTRY%" goto run',
+    'echo 找不到 dist\\local-node\\index.mjs，请先运行 npm run build 或重新安装。',
+    'set "rc=1"',
+    'goto done',
+    ':run',
+  ];
+  const finish = [
+    ':done',
+    'if not "%AGY_LOCAL_NODE_BAT_NONINTERACTIVE%"=="1" pause',
+    'exit /b %rc%',
+  ];
+  function write(name: string, commands: string[]) {
+    const file = path.join(root, name);
+    try {
+      const stat = io.lstatSync(file, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || !io.readFileSync(file, 'utf8').split(/\r?\n/).includes(marker))) return;
+      atomicWrite(io, file, [...common, ...commands, ...finish, ''].join('\r\n'));
+    } catch {
+      // Launchers are optional. Keep the published build and try the other file.
+    }
+  }
+  write('启动本机节点.bat', [
+    '"%AGY_NODE%" "%ENTRY%" start',
+    'set "rc=%errorlevel%"',
+  ]);
+  write('停止本机节点.bat', [
+    '"%AGY_NODE%" "%ENTRY%" stop',
+    'set "rc=%errorlevel%"',
+    'if not "%rc%"=="2" goto done',
+    'if "%AGY_LOCAL_NODE_BAT_NONINTERACTIVE%"=="1" goto done',
+    'set "rc=0"',
+    'set "AGY_CONFIRM="',
+    'set /p "AGY_CONFIRM=仍要强制停止本机节点吗？[y/N] "',
+    "powershell.exe -NoProfile -Command \"if ($env:AGY_CONFIRM -notin 'y','yes') { exit 1 }\"",
+    'if errorlevel 1 goto done',
+    '"%AGY_NODE%" "%ENTRY%" stop --force',
+    'set "rc=%errorlevel%"',
+  ]);
 }
 
 async function gitUpdate(o: UpdateOptions, target: Target) {
@@ -949,7 +1040,7 @@ async function gitUpdate(o: UpdateOptions, target: Target) {
   } catch { throw pullError(); }
 
   const entries = ['remote-node/index.mjs'];
-  if (target === 'plugin') entries.push('launcher/index.mjs', 'st-server-plugin/index.mjs',
+  if (target === 'plugin') entries.push('local-node/index.mjs', 'launcher/index.mjs', 'st-server-plugin/index.mjs',
     'st-ui-extension/index.js', 'st-ui-extension/manifest.json', 'st-ui-extension/style.css',
     'hooks/pre-invocation.mjs', 'hooks/pre-tool-use.mjs', 'hooks/stop.mjs');
   const valid = (dir: string, file: string) => {
@@ -977,11 +1068,15 @@ async function gitUpdate(o: UpdateOptions, target: Target) {
     await git('worktree', 'add', '--detach', stage, next);
     if (lock !== await git('rev-parse', next + ':package-lock.json') || !io.existsSync(modules)) {
       const args = ['ci', '--include=dev', '--no-audit', '--no-fund', '--ignore-scripts'];
-      if (process.platform === 'win32') {
-        await run(o, process.execPath, [path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'), ...args], stage, 300_000);
-      } else {
-        await run(o, 'npm', args, stage, 300_000);
-      }
+      const nodeDir = path.dirname(process.execPath);
+      const configured = (o.env ?? process.env).npm_execpath;
+      const npmCli = [
+        configured && /\.c?js$/i.test(configured) ? configured : '',
+        path.join(nodeDir, 'node_modules/npm/bin/npm-cli.js'),
+        path.join(nodeDir, '../lib/node_modules/npm/bin/npm-cli.js'),
+      ].find(file => file && io.existsSync(file));
+      const npm = normalizeRuntimePlatform(o.platform) === 'win32' ? 'npm.cmd' : 'npm';
+      await run(o, npmCli ? process.execPath : npm, npmCli ? [npmCli, ...args] : args, stage, 300_000);
     } else {
       io.symlinkSync(modules, stagedModules, 'junction');
       linked = true;
@@ -1001,23 +1096,26 @@ async function gitUpdate(o: UpdateOptions, target: Target) {
     if (!linked) {
       if (io.existsSync(modules)) {
         io.mkdirSync(tmp, { recursive: true });
-        io.renameSync(modules, backup);
+        renameSyncWithRetry(io, modules, backup);
         saved = true;
       }
-      io.renameSync(stagedModules, modules);
+      renameSyncWithRetry(io, stagedModules, modules);
       installed = true;
     }
     for (const file of files.keys()) io.mkdirSync(path.dirname(file), { recursive: true });
     publish(io, files);
+    if (target === 'plugin' && normalizeRuntimePlatform(o.platform) === 'win32') {
+      writeLocalNodeLaunchers(io, root);
+    }
     if (saved) cleanup(() => io.rmSync(backup, { recursive: true, force: true }));
     return result;
   } catch (error) {
     let restoreFailed = false;
     try {
-      if (installed) io.renameSync(modules, stagedModules);
+      if (installed) renameSyncWithRetry(io, modules, stagedModules);
     } catch { restoreFailed = true; }
     try {
-      if (saved) io.renameSync(backup, modules);
+      if (saved) renameSyncWithRetry(io, backup, modules);
     } catch { restoreFailed = true; }
     try {
       if (advanced) await git('reset', '--keep', previous);
@@ -1050,7 +1148,30 @@ function renameSyncWithRetry(io: typeof fs, from: string, to: string, maxAttempt
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxAttempts) {
+      if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && attempt < maxAttempts) {
+        sleepSyncMs(delayMs);
+        delayMs = Math.min(250, delayMs * 2);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+/**
+ * 回滚删除文件时对 Windows 瞬时占用做有限次短重试。
+ *
+ * 与 {@link cleanup} 不同：最终失败必须向上抛出，绝不允许静默忽略损坏残留。
+ */
+function rmSyncWithRetry(io: typeof fs, file: string, maxAttempts = 5): void {
+  let delayMs = 30;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      io.rmSync(file, { force: true });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if ((code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') && attempt < maxAttempts) {
         sleepSyncMs(delayMs);
         delayMs = Math.min(250, delayMs * 2);
         continue;
@@ -1344,6 +1465,7 @@ export function runRemoteNodeUpdate(options: UpdateOptions) { return update(opti
 export function runLocalPluginUpdate(options: UpdateOptions) { return update(options, 'plugin'); }
 
 export interface AgyUpgradeOptions extends UpdateOptions {
+  onBeforeReplaceAcp?: () => void | Promise<void>;
   onReloadAcp?: () => void | Promise<void>;
 }
 
@@ -1356,18 +1478,20 @@ export function runAgyCliUpgrade(o: AgyUpgradeOptions): Promise<RemoteNodeAgyUpg
   return exclusive('AGY_UPGRADE', o, async () => {
     const io = o.fs ?? fs;
     const env = o.env ?? process.env;
-    const windows = normalizeRuntimePlatform(o.platform) === 'win32';
-    const persistent = persistentBin(env);
-    const hadPersistent = !!persistent && io.existsSync(persistent);
-    const current = hadPersistent ? persistent : o.agyBinPath || 'agy';
+    const platform = normalizeRuntimePlatform(o.platform);
+    const windows = platform === 'win32';
+    const persistent = persistentBin(env, platform);
+    const installPaths = agyInstallPaths(env, windows);
+    const current = configuredAgy(o, windows, persistent);
     const original = path.isAbsolute(current) ? current
       : /[\\/]/.test(current) ? path.resolve(o.cwd ?? process.cwd(), current) : await locateAgy(o, windows);
     const bin = io.realpathSync(original);
-    const target = persistent || bin;
+    // A batch launcher is text. Install the executable beside it, never over it.
+    const shim = windows && /\.(cmd|bat)$/i.test(bin);
+    const target = persistent || (shim ? path.join(path.dirname(bin), 'agy.exe') : bin);
     const targetDir = path.dirname(target);
     const installerTarget = path.join(targetDir, windows ? 'agy.exe' : 'agy');
-    const home = env.HOME || os.homedir();
-    const candidates = [installerTarget, path.join(home, '.local/bin/agy'), path.join(home, '.agy/bin/agy'),
+    const candidates = [installerTarget, ...installPaths,
       o.agyBinPath, original].filter((file, i, arr): file is string => !!file && file !== target && arr.indexOf(file) === i);
     function fingerprint(file: string) {
       if (!io.existsSync(file)) return '';
@@ -1382,19 +1506,24 @@ export function runAgyCliUpgrade(o: AgyUpgradeOptions): Promise<RemoteNodeAgyUpg
     const temp = io.mkdtempSync(path.join(o.tmpDir ?? os.tmpdir(), 'agy-cli-upgrade-'));
     const script = path.join(temp, windows ? 'install.ps1' : 'install.sh');
     const suffix = '.bak.' + randomUUID();
-    const movedToBackup = !(persistent && !hadPersistent);
+    const movedToBackup = io.existsSync(target);
     const backup = target + suffix;
     const initial = fingerprint(bin);
     let newVersion = '';
     let phase = '官方安装器执行失败';
     let backupReady = false;
     let upgraded = false;
+    let stopped = false;
     try {
       io.writeFileSync(script, installer, { flag: 'wx', mode: 0o600 });
       io.mkdirSync(targetDir, { recursive: true });
+      if (o.onBeforeReplaceAcp) {
+        await o.onBeforeReplaceAcp();
+        stopped = true;
+      }
       const saved = io.readFileSync(movedToBackup ? target : bin);
       if (movedToBackup) {
-        io.renameSync(target, backup);
+        renameSyncWithRetry(io, target, backup);
       } else {
         atomicWrite(io, backup, saved, !windows);
       }
@@ -1422,20 +1551,26 @@ export function runAgyCliUpgrade(o: AgyUpgradeOptions): Promise<RemoteNodeAgyUpg
         upgraded = true;
       } catch {
         try {
-          cleanup(() => io.rmSync(target, { force: true }));
-          for (const file of candidates) {
-            if (file !== bin && before.get(file) === '' && io.existsSync(file)) {
-              cleanup(() => io.rmSync(file, { force: true }));
+          // 回滚删除目标绝不能吞错：特别是首次安装（目标原本不存在）时，安装器可能
+          // 已写入损坏二进制；静默忽略删除失败会残留坏文件却报告 rolledBack: true
+          // 并重启 ACP。瞬时锁码有限重试，仍失败或删除后文件仍存在必须抛给外层
+          // catch（置 stopped=false 并返回 AGY_ROLLBACK_FAILED，绝不重载 ACP）。
+          for (const file of [target, ...candidates.filter(file => file !== bin && before.get(file) === '')]) {
+            if (file !== target && !io.existsSync(file)) continue;
+            rmSyncWithRetry(io, file);
+            if (io.existsSync(file)) {
+              throw new Error('回滚删除后目标文件仍然存在');
             }
           }
           if (movedToBackup) {
-            io.renameSync(backup, target);
+            renameSyncWithRetry(io, backup, target);
           } else {
             // Never rename across mounts or replace an unchanged image binary.
             if (initial !== fingerprint(bin)) atomicWrite(io, bin, saved, !windows);
             cleanup(() => io.unlinkSync(backup));
           }
         } catch {
+          stopped = false; // Do not restart ACP with a potentially broken binary.
           throw new UpdateError(500, 'AGY_ROLLBACK_FAILED', phase + '，自动回滚失败，请检查二进制文件和备份。', undefined, false);
         }
         throw new UpdateError(500, 'AGY_UPGRADE_FAILED', phase + '，已自动回滚至原版本，服务未受影响。', undefined, true);
@@ -1443,6 +1578,9 @@ export function runAgyCliUpgrade(o: AgyUpgradeOptions): Promise<RemoteNodeAgyUpg
     } finally {
       invalidateAgyVersionCache();
       cleanup(() => io.rmSync(temp, { force: true, recursive: true }));
+      if (stopped && !upgraded) {
+        try { await o.onReloadAcp?.(); } catch { /* Preserve the original upgrade error. */ }
+      }
     }
     try {
       await o.onReloadAcp?.();

@@ -1,4 +1,7 @@
+import { normalizeLanAccess } from '../shared/ui/acp-normalizers.js';
+import type { LanAccessUpdateRequest } from '../shared/ui/acp-types.js';
 import {
+  allowsRemoteWebLogin,
   classifyEndpointSecurity,
   decodeRemoteNodePairingUri,
   REMOTE_NODE_PAIRING_URI_PREFIX,
@@ -18,10 +21,15 @@ import type {
   ToolPromptSyncRequest,
   ToolPromptSyncResponse,
 } from '../shared/prompt-layers';
+import {
+  normalizeAcpContextBreakdown,
+  normalizeAcpSessionRefreshHint,
+} from '../shared/ui/acp-normalizers';
 import type {
   AcpAuthStatusResponse,
   AcpAutoRefreshConfig,
   AcpCacheFreshnessInfo,
+  AcpContextBreakdown,
   AcpContextUsage,
   AcpKeepAliveConfig,
   AcpKeepAliveNowRequest,
@@ -29,11 +37,16 @@ import type {
   AcpLogsClearResponse,
   AcpLogsDebugResponse,
   AcpLogsResponse,
+  AcpNodePairingExportResponse,
+  NodePromptProfileResponse,
+  NodePromptProfileSnapshot,
+  NodePromptProfileUpdateRequest,
   AcpPreferencesPatch,
   AcpPreferencesResponse,
   AcpPromptsResponse,
   AcpQuotaRefreshResponse,
   AcpSessionPolicy,
+  AcpSessionRefreshHint,
   AcpTurnErrorEvent,
   OfficialQuotaSnapshot,
 } from '../shared/ui/acp-types';
@@ -560,6 +573,10 @@ export interface TtCapabilities {
   ttClientIsolation?: boolean;
   ttConsole?: boolean;
   usageDelta?: boolean;
+  quotaRefresh?: boolean;
+  pairingReset?: boolean;
+  hostLanAccess?: boolean;
+  promptProfileVersion?: number;
 }
 
 export interface BridgeInfo {
@@ -599,8 +616,10 @@ export interface StatusResult extends BridgeInfo {
   remoteAuthState?: 'authenticated' | 'unauthenticated' | 'unknown';
   quota?: OfficialQuotaSnapshot | null;
   contextUsage?: AcpContextUsage | null;
+  contextBreakdown?: AcpContextBreakdown | null;
   cacheFreshness?: AcpCacheFreshnessInfo | null;
   sessionTurnCount?: number;
+  sessionRefreshHint?: AcpSessionRefreshHint | null;
   acpSessionPolicy?: AcpSessionPolicy;
   acpAutoCleanOnDirty?: boolean;
   acpAutoRefresh?: AcpAutoRefreshConfig;
@@ -608,6 +627,7 @@ export interface StatusResult extends BridgeInfo {
   compatAssistantPrefill?: boolean;
   keepAlivePendingOnce?: boolean;
   lastTurnError?: TtLastTurnError | null;
+  nodePromptProfile?: NodePromptProfileSnapshot | null;
 }
 export interface TtLastTurnError extends AcpTurnErrorEvent {
   seq: number;
@@ -628,7 +648,8 @@ export interface TtApplyConfigResponse {
   ok: true;
   revision: string | number;
   runtimeGeneration: string;
-  promptLayers: AcpPromptLayersApiPayload;
+  idempotent?: boolean;
+  promptLayers?: AcpPromptLayersApiPayload | AcpPromptLayersConfig;
   preferences: AcpPreferencesResponse;
 }
 interface ModelSelection {
@@ -783,6 +804,22 @@ function statusKind(status: number, path: string, serverCode?: string): BridgeEr
   }
 }
 
+function parseOptionalContextBreakdown(raw: unknown): AcpContextBreakdown | null {
+  if (!object(raw)) return null;
+  const requiredFields = [
+    'prefixSystemTokens',
+    'inlineSystemTokens',
+    'userTokens',
+    'assistantTokens',
+    'frameworkOverheadTokens',
+  ] as const;
+  for (const field of requiredFields) {
+    const val = raw[field];
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return null;
+  }
+  return normalizeAcpContextBreakdown(raw);
+}
+
 function isBrowserOffline(): boolean {
   try {
     const nav = (globalThis as { navigator?: { onLine?: boolean } }).navigator;
@@ -822,6 +859,7 @@ export class TtNodeClient {
   private readonly fetchImpl?: typeof fetch;
   private readonly onUnauthorized?: (endpoint: string) => void;
   private readonly defaultTimeoutMs: number;
+  private hostRestartUntil = 0;
 
   constructor(options: TtNodeClientOptions) {
     const normalized = normalizeNodeEndpoint(options.endpoint);
@@ -888,6 +926,8 @@ export class TtNodeClient {
             : statusKind(res.status, path, serverCode);
           const retryAfterSec = kind === 'rate_limited' ? retryDelay(res.headers.get('Retry-After')) : null;
           if (kind === 'unauthorized' && ui && init.auth === 'ui') {
+            // During a confirmed ST reload, retry transient proxy failures without deleting the pairing.
+            if (!serverCode && Date.now() < this.hostRestartUntil) throw new ExternalBridgeError('network');
             try { this.onUnauthorized?.(this.baseEndpoint); } catch { /* Caller callback must not break revocation flow. */ }
           }
           throw new ExternalBridgeError(kind, res.status, retryAfterSec, serverMessage ?? kind, serverCode);
@@ -951,12 +991,24 @@ export class TtNodeClient {
     }
   }
 
-  getStatus(chatKey?: string, signal?: AbortSignal) {
+  async getStatus(chatKey?: string, signal?: AbortSignal): Promise<StatusResult> {
     const query = chatKey ? '?chatKey=' + encodeURIComponent(chatKey) : '';
-    return this.request<StatusResult>('/tt/ui/status' + query, { method: 'GET', auth: 'ui', signal },
+    const raw = await this.request<StatusResult>('/tt/ui/status' + query, { method: 'GET', auth: 'ui', signal },
       v => info(v) && str(v.activeChatKey) && bool(v.acpConnected) &&
         (v.acpSessionId === null || str(v.acpSessionId)) && str(v.selectedModel) &&
         bool(v.busy) && bool(v.acpAvailable));
+    const hasBreakdown = Object.prototype.hasOwnProperty.call(raw, 'contextBreakdown');
+    const hasRefreshHint = Object.prototype.hasOwnProperty.call(raw, 'sessionRefreshHint');
+    if (!hasBreakdown && !hasRefreshHint) return raw;
+    return {
+      ...raw,
+      ...(hasBreakdown
+        ? { contextBreakdown: raw.contextBreakdown == null ? null : parseOptionalContextBreakdown(raw.contextBreakdown) }
+        : {}),
+      ...(hasRefreshHint
+        ? { sessionRefreshHint: raw.sessionRefreshHint == null ? null : normalizeAcpSessionRefreshHint(raw.sessionRefreshHint) }
+        : {}),
+    };
   }
 
   getModels({ refresh, signal }: { refresh?: boolean; signal?: AbortSignal } = {}) {
@@ -1084,6 +1136,22 @@ export class TtNodeClient {
     );
   }
 
+  getPromptProfile(signal?: AbortSignal) {
+    return this.request<NodePromptProfileResponse>(
+      '/tt/ui/prompt-profile',
+      { method: 'GET', auth: 'ui', signal, requireEngineMode: false },
+      v => bool(v.ok) && object(v.promptProfile),
+    );
+  }
+
+  updatePromptProfile(patch: NodePromptProfileUpdateRequest, signal?: AbortSignal) {
+    return this.request<NodePromptProfileResponse>(
+      '/tt/ui/prompt-profile',
+      { method: 'POST', auth: 'ui', body: patch as unknown as Json, signal, requireEngineMode: false },
+      v => bool(v.ok),
+    );
+  }
+
   triggerKeepAliveNow(payload: AcpKeepAliveNowRequest = {}, signal?: AbortSignal) {
     return this.request<AcpKeepAliveNowResponse>(
       '/tt/ui/keepalive-now',
@@ -1100,7 +1168,7 @@ export class TtNodeClient {
     return this.request<AcpPromptLayersApiPayload>(
       '/tt/ui/prompt-layers' + (qs ? '?' + qs : ''),
       { method: 'GET', auth: 'ui', signal, requireEngineMode: false },
-      v => bool(v.ok) && object(v.config),
+      v => (v.ok === undefined || v.ok === true) && object(v.config),
     );
   }
 
@@ -1202,6 +1270,23 @@ export class TtNodeClient {
     );
   }
 
+  async getHostLanAccess(signal?: AbortSignal) {
+    if (!allowsRemoteWebLogin(this.baseEndpoint)) throw new ExternalBridgeError('insecure_transport_forbidden');
+    const data = await this.request<Record<string, unknown>>('/tt/ui/host/lan-access',
+      { method: 'GET', auth: 'ui', signal, requireEngineMode: false },
+      v => bool(v.ok) && bool(v.supported) && bool(v.enabled));
+    return normalizeLanAccess({ ...data, allowNoPassword: false });
+  }
+
+  async updateHostLanAccess(payload: LanAccessUpdateRequest, signal?: AbortSignal) {
+    if (!allowsRemoteWebLogin(this.baseEndpoint)) throw new ExternalBridgeError('insecure_transport_forbidden');
+    const data = await this.request<Record<string, unknown>>('/tt/ui/host/lan-access',
+      { method: 'POST', auth: 'ui', body: { ...payload }, signal, requireEngineMode: false, timeoutMs: 15_000 },
+      v => bool(v.ok) && bool(v.supported) && bool(v.enabled));
+    if (data.ok === true && data.restarting === true) this.hostRestartUntil = Date.now() + 45_000;
+    return normalizeLanAccess({ ...data, allowNoPassword: false });
+  }
+
   refreshQuota(signal?: AbortSignal) {
     return this.request<AcpQuotaRefreshResponse>(
       '/tt/ui/quota/refresh',
@@ -1269,6 +1354,32 @@ export class TtNodeClient {
       '/tt/ui/restart',
       { method: 'POST', auth: 'ui', body: {}, signal, requireEngineMode: false },
       v => bool(v.ok),
+    );
+  }
+
+  preparePairingReset(signal?: AbortSignal) {
+    return this.request<{ operationId: string; nextUiToken: string; nextDeviceKey: string }>(
+      '/tt/ui/pairing/reset/prepare',
+      { method: 'POST', auth: 'ui', body: {}, signal, requireEngineMode: false },
+      v => v.ok === true && str(v.operationId) && !!v.operationId &&
+        isValidBridgeSecretToken(v.nextUiToken) && isValidBridgeSecretToken(v.nextDeviceKey),
+    );
+  }
+
+  commitPairingReset(operationId: string) {
+    return this.request<{ ok: true }>('/tt/ui/pairing/reset/commit',
+      { method: 'POST', auth: 'ui', body: { operationId }, requireEngineMode: false }, v => v.ok === true);
+  }
+
+  exportPairing(options: { name?: string; endpoint?: string } = {}, signal?: AbortSignal) {
+    const body: Json = {
+      ...(options.name ? { name: options.name } : {}),
+      ...(options.endpoint ? { endpoint: options.endpoint } : {}),
+    };
+    return this.request<AcpNodePairingExportResponse>(
+      '/tt/ui/pairing/export',
+      { method: 'POST', auth: 'ui', body, signal, requireEngineMode: false },
+      v => v.ok === true && str(v.pairingUri) && v.pairingUri.trim().length > 0,
     );
   }
 }

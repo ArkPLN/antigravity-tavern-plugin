@@ -4,6 +4,13 @@ import type {
   AcpUsageStats,
 } from '../acp-driver/types.js';
 import type { NarrativeToolGuardrailMode } from '../acp-driver/workspace-guard.js';
+import type {
+  AcpPromptProfileDegradedReason,
+  AcpPromptProfileTier,
+  NodePromptProfileSnapshot,
+  NodePromptProfileUpdateRequest,
+  SessionPromptBinding,
+} from './prompt-profile.js';
 import type { OfficialQuotaSnapshot } from './protocol.js';
 import type { AcpPromptTurn } from '../st-server-plugin/acp-prompt-inspector.js';
 
@@ -41,13 +48,15 @@ export interface RemoteNodeRecord {
   lastKnownEmail?: string;
   endpoint: string;
   secret: string;
+  /** Present only while the remote commit outcome is unknown. Never part of public state. */
+  previousSecret?: string;
   tlsCaPath?: string;
   allowInsecurePublicHttp?: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
-export type RemoteNodePublicRecord = Omit<RemoteNodeRecord, 'secret'> & {
+export type RemoteNodePublicRecord = Omit<RemoteNodeRecord, 'secret' | 'previousSecret'> & {
   hasSecret: boolean;
 };
 
@@ -64,8 +73,11 @@ export interface RemoteNodeCapabilities {
   cancel: boolean;
   workspaceSync: boolean;
   quotaRefresh: boolean;
+  pairingReset?: boolean;
   transcript: boolean;
   tailDispatch: boolean;
+  /** 支持节点级官方提示词档位管理（版本号 >= 1）。 */
+  promptProfileVersion?: number;
 }
 
 export type UpdateMode = 'git' | 'docker-hot' | 'docker-readonly' | 'release-bundle' | 'readonly';
@@ -93,7 +105,18 @@ export interface RemoteNodeHealthResponse {
   capabilities: RemoteNodeCapabilities;
   agyAvailable: boolean;
   workspaceManifestHash?: string;
+  /** 节点当前官方提示词档位快照（旧节点缺省）。 */
+  promptProfile?: NodePromptProfileSnapshot;
 }
+
+export interface RemoteNodePromptProfileResponse {
+  ok: boolean;
+  promptProfile: NodePromptProfileSnapshot;
+  processRestarted?: boolean;
+  sessionResetRequired?: boolean;
+}
+
+export type RemoteNodePromptProfileUpdateRequest = NodePromptProfileUpdateRequest;
 
 export interface RemoteNodeUpdateCheckResponse {
   ok: boolean;
@@ -211,6 +234,10 @@ export interface RemoteEnsureSessionRequest {
   modelId?: string;
   systemPromptAppend?: string;
   toolGuardrailMode?: NarrativeToolGuardrailMode;
+  /** 本轮 PreToolUse 会话级只读授权作用域（`global` / `chat-xxx` / `null`）。 */
+  toolReadScopeDir?: string | null;
+  /** 本轮 PreToolUse 是否允许读取受管 Skill 文档（`agy-tp-*`）。 */
+  toolReadAllowManagedSkills?: boolean;
   forceNew?: boolean;
 }
 
@@ -221,6 +248,11 @@ export interface RemoteEnsureSessionResponse {
   recreated: boolean;
   resumed: boolean;
   workspaceManifestHash?: string;
+  /** 节点本次实际生效的提示词档位与快照。 */
+  effectivePromptProfile?: AcpPromptProfileTier;
+  promptProfileDegradedReason?: AcpPromptProfileDegradedReason | null;
+  promptProfile?: NodePromptProfileSnapshot;
+  promptBinding?: SessionPromptBinding;
 }
 
 export interface RemoteTurnPromptRequest {
@@ -230,12 +262,15 @@ export interface RemoteTurnPromptRequest {
   text: string;
   modelId?: string;
   tailDispatchText?: string;
+  toolGuardrailMode?: NarrativeToolGuardrailMode;
+  toolReadScopeDir?: string | null;
+  toolReadAllowManagedSkills?: boolean;
 }
 
 export type RemoteTurnSseEvent =
   | { type: 'thought'; text: string }
   | { type: 'content'; text: string }
-  | { type: 'usage'; contextUsage: AcpContextUsage }
+  | { type: 'usage'; contextUsage?: AcpContextUsage; turnUsage?: AcpUsageStats }
   | {
       type: 'done';
       stopReason: string;
@@ -1049,26 +1084,21 @@ export function validateTlsCaPem(raw: unknown): ValidateTlsCaPemResult {
     };
   }
 
-  const beginIdx = normalizedPem.indexOf(PEM_BEGIN_MARKER);
-  const endIdx = normalizedPem.indexOf(PEM_END_MARKER);
-  if (beginIdx === -1 || endIdx === -1 || beginIdx >= endIdx) {
-    return {
-      ok: false,
-      code: 'PAIRING_URI_INVALID_CA_PEM',
-      message: 'TLS CA certificate must contain valid BEGIN/END CERTIFICATE PEM markers in order.',
-    };
+  if (/PRIVATE\s+KEY/i.test(normalizedPem)) {
+    return { ok: false, code: 'PAIRING_URI_INVALID_CA_PEM', message: 'TLS CA must not contain a private key.' };
   }
-
-  const bodyBetween = normalizedPem.slice(beginIdx + PEM_BEGIN_MARKER.length, endIdx).trim();
-  if (!bodyBetween) {
-    return {
-      ok: false,
-      code: 'PAIRING_URI_INVALID_CA_PEM',
-      message: 'TLS CA certificate PEM body is empty.',
-    };
+  // Shared browser/Node validation checks the PEM envelope and base64.
+  // Certificate chain validation remains the TLS stack's responsibility.
+  const blocks = normalizedPem.match(/-----BEGIN CERTIFICATE-----[A-Za-z0-9+/ \n]+={0,2}[ \n]*-----END CERTIFICATE-----/g) ?? [];
+  if (!blocks.length || blocks.length !== normalizedPem.split(PEM_BEGIN_MARKER).length - 1 ||
+    blocks.length !== normalizedPem.split(PEM_END_MARKER).length - 1 ||
+    blocks.some(block => {
+      const body = block.slice(PEM_BEGIN_MARKER.length, -PEM_END_MARKER.length).replace(/\s/g, '');
+      return !body || body.length % 4 !== 0;
+    })) {
+    return { ok: false, code: 'PAIRING_URI_INVALID_CA_PEM', message: 'Invalid TLS CA certificate PEM block.' };
   }
-
-  return { ok: true, normalizedPem };
+  return { ok: true, normalizedPem: blocks.join('\n') };
 }
 
 export function encodeRemoteNodePairingUri(input: {

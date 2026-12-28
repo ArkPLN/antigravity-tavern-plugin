@@ -43,16 +43,29 @@ export function writeLauncherErrorLog(message, env = process.env, platform = pro
   }
 }
 
+export function shouldSkipLocalNode(cfg) {
+  return cfg?.clientMode === 'remote-only' || cfg?.nodePort === 0;
+}
+
 export function readTtLauncherProfile(profilePath = resolveTtLauncherProfilePath()) {
   if (!fs.existsSync(profilePath)) {
     throw new Error('Missing TauriTavern launcher profile: ' + profilePath);
   }
   const parsed = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+  const clientMode = parsed.clientMode === 'remote-only' ? 'remote-only' : 'full';
   const ttExe = typeof parsed.ttExe === 'string' ? parsed.ttExe.trim() : '';
   const repoDir = typeof parsed.repoDir === 'string' ? parsed.repoDir.trim() : '';
   const bindHost = typeof parsed.bindHost === 'string' && parsed.bindHost.trim() ? parsed.bindHost.trim() : '127.0.0.1';
+  const hasExplicitZeroPort =
+    parsed.nodePort === 0 || (typeof parsed.nodePort === 'string' && parsed.nodePort.trim() === '0');
   const rawPort = Number(parsed.nodePort);
-  const nodePort = Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535 ? rawPort : 18767;
+  const nodePort = hasExplicitZeroPort
+    ? 0
+    : Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+      ? rawPort
+      : clientMode === 'remote-only'
+        ? 0
+        : 18767;
   const nodeDataDir =
     typeof parsed.nodeDataDir === 'string' && parsed.nodeDataDir.trim()
       ? parsed.nodeDataDir.trim()
@@ -60,10 +73,10 @@ export function readTtLauncherProfile(profilePath = resolveTtLauncherProfilePath
   if (!ttExe || !fs.existsSync(ttExe)) {
     throw new Error('TauriTavern executable not found: ' + ttExe);
   }
-  if (!repoDir) {
+  if (!repoDir && clientMode !== 'remote-only' && nodePort > 0) {
     throw new Error('Missing repoDir in launcher profile');
   }
-  return { ttExe, repoDir, bindHost, nodePort, nodeDataDir };
+  return { clientMode, ttExe, repoDir, bindHost, nodePort, nodeDataDir };
 }
 
 export function readExpectedInstanceId(nodeDataDir) {
@@ -158,11 +171,11 @@ function parseLinuxHexIpv4(hexIp) {
   return bytes.join('.');
 }
 
-export function getPortListenAddresses(port, platform = process.platform) {
+export function getPortListenAddresses(port, platform = process.platform, run = spawnSync) {
   const addrs = new Set();
   if (platform === 'win32') {
     try {
-      const res = spawnSync('netstat.exe', ['-ano'], {
+      const res = run('netstat.exe', ['-ano'], {
         encoding: 'utf8',
         windowsHide: true,
         timeout: 4000,
@@ -177,6 +190,33 @@ export function getPortListenAddresses(port, platform = process.platform) {
       }
     } catch {
       // Ignore probe error.
+    }
+    return [...addrs];
+  }
+  if (platform === 'darwin') {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return [];
+    for (const bin of ['lsof', '/usr/sbin/lsof']) {
+      try {
+        const res = run(bin, ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fn'], {
+          encoding: 'utf8',
+          timeout: 4000,
+        });
+        if (res?.error?.code === 'ENOENT') continue;
+        if (res?.status === 0 && res.stdout) {
+          for (const rawLine of res.stdout.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line.startsWith('n')) continue;
+            const name = line.slice(1).trim();
+            const m = name.match(/^(\[[^\]]+\]|[^:\s]+):(\d+)$/);
+            if (!m || Number(m[2]) !== port) continue;
+            const rawHost = m[1].replace(/^\[|\]$/g, '');
+            addrs.add(rawHost === '*' ? '0.0.0.0' : rawHost);
+          }
+        }
+        break;
+      } catch {
+        break;
+      }
     }
     return [...addrs];
   }
@@ -341,6 +381,53 @@ export function hasRunningPeerExecutable(ttExe, platform = process.platform, run
       }
     }
   }
+  if (platform === 'darwin') {
+    if (!ttExe) return false;
+    let targetReal = path.posix.resolve(ttExe);
+    try {
+      targetReal = proc.realpathSync(ttExe);
+    } catch {
+      // Fall back to resolved path when target is not locally present (e.g. unit tests).
+    }
+    const targetNorm = path.posix.normalize(ttExe);
+    const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    const psArgs = uid !== undefined ? ['-u', String(uid), '-o', 'comm='] : ['-axo', 'comm='];
+    try {
+      const res = run('ps', psArgs, {
+        encoding: 'utf8',
+        timeout: 4000,
+      });
+      if (!res?.error && res?.status === 0 && typeof res.stdout === 'string') {
+        for (const rawLine of res.stdout.split(/\r?\n/)) {
+          const candidate = rawLine.trim();
+          if (!candidate) continue;
+          if (candidate === ttExe || candidate === targetReal || path.posix.normalize(candidate) === targetNorm) {
+            return true;
+          }
+          try {
+            if (proc.realpathSync(candidate) === targetReal) return true;
+          } catch {
+            // Ignore unresolvable candidate paths.
+          }
+        }
+        return false;
+      }
+    } catch {
+      // Fall through to pgrep fallback below.
+    }
+    try {
+      const name = path.posix.basename(targetReal);
+      if (!name) return false;
+      const pgrepArgs = uid !== undefined ? ['-u', String(uid), '-x', name] : ['-x', name];
+      const res = run('pgrep', pgrepArgs, {
+        encoding: 'utf8',
+        timeout: 4000,
+      });
+      return !res?.error && res?.status === 0;
+    } catch {
+      return false;
+    }
+  }
   return false;
 }
 
@@ -473,12 +560,13 @@ export async function runCompanionLauncher(options = {}) {
   const checkBindScopeFn = options.checkBindScope ?? checkPortBindCompatible;
   const maxHealthAttempts = typeof options.maxHealthAttempts === 'number' ? options.maxHealthAttempts : 40;
   const platform = options.platform ?? process.platform;
-  const dataDir = path.resolve(cfg.repoDir, cfg.nodeDataDir);
+  const skipLocalNode = shouldSkipLocalNode(cfg);
+  const dataDir = cfg.repoDir ? path.resolve(cfg.repoDir, cfg.nodeDataDir) : path.resolve(cfg.nodeDataDir);
   const readInstanceId = () => options.expectedInstanceId ?? readExpectedInstanceId(dataDir);
-  const expectedInstanceId = readInstanceId();
+  const expectedInstanceId = skipLocalNode ? '' : readInstanceId();
   let startup = new AbortController();
 
-  const nodeEntry = path.join(cfg.repoDir, 'dist', 'remote-node', 'index.mjs');
+  const nodeEntry = cfg.repoDir ? path.join(cfg.repoDir, 'dist', 'remote-node', 'index.mjs') : '';
   let ownedNode = null;
   let ownedPgid = null;
   let ownedExited = false;
@@ -517,7 +605,7 @@ export async function runCompanionLauncher(options = {}) {
 
   let startedOwnedNode = false;
   try {
-    if (!fs.existsSync(nodeEntry)) {
+    if (!skipLocalNode && (!nodeEntry || !fs.existsSync(nodeEntry))) {
       throw new Error(`Missing remote-node entry: ${nodeEntry}`);
     }
 
@@ -560,6 +648,27 @@ export async function runCompanionLauncher(options = {}) {
       ttController.abort();
     });
     ttChild.once('error', (err) => failLaunch(err.message));
+
+    if (skipLocalNode) {
+      await new Promise((resolve, reject) => {
+        const { signal } = ttController;
+        const settle = () => {
+          if (signal.reason?.name === 'AbortError') resolve();
+          else reject(signal.reason);
+        };
+        if (signal.aborted) {
+          settle();
+          return;
+        }
+        signal.addEventListener('abort', settle, { once: true });
+      });
+      return {
+        reusedExistingNode: false,
+        startedOwnedNode: false,
+        skippedLocalNode: true,
+        nodePort: cfg.nodePort,
+      };
+    }
 
     const timeout = () => new Error(`Timed out waiting for remote-node health check on port ${cfg.nodePort}`);
     const premature = (code) => new Error(
@@ -738,14 +847,15 @@ export async function runCompanionLauncher(options = {}) {
 export function launchDetachedCompanion(options = {}) {
   const profilePath = options.profilePath ?? resolveTtLauncherProfilePath();
   const cfg = options.profile ?? readTtLauncherProfile(profilePath);
-  const nodeEntry = path.join(cfg.repoDir, 'dist', 'remote-node', 'index.mjs');
-  if (!fs.existsSync(nodeEntry)) {
+  const skipLocalNode = shouldSkipLocalNode(cfg);
+  const nodeEntry = cfg.repoDir ? path.join(cfg.repoDir, 'dist', 'remote-node', 'index.mjs') : '';
+  if (!skipLocalNode && (!nodeEntry || !fs.existsSync(nodeEntry))) {
     throw new Error(`Missing remote-node entry: ${nodeEntry}`);
   }
   const scriptPath = options.scriptPath ?? fileURLToPath(import.meta.url);
   const spawnFn = options.spawn ?? spawn;
   const child = spawnFn(process.execPath, [scriptPath], {
-    cwd: cfg.repoDir,
+    cwd: cfg.repoDir || path.dirname(cfg.ttExe),
     detached: true,
     stdio: 'ignore',
     windowsHide: true,

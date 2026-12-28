@@ -172,6 +172,44 @@ for (const { dir, files } of targets) {
   for (const name of files) checkFile(path.join(dir, name));
 }
 
+const RENAME_RETRY_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+let renameSleepArray;
+function sleepSyncMs(ms) {
+  if (ms <= 0) return;
+  try {
+    if (renameSleepArray === undefined) {
+      renameSleepArray = typeof SharedArrayBuffer === 'function'
+        ? new Int32Array(new SharedArrayBuffer(4))
+        : null;
+    }
+    if (renameSleepArray) {
+      Atomics.wait(renameSleepArray, 0, 0, ms);
+      return;
+    }
+  } catch {
+    // Fallback below.
+  }
+  const deadline = Date.now() + Math.min(ms, 50);
+  while (Date.now() < deadline) {
+    // Bounded busy-wait fallback.
+  }
+}
+
+function renameSyncWithRetry(src, dest, maxAttempts = 5, baseDelayMs = 20) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (error) {
+      const code = error && typeof error === 'object' ? String(error.code ?? '') : '';
+      if (!RENAME_RETRY_CODES.has(code) || attempt === maxAttempts) {
+        throw error;
+      }
+      sleepSyncMs(baseDelayMs * attempt);
+    }
+  }
+}
+
 const published = [];
 const retained = new Set();
 try {
@@ -220,7 +258,7 @@ try {
   for (const change of changes) {
     checkDirectory(path.dirname(change.dest));
     checkFile(change.dest);
-    fs.renameSync(change.src, change.dest);
+    renameSyncWithRetry(change.src, change.dest);
     published.push(change);
   }
 } catch (error) {
@@ -228,7 +266,7 @@ try {
   for (const { work, dest, backup } of published.reverse()) {
     try {
       checkDirectory(path.dirname(dest));
-      if (backup) fs.renameSync(backup, dest);
+      if (backup) renameSyncWithRetry(backup, dest);
       else fs.unlinkSync(dest);
     } catch (restoreError) {
       retained.add(work);

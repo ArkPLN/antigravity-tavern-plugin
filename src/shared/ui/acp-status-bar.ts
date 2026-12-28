@@ -1394,22 +1394,25 @@ export function mountAcpStatusBar(
     card.append(head);
 
     const bd = lastContextBreakdown;
+    const hasBreakdown = bd !== null;
     const prefixTokens = bd ? bd.prefixSystemTokens : 0;
     const inlineTokens = bd ? bd.inlineSystemTokens : 0;
     const userTokens = bd ? bd.userTokens : 0;
     const assistantTokens = bd ? bd.assistantTokens : 0;
-    const overheadTokens = bd ? bd.frameworkOverheadTokens : used;
+    const overheadTokens = bd ? bd.frameworkOverheadTokens : 0;
     const remainTokens = size > 0 ? Math.max(0, size - used) : 0;
 
-    // 多色分段进度条（占整个窗口容量比例）
+    // 多色分段进度条（占整个窗口容量比例；缺少构成明细时仅展示单色总占用条，绝不把 100% 误归咎给 ACP 框架）
     const bar = createNode(doc, 'div', 'agy-popover-bar');
-    const segDefs: Array<[number, string]> = [
-      [prefixTokens, '#f97316'],
-      [inlineTokens, '#8b9dc3'],
-      [userTokens, '#a855f7'],
-      [assistantTokens, '#60a5fa'],
-      [overheadTokens, '#64748b'],
-    ];
+    const segDefs: Array<[number, string]> = hasBreakdown
+      ? [
+          [prefixTokens, '#f97316'],
+          [inlineTokens, '#8b9dc3'],
+          [userTokens, '#a855f7'],
+          [assistantTokens, '#60a5fa'],
+          [overheadTokens, '#64748b'],
+        ]
+      : [[used, '#3b82f6']];
     for (const [tokens, color] of segDefs) {
       if (size <= 0 || tokens <= 0) continue;
       const seg = createNode(doc, 'i', 'agy-popover-seg');
@@ -1419,16 +1422,23 @@ export function mountAcpStatusBar(
     }
     card.append(bar);
 
-    // 两列明细分项（总和严格等于 ACP 实测 used + 剩余可用 = size）
+    // 两列明细分项（有构成明细时总和严格等于 ACP 实测 used + 剩余可用 = size；
+    // 旧远端节点未下发构成明细时仅展示已用上下文与剩余可用，避免误将 100% 归入 ACP 框架）
     const grid = createNode(doc, 'div', 'agy-popover-grid-2');
-    const rows: Array<{ label: string; tokens: number; color: string; accent?: boolean }> = [
-      { label: '前缀系统', tokens: prefixTokens, color: '#f97316' },
-      { label: '内联注入', tokens: inlineTokens, color: '#8b9dc3' },
-      { label: '用户消息', tokens: userTokens, color: '#a855f7' },
-      { label: '模型回复', tokens: assistantTokens, color: '#60a5fa' },
-      { label: 'ACP 框架', tokens: overheadTokens, color: '#64748b' },
-      { label: '剩余可用', tokens: remainTokens, color: '#334155', accent: true },
-    ];
+    const rows: Array<{ label: string; tokens: number; color: string; accent?: boolean }> =
+      hasBreakdown || size <= 0
+        ? [
+            { label: '前缀系统', tokens: prefixTokens, color: '#f97316' },
+            { label: '内联注入', tokens: inlineTokens, color: '#8b9dc3' },
+            { label: '用户消息', tokens: userTokens, color: '#a855f7' },
+            { label: '模型回复', tokens: assistantTokens, color: '#60a5fa' },
+            { label: 'ACP 框架', tokens: overheadTokens, color: '#64748b' },
+            { label: '剩余可用', tokens: remainTokens, color: '#334155', accent: true },
+          ]
+        : [
+            { label: '已用上下文', tokens: used, color: '#3b82f6' },
+            { label: '剩余可用', tokens: remainTokens, color: '#334155', accent: true },
+          ];
     for (const item of rows) {
       const rowEl = createNode(doc, 'div', 'agy-popover-kv');
       const leftEl = createNode(doc, 'span', 'agy-popover-kv-label');
@@ -1446,12 +1456,13 @@ export function mountAcpStatusBar(
     }
     card.append(grid);
 
-    const foot = createNode(
-      doc,
-      'div',
-      'agy-popover-foot',
-      size > 0 ? '总占用取自 ACP 实测 · 各段按消息权重对齐' : '发起对话后自动展示上下文构成',
-    );
+    const footText =
+      size <= 0
+        ? '发起对话后自动展示上下文构成'
+        : hasBreakdown
+          ? '总占用取自 ACP 实测 · 各段按消息权重对齐'
+          : '总占用取自 ACP 实测 · 当前节点未提供构成明细';
+    const foot = createNode(doc, 'div', 'agy-popover-foot', footText);
     card.append(foot);
 
     // 末尾操作行：与 Token 用量卡片的「查看用量统计 ›」完全对称，
@@ -1497,7 +1508,7 @@ export function mountAcpStatusBar(
     card.append(head);
 
     const total = ov ? ov.totalTokens : 0;
-    const cached = ov ? ov.cachedReadTokens : 0;
+    const cached = ov ? ov.cachedReadTokens + (ov.cachedWriteTokens ?? 0) : 0;
     const uncached = ov ? ov.newInputTokens : 0;
     const output = ov ? ov.outputTokens : 0;
     const hitRate = ov?.cacheHitRate ?? computeAcpCacheHit(lastTurnUsage)?.percent ?? null;
@@ -1517,9 +1528,9 @@ export function mountAcpStatusBar(
     hero.append(heroNumWrap, hitBadge);
     card.append(hero);
 
-    // 三色占比进度条（蓝=缓存读取、灰蓝=未缓存输入、浅灰=输出）
+    // 三色占比进度条（蓝=缓存读写、灰蓝=未缓存输入、浅灰=输出）
     const bar = createNode(doc, 'div', 'agy-popover-bar');
-    const denom = cached + uncached + output;
+    const denom = total;
     if (denom > 0) {
       const segs: Array<[number, string]> = [
         [cached, '#4f86f7'],
@@ -1529,7 +1540,7 @@ export function mountAcpStatusBar(
       for (const [val, color] of segs) {
         if (val <= 0) continue;
         const seg = createNode(doc, 'i', 'agy-popover-seg');
-        seg.style.width = Math.max(1, (val / denom) * 100) + '%';
+        seg.style.width = (val / denom) * 100 + '%';
         seg.style.background = color;
         bar.append(seg);
       }
@@ -1550,7 +1561,7 @@ export function mountAcpStatusBar(
       return box;
     };
     cols.append(
-      makeMetric('缓存读取', cached),
+      makeMetric(ov?.cachedWriteTokens ? '缓存读写' : '缓存读取', cached),
       makeMetric('未缓存输入', uncached),
       makeMetric('输出', output),
     );

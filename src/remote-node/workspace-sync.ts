@@ -57,7 +57,7 @@ export function resolveClientWorkspacePaths(
   nodeDataDir: string,
   clientInstanceId: string,
 ): ClientWorkspacePaths {
-  const clientId = normalizeClientInstanceId(clientInstanceId);
+  const clientId = clientInstanceId === 'default' ? 'default' : normalizeClientInstanceId(clientInstanceId);
   if (!clientId) {
     throw new WorkspaceSyncError(
       'REMOTE_NODE_INVALID_CLIENT_ID',

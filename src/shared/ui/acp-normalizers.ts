@@ -1,3 +1,4 @@
+import { resolveUsageAccounting } from '../usage-accounting.js';
 import {
   isUpdateMode,
 } from '../remote-node-protocol.js';
@@ -8,6 +9,7 @@ import {
   getCompiledStats,
   normalizePromptLayersConfig,
 } from '../prompt-layers.js';
+import { normalizeNodePromptProfileSnapshot } from '../prompt-profile.js';
 import type {
   AcpPromptLayersApiPayload,
   AcpPromptLayersChatScopeOption,
@@ -33,6 +35,7 @@ import {
   type AcpAuthStatusResponse,
   type AcpRemoteNodePublicItem,
   type AcpNodesStateResponse,
+  type AcpLocalNodePublicState,
   type AcpNodeTestResponse,
   type AcpPromptSegmentRole,
   type AcpPromptSegment,
@@ -385,6 +388,9 @@ export function normalizeBridgePluginStatus(value: unknown): BridgePluginStatusR
     ...(bridgeV1Url ? { bridgeV1Url } : {}),
     ...(typeof raw.dockerRemoteOnly === 'boolean' ? { dockerRemoteOnly: raw.dockerRemoteOnly } : {}),
     ...(typeof raw.canRestartService === 'boolean' ? { canRestartService: raw.canRestartService } : {}),
+    ...('nodePromptProfile' in raw
+      ? { nodePromptProfile: normalizeNodePromptProfileSnapshot(raw.nodePromptProfile) }
+      : {}),
   };
 }
 
@@ -989,6 +995,7 @@ export function normalizeAcpUsageOverview(value: unknown): AcpUsageOverview | nu
     scope: raw.scope === 'chat' ? 'chat' : 'today',
     totalTokens: safeNonNegativeInt(raw.totalTokens),
     cachedReadTokens: safeNonNegativeInt(raw.cachedReadTokens),
+    ...(raw.cachedWriteTokens ? { cachedWriteTokens: safeNonNegativeInt(raw.cachedWriteTokens) } : {}),
     newInputTokens: safeNonNegativeInt(raw.newInputTokens),
     outputTokens: safeNonNegativeInt(raw.outputTokens),
     cacheHitRate: hit !== null ? safePercent(hit) : null,
@@ -1241,7 +1248,12 @@ function normalizeAcpUsageLedgerRecord(value: unknown): AcpUsageLedgerRecord | n
     cachedWriteTokens: safeNonNegativeInt(raw.cachedWriteTokens),
     outputTokens: safeNonNegativeInt(raw.outputTokens),
     thoughtTokens: safeNonNegativeInt(raw.thoughtTokens),
-    totalTokens: safeNonNegativeInt(raw.totalTokens),
+    visibleOutputTokens: raw.visibleOutputTokens == null
+      ? resolveUsageAccounting(raw).visibleOutputTokens : safeNonNegativeInt(raw.visibleOutputTokens),
+    outcome: raw.outcome === 'cancelled' || raw.outcome === 'disconnected' ? raw.outcome : 'completed',
+    ...(raw.usageMissing === true ? { usageMissing: true } : {}),
+    ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
+    totalTokens: resolveUsageAccounting(raw).accountedTotalTokens,
     ttftMs: safeNullableNumber(raw.ttftMs),
     generationMs: safeNullableNumber(raw.generationMs),
     elapsedMs: safeNonNegativeInt(raw.elapsedMs),
@@ -1329,6 +1341,7 @@ export function normalizeAcpUsageSummary(
     cachedWriteTokens: safeNonNegativeInt(raw.cachedWriteTokens),
     outputTokens: safeNonNegativeInt(raw.outputTokens),
     thoughtTokens: safeNonNegativeInt(raw.thoughtTokens),
+    visibleOutputTokens: safeNonNegativeInt(raw.visibleOutputTokens ?? resolveUsageAccounting(raw).visibleOutputTokens),
     outputWithThoughtTokens: safeNonNegativeInt(raw.outputWithThoughtTokens),
     cacheHitRate: cacheHitRate === null ? null : safePercent(cacheHitRate),
     newInputPercent: safePercent(raw.newInputPercent),
@@ -1443,6 +1456,35 @@ export function createEmptyAcpNodesState(): AcpNodesStateResponse {
   };
 }
 
+export function normalizeLocalNode(value: unknown): AcpLocalNodePublicState | undefined {
+  const record = (v: unknown): v is Record<string, unknown> =>
+    !!v && typeof v === 'object' && !Array.isArray(v);
+  const str = (v: unknown) => typeof v === 'string' ? v : '';
+  const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : 0;
+  if (!record(value) || !record(value.config)) return;
+  const config = value.config;
+  const { bindMode } = config;
+  if (bindMode !== 'all' && bindMode !== 'interface' && bindMode !== 'loopback') return;
+  const candidates: AcpLocalNodePublicState['candidates'] = [];
+  for (const item of Array.isArray(value.candidates) ? value.candidates : []) {
+    if (!record(item) || !str(item.address)) continue;
+    const { kind } = item;
+    if (kind === 'lan' || kind === 'vpn' || kind === 'private' || kind === 'docker') {
+      candidates.push({ kind, address: str(item.address), label: str(item.label), recommended: item.recommended === true });
+    }
+  }
+  return {
+    config: {
+      version: 1, name: str(config.name), note: str(config.note), bindMode,
+      sharingEnabled: config.sharingEnabled === true, bindHost: str(config.bindHost),
+      port: num(config.port), publicEndpoint: str(config.publicEndpoint), updatedAt: num(config.updatedAt),
+    },
+    candidates, sharingActive: value.sharingActive === true, isDocker: value.isDocker === true,
+    listeningHost: str(value.listeningHost), listeningPort: num(value.listeningPort),
+    effectiveEndpoint: str(value.effectiveEndpoint), lastError: str(value.lastError),
+  };
+}
+
 export function normalizeAcpNodesStateResponse(value: unknown): AcpNodesStateResponse {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return createEmptyAcpNodesState();
@@ -1456,6 +1498,7 @@ export function normalizeAcpNodesStateResponse(value: unknown): AcpNodesStateRes
     stateObj.localNode && typeof stateObj.localNode === 'object' && !Array.isArray(stateObj.localNode)
       ? (stateObj.localNode as Record<string, unknown>)
       : null;
+  const localState = normalizeLocalNode(localNode);
   const localAvailable =
     typeof stateObj.localAvailable === 'boolean'
       ? stateObj.localAvailable
@@ -1491,7 +1534,7 @@ export function normalizeAcpNodesStateResponse(value: unknown): AcpNodesStateRes
       : activeNodeId === ''
         ? '未选择节点'
         : activeNodeType === 'local'
-          ? '本地节点'
+          ? localState?.config.name || (typeof localNode?.name === 'string' && localNode.name.trim()) || '本地节点'
           : remoteNodes.find((item) => item.id === activeNodeId)?.name || activeNodeId;
   const activeNodeAvailable =
     typeof stateObj.activeNodeAvailable === 'boolean'
@@ -1546,6 +1589,7 @@ export function normalizeAcpNodesStateResponse(value: unknown): AcpNodesStateRes
     activeNodeType,
     activeNodeAvailable,
     localAvailable,
+    ...(localState ? { localNode: localState } : {}),
     ...(typeof localNode?.accountEmail === 'string' ? { localAccountEmail: localNode.accountEmail } : {}),
     ...(localUnavailableReason ? { localUnavailableReason } : {}),
     noAvailableNodes,
@@ -1967,4 +2011,26 @@ export function formatQuotaCooldownHint(seconds: unknown, fallbackSec = 30): str
   const fb = Number.isFinite(fallbackSec) && fallbackSec > 0 ? Math.max(1, Math.trunc(fallbackSec)) : 30;
   const sec = Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.ceil(raw)) : fb;
   return `${sec}秒后可再次查询`;
+}
+
+/** Only project public LAN fields into the console. */
+export function normalizeLanAccess(raw: Record<string, unknown>): import('./acp-types.js').LanAccessUpdateResponse {
+  const { managedBy, restartMode } = raw;
+  return {
+    ok: raw.ok === true, supported: raw.supported === true,
+    enabled: raw.enabled === true, hasPassword: raw.hasPassword === true,
+    username: typeof raw.username === 'string' && raw.username.trim() || 'user',
+    host: typeof raw.host === 'string' ? raw.host : '', port: Number(raw.port) || 0,
+    lanUrls: Array.isArray(raw.lanUrls) ? raw.lanUrls.filter((v): v is string => typeof v === 'string') : [],
+    loopbackClient: raw.loopbackClient !== false, allowNoPassword: raw.allowNoPassword !== false,
+    managedBy: managedBy === 'launcher' || managedBy === 'direct' || managedBy === 'docker' || managedBy === 'unknown'
+      ? managedBy : undefined,
+    restartMode: restartMode === 'automatic' || restartMode === 'manual' || restartMode === 'external'
+      ? restartMode : undefined,
+    readable: typeof raw.readable === 'boolean' ? raw.readable : undefined,
+    writable: typeof raw.writable === 'boolean' ? raw.writable : undefined,
+    requiresManualRestart: raw.requiresManualRestart === true, restarting: raw.restarting === true,
+    message: typeof raw.message === 'string' ? raw.message : undefined,
+    error: typeof raw.error === 'string' ? raw.error : undefined,
+  };
 }

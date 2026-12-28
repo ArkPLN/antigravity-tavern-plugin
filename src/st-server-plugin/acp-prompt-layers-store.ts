@@ -353,6 +353,48 @@ function parseStoredFile(raw: string): {
  * 恒为 `0o600` 原子替换。所有公开方法都不会把提示词正文写进任何日志。
  */
 export class AcpPromptLayersStore {
+  private toolReaders = 0;
+  private readonly pendingFiles = new Map<string, Set<string> | null>();
+  toolPromptRevision = 0;
+
+  /** Hold the materialized library stable until the last matching turn exits. */
+  holdToolPromptFiles(): () => void {
+    this.toolReaders++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.toolReaders = Math.max(0, this.toolReaders - 1);
+      if (this.toolReaders > 0) return;
+      const entries = Array.from(this.pendingFiles.entries());
+      this.pendingFiles.clear();
+      for (const [key, ids] of entries) {
+        try {
+          this.updateToolFiles(key, ids);
+        } catch {
+          this.log('warn', 'deferred tool prompt library sync failed');
+        }
+      }
+    };
+  }
+
+  // null clears a chat directory. Coalesce edits and resolve the latest config
+  // on release, retaining all IDs whose expanded templates became stale.
+  private updateToolFiles(key: string, ids: Set<string> | null): void {
+    if (this.toolReaders) {
+      this.toolPromptRevision++;
+      const pending = this.pendingFiles.get(key);
+      if (ids && pending) {
+        for (const id of ids) pending.add(id);
+      } else {
+        this.pendingFiles.set(key, ids ? new Set(ids) : null);
+      }
+      return;
+    }
+    if (ids) this.syncToolPromptFiles(key || undefined, undefined, ids, false);
+    else clearWorkspaceToolPromptScope(this.workspaceDir, 'chat', key);
+  }
+
   private readonly pluginDataDir: string;
   private readonly filePath: string;
   private readonly workspaceDir: string;
@@ -701,6 +743,11 @@ export class AcpPromptLayersStore {
         if (changed) updatedCount++;
         continue;
       }
+      if (this.toolReaders) {
+        this.updateToolFiles(scopeInfo.chatKey, new Set([entry.id]));
+        if (changed) updatedCount++;
+        continue;
+      }
       const written = writeWorkspaceToolPromptFile(
         this.workspaceDir,
         scopeInfo.scope,
@@ -864,7 +911,7 @@ export class AcpPromptLayersStore {
         normalized,
       );
       try {
-        this.syncToolPromptFiles(chatKey, undefined, changedToolIds, false);
+        this.updateToolFiles(chatKey, changedToolIds);
       } catch {
         this.log('warn', 'chat tool prompt library sync failed');
       }
@@ -913,20 +960,20 @@ export class AcpPromptLayersStore {
       );
       if (!this.expandedToolPromptsByScope.has(globalChatPrefix + key)) {
         try {
-          clearWorkspaceToolPromptScope(this.workspaceDir, 'chat', key);
+          this.updateToolFiles(key, null);
         } catch {
           this.log('warn', 'global-chat tool prompt library cleanup failed');
         }
       } else {
         try {
-          this.syncToolPromptFiles(key, undefined, chatChangedIds, false);
+          this.updateToolFiles(key, chatChangedIds);
         } catch {
           this.log('warn', 'global-chat tool prompt library sync failed');
         }
       }
     }
     try {
-      this.syncToolPromptFiles(undefined, undefined, changedToolIds, false);
+      this.updateToolFiles('', changedToolIds);
     } catch {
       this.log('warn', 'global tool prompt library sync failed');
     }
@@ -1021,7 +1068,7 @@ export class AcpPromptLayersStore {
     this.expandedToolPromptsByScope.delete('chat:' + key);
     this.expandedToolPromptsByScope.delete('global-chat:' + key);
     try {
-      clearWorkspaceToolPromptScope(this.workspaceDir, 'chat', key);
+      this.updateToolFiles(key, null);
     } catch {
       this.log('warn', 'reset chat tool prompt library cleanup failed');
     }
@@ -1251,6 +1298,7 @@ export class AcpPromptLayersStore {
     hasActiveSession?: boolean;
     activeChatKey?: string;
     chatScopes?: AcpPromptLayersChatScopeOption[];
+    guardrailText?: string;
   }): AcpPromptLayersApiPayload {
     const passthrough: Pick<
       AcpPromptLayersApiPayload,
@@ -1261,13 +1309,17 @@ export class AcpPromptLayersStore {
     }
     if (typeof extra?.activeChatKey === 'string') passthrough.activeChatKey = extra.activeChatKey;
     if (Array.isArray(extra?.chatScopes)) passthrough.chatScopes = extra.chatScopes;
+    const guardrailText =
+      typeof extra?.guardrailText === 'string'
+        ? extra.guardrailText
+        : DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND;
 
     const scopeKey = this.resolveOptionalChatKey(extra?.chatKey);
     if (extra?.scope === 'chat' && scopeKey) {
       return {
         config: this.getConfig(scopeKey),
         compiled: this.getCompiledInfo(scopeKey),
-        guardrailText: DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
+        guardrailText,
         pendingManualTrigger: this.isPendingManualTrigger(scopeKey),
         systemPromptNeedsSessionRefresh: extra?.systemPromptNeedsSessionRefresh === true,
         migratedFromLegacyKeepAlive: this.migratedFromLegacyKeepAlive === true,
@@ -1282,7 +1334,7 @@ export class AcpPromptLayersStore {
     return {
       config: this.getGlobalConfig(),
       compiled: getCompiledStats(this.config, { scopeDir: globalScopeDir }),
-      guardrailText: DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
+      guardrailText,
       pendingManualTrigger: this.isPendingManualTrigger(extra?.chatKey),
       systemPromptNeedsSessionRefresh: extra?.systemPromptNeedsSessionRefresh === true,
       migratedFromLegacyKeepAlive: this.migratedFromLegacyKeepAlive === true,

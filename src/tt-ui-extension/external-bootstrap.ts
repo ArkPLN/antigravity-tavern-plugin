@@ -37,8 +37,10 @@ import {
 } from '../shared/ui/tool-prompt-sync';
 import type {
   AcpCacheFreshnessInfo,
+  AcpContextBreakdown,
   AcpContextUsage,
   AcpNodeMutatePayload,
+  AcpSessionRefreshHint,
   AcpTurnErrorEvent,
   OfficialQuotaSnapshot,
 } from '../shared/ui/acp-types';
@@ -69,6 +71,7 @@ import { TtUsageSync } from './tt-usage-sync';
 import {
   createTtConsoleClient,
   mergeTtAccount,
+  type TtConfigSyncResult,
   type TtConsoleAddFromPayloadResult,
 } from './tt-console-client';
 import type { StatusResult } from './external-client';
@@ -143,6 +146,7 @@ interface ReportOptions {
   addPair?: boolean;
   hasCaPem?: boolean;
   scope?: 'global' | 'dialog';
+  promptSyncBlocked?: boolean;
 }
 
 const ROUTE_EVENT_KEYS = [
@@ -262,11 +266,15 @@ function describeError(error: unknown, fallback: string, options: ReportOptions 
       case 'invalid_response':
         return '节点响应格式不兼容，请升级 remote-node 后重试';
       case 'busy':
-        return '节点正忙，请稍后重试';
+        return error.serverCode === 'cannot_revoke_last_admin'
+          ? '不能吊销最后一个管理员设备'
+          : '节点正忙，请稍后重试';
       case 'server_error':
         return '节点服务异常，请稍后重试';
       case 'forbidden':
-        return '节点拒绝访问，请检查网络与节点配置';
+        return error.serverCode === 'admin_required'
+          ? '当前设备为普通成员，仅首个管理员设备可执行此节点管理操作'
+          : '节点拒绝访问，请检查网络与节点配置';
       case 'aborted':
         return '操作已取消';
       default:
@@ -283,6 +291,32 @@ function describeError(error: unknown, fallback: string, options: ReportOptions 
     if (/[\u4e00-\u9fff]/.test(error.message)) return error.message;
   }
   return fallback;
+}
+
+function formatBlockedPromptSyncMessage(result: TtConfigSyncResult): string {
+  switch (result.reason) {
+    case 'validation_error': {
+      const detail = result.message?.trim();
+      if (detail) {
+        return '提示词编排配置未通过节点校验（' + detail + '），已阻止按旧规则生成，请修改后重试';
+      }
+      if (result.serverCode === 'AGENTS_MD_TOO_LARGE') {
+        return '提示词编排配置超出大小上限，已阻止按旧规则生成，请精简后重试';
+      }
+      return '提示词编排配置未通过节点校验，已阻止按旧规则生成，请检查配置后重试';
+    }
+    case 'busy':
+      return '节点正忙，提示词编排配置尚未同步，已阻止按旧规则生成，请稍后重试';
+    case 'conflict':
+      return '提示词编排配置版本冲突，已阻止按旧规则生成，请重新保存或稍后重试';
+    case 'timeout':
+      return '提示词编排配置同步超时，已阻止按旧规则生成，请稍后重试';
+    case 'offline':
+    case 'network':
+      return '节点离线或连接异常，提示词编排配置尚未同步，已阻止按旧规则生成，请恢复连接后重试';
+    default:
+      return '提示词编排配置尚未同步到节点，已阻止按旧规则生成，请稍后重试';
+  }
 }
 
 function describeProbeReason(reason: string): string {
@@ -376,6 +410,13 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   const inFlightTurns = new Map<number, ArmedTurn>();
   let pendingGesture: ArmedTurn | null = null;
   let signedTurnActive = false;
+  let promptSyncBlockedError = false;
+  let unreconciledTurnPending = false;
+  let backgroundedDuringTurnOrWork = false;
+  let lastSignedTurnSeq = 0;
+  let endedSignedTurnSeq = 0;
+  let turnReconcileInFlight = false;
+  let lastTurnResumeRefreshAt = 0;
   let pendingRouteDirty = false;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let offlineReconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -401,11 +442,15 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   let turnErrorBaselineGeneration = '';
   let lastSeenTurnErrorSeq = 0;
   let cachedContextUsage: AcpContextUsage | null = null;
+  let cachedContextBreakdown: AcpContextBreakdown | null = null;
   let cachedCacheFreshness: AcpCacheFreshnessInfo | null = null;
   let cachedSessionId: string | null = null;
   let cachedSessionTurnCount = 0;
+  let cachedSessionRefreshHint: AcpSessionRefreshHint | null = null;
   let cachedKeepAlivePendingOnce = false;
+  let cachedNodePromptProfile: import('../shared/ui/acp-types').NodePromptProfileSnapshot | null = null;
   let cachedQuota: OfficialQuotaSnapshot | null = null;
+  let cachedQuotaFromServer = false;
   let cachedAccountLabel = '';
   let cachedAuthenticated = false;
   let cachedAuthState: 'authenticated' | 'unauthenticated' | 'unknown' = 'unauthenticated';
@@ -416,6 +461,9 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   // Only retain unsaved attempts locally so a later write cannot resurrect
   // cooldowns another tab has explicitly cleared.
   const pendingQuotaAttempts = new Map<string, number>();
+  // Track the last server-delivered quota fetchedAt already observed per node so
+  // carried-over or unchanged snapshots never infinitely renew the 15m auto-cooldown.
+  const lastRecordedQuotaFetchedAtByNode = new Map<string, number>();
   let restoreConsoleTabOnInspectorClose: ConsoleTab | null = null;
 
   const toolPromptSyncState = createToolPromptMacroSyncState();
@@ -646,9 +694,15 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     try {
       const raw = storage?.getItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
       if (!raw) return attempts;
-      const parsed = JSON.parse(raw) as { v?: unknown; nodes?: Record<string, unknown> } | null;
+      const parsed = JSON.parse(raw) as { v?: unknown; nodes?: Record<string, unknown>; lastQuotaFetchedAt?: Record<string, unknown> } | null;
       if (!parsed || parsed.v !== 1 || !parsed.nodes || typeof parsed.nodes !== 'object' || Array.isArray(parsed.nodes)) {
         return attempts;
+      }
+      // 快照标识独立于本机冷却窗口，过期后仍需识别重复快照。
+      for (const [nodeId, value] of Object.entries(parsed.lastQuotaFetchedAt ?? {})) {
+        if (typeof value === 'number' && Number.isFinite(value) && !lastRecordedQuotaFetchedAtByNode.has(nodeId)) {
+          lastRecordedQuotaFetchedAtByNode.set(nodeId, value);
+        }
       }
       for (const [nodeId, value] of Object.entries(parsed.nodes)) {
         if (nodeId.trim() && typeof value === 'number' && active(value)) {
@@ -664,20 +718,31 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   function persistQuotaAutoAttempts(ts: number, clearedNodeId?: string): void {
     const attempts = mergedQuotaAutoAttempts(ts);
     if (!storage) return;
-    if (clearedNodeId) attempts.delete(clearedNodeId);
+    if (clearedNodeId) {
+      attempts.delete(clearedNodeId);
+      lastRecordedQuotaFetchedAtByNode.delete(clearedNodeId);
+    }
     try {
       const entries = Array.from(attempts);
-      if (entries.length === 0) {
+      if (entries.length === 0 && !lastRecordedQuotaFetchedAtByNode.size) {
         storage.removeItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY);
       } else {
         entries.sort((a, b) => b[1] - a[1]);
         const nodes = Object.fromEntries(entries.slice(0, QUOTA_AUTO_COOLDOWN_MAX_NODES));
-        storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({ v: 1, nodes }));
+        storage.setItem(QUOTA_AUTO_COOLDOWN_STORAGE_KEY, JSON.stringify({
+          v: 1, nodes, lastQuotaFetchedAt: Object.fromEntries(lastRecordedQuotaFetchedAtByNode),
+        }));
       }
       pendingQuotaAttempts.clear();
     } catch {
       // Storage quota / privacy mode errors are non-fatal.
     }
+  }
+
+  function rememberQuotaSnapshot(nodeId: string, fetchedAt: number): void {
+    if (lastRecordedQuotaFetchedAtByNode.get(nodeId) === fetchedAt) return;
+    lastRecordedQuotaFetchedAtByNode.set(nodeId, fetchedAt);
+    persistQuotaAutoAttempts(now());
   }
 
   function recordQuotaAutoAttempt(nodeId: string, ts: number = now()): void {
@@ -689,6 +754,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   function clearQuotaAutoCooldown(nodeId: string): void {
     if (!nodeId) return;
     pendingQuotaAttempts.delete(nodeId);
+    lastRecordedQuotaFetchedAtByNode.delete(nodeId);
     persistQuotaAutoAttempts(now(), nodeId);
   }
 
@@ -700,24 +766,30 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     return mergedQuotaAutoAttempts(now()).has(nodeId);
   }
 
-  function applyAccount(patch: ReturnType<typeof mergeTtAccount>) {
+  function applyAccount(
+    patch: ReturnType<typeof mergeTtAccount>,
+    opts: { source?: 'status' | 'console' } = {},
+  ) {
     const prevAuthState = cachedAuthState;
     const prevAccountLabel = cachedAccountLabel;
     // Startup authentication and repeated signed-out statuses retain failed attempts.
     const reauthenticated = prevAuthState === 'unauthenticated' && patch.authenticated;
     const switched = patch.accountLabel && prevAccountLabel && patch.accountLabel !== prevAccountLabel;
     const signedOut = cachedAuthenticated && patch.authState === 'unauthenticated';
+    const activeNodeIdForQuota = auth?.nodeId ?? binding.activeNodeId;
     if ((reauthenticated || switched || signedOut) && (!patch.quota?.available || patch.quota.error)) {
-      const resetNodeId = auth?.nodeId ?? binding.activeNodeId;
-      if (resetNodeId) clearQuotaAutoCooldown(resetNodeId);
+      if (activeNodeIdForQuota) clearQuotaAutoCooldown(activeNodeIdForQuota);
     }
     if (patch.reset) {
       advanceAccountEpoch();
+      cachedContextBreakdown = null;
+      cachedSessionRefreshHint = null;
       if (!patch.authenticated && patch.authState === 'unauthenticated') {
         modelSeq++;
         view.models = [];
         view.selectedModel = '';
         view.loading = false;
+        cachedContextUsage = null;
         statusBar?.closeModelMenu();
       }
     } else if (patch.authenticated || (patch.quota?.available && !patch.quota.error)) {
@@ -729,6 +801,21 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     cachedAuthenticated = patch.authenticated;
     cachedAuthState = patch.authState;
     cachedQuota = patch.quota;
+    if (opts.source === 'status') {
+      cachedQuotaFromServer = patch.quotaFromServer === true;
+    } else {
+      cachedQuotaFromServer = false;
+      if (
+        activeNodeIdForQuota &&
+        patch.quotaFromServer === true &&
+        patch.quota?.available &&
+        !patch.quota.error &&
+        typeof patch.quota.fetchedAt === 'number' &&
+        Number.isFinite(patch.quota.fetchedAt)
+      ) {
+        rememberQuotaSnapshot(activeNodeIdForQuota, patch.quota.fetchedAt);
+      }
+    }
     if (cachedAuthState !== 'unknown') {
       unknownAuthRetries = 0;
       clearUnknownAuthRetryTimer();
@@ -743,15 +830,26 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     modelSeq++;
     view.loading = false;
     signedTurnActive = false;
+    promptSyncBlockedError = false;
+    unreconciledTurnPending = false;
+    backgroundedDuringTurnOrWork = false;
+    lastSignedTurnSeq = 0;
+    endedSignedTurnSeq = 0;
+    turnReconcileInFlight = false;
+    lastTurnResumeRefreshAt = 0;
     activeRuntimeGeneration = '';
     turnErrorBaselineGeneration = '';
     lastSeenTurnErrorSeq = 0;
     cachedContextUsage = null;
+    cachedContextBreakdown = null;
     cachedCacheFreshness = null;
     cachedSessionId = null;
     cachedSessionTurnCount = 0;
+    cachedSessionRefreshHint = null;
     cachedKeepAlivePendingOnce = false;
+    cachedNodePromptProfile = null;
     cachedQuota = null;
+    cachedQuotaFromServer = false;
     cachedAccountLabel = '';
     cachedAuthenticated = false;
     cachedAuthState = 'unauthenticated';
@@ -890,6 +988,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     resetOfflineReconnect();
     clearOnlineHealthTimer();
     clearHostRecoveryTimer();
+    lastRecordedQuotaFetchedAtByNode.delete(candidate.nodeId);
     resetNodeRuntimeCaches();
     invalidateTurnGate();
     view.error = '节点授权已失效，请打开控制台「高级设置」重新粘贴配对串更新节点';
@@ -945,6 +1044,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       auth = null;
       view.authorized = false;
       view.credentialState = 'missing';
+      promptSyncBlockedError = false;
       view.error = '本机缺少该节点的访问令牌，请打开控制台「高级设置」重新粘贴配对串更新节点';
       return false;
     }
@@ -962,6 +1062,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       auth = null;
       view.authorized = false;
       view.credentialState = 'unauthorized';
+      promptSyncBlockedError = false;
       view.error = '节点授权已失效，请打开控制台「高级设置」重新粘贴配对串更新节点';
       return false;
     }
@@ -969,6 +1070,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       auth = null;
       view.authorized = false;
       view.credentialState = 'unauthorized';
+      promptSyncBlockedError = false;
       view.error = '节点授权已失效，请打开控制台「高级设置」重新粘贴配对串更新节点';
       return false;
     }
@@ -1067,6 +1169,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
 
   function report(error: unknown, fallback: string, reportOptions: ReportOptions = {}) {
     if (disposed) return;
+    promptSyncBlockedError = reportOptions.promptSyncBlocked === true;
     clearRetryTimer();
     const scope: 'global' | 'dialog' = reportOptions.scope ?? (reportOptions.addPair ? 'dialog' : 'global');
     if (error instanceof ExternalBridgeError && error.kind === 'rate_limited' &&
@@ -1271,7 +1374,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     const prefSnap = preferences.getSnapshot();
     statusBar.setSessionPolicy(prefSnap.preferences.acpSessionPolicy);
     statusBar.setAutoRefreshStatus?.(prefSnap.preferences.acpAutoRefresh, cachedSessionTurnCount);
-    statusBar.setContextUsage(cachedContextUsage, null);
+    statusBar.setContextUsage(cachedContextUsage, cachedContextBreakdown);
+    statusBar.setSessionRefreshHint?.(cachedSessionRefreshHint);
     statusBar.setCacheFreshness(cachedCacheFreshness, now());
     statusBar.setQuotaState(cachedQuota, {
       loading: quotaRefreshing,
@@ -1318,6 +1422,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       acpAutoRefresh: prefSnap.preferences.acpAutoRefresh,
       acpKeepAlive: prefSnap.preferences.acpKeepAlive,
       keepAlivePendingOnce: cachedKeepAlivePendingOnce,
+      nodePromptProfile: cachedNodePromptProfile,
       keepAliveChatKey: view.chatKey,
       sessionTurnCount: cachedSessionTurnCount,
       activeNodeId: activeNode?.id ?? '',
@@ -1467,6 +1572,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   function triggerPostTurnSync() {
     if (!signedTurnActive) return;
     signedTurnActive = false;
+    endedSignedTurnSeq = lastSignedTurnSeq;
     const a = authorized();
     const node = findActiveNode();
     if (!a || !node || view.route !== 'bridge') return;
@@ -1603,12 +1709,35 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     const a = authorized();
     if (!a) { inFlightTurns.delete(ticketSeq); return; }
     try {
-      // 1. Best-effort sync of dirty preferences/promptLayers before sending (never blocks send).
+      // 1. Sync dirty preferences/promptLayers before sending.
+      //    If prompt rules (`promptLayers`) are dirty/unconfirmed and sync fails, do NOT
+      //    silently sign a turn ticket on stale rules — surface the reason and abort.
       if (consoleClient.hasPendingConfigSync()) {
-        await withDeadline(PRE_SEND_CONFIG_SYNC_TIMEOUT_MS, signal, () =>
-          consoleClient.syncConfigIfDirty({ timeoutMs: PRE_SEND_CONFIG_SYNC_TIMEOUT_MS, silent: true }),
-        ).catch(() => false);
+        let syncResult: TtConfigSyncResult;
+        try {
+          syncResult = await withDeadline(PRE_SEND_CONFIG_SYNC_TIMEOUT_MS, signal, () =>
+            consoleClient.syncConfigIfDirtyDetailed({
+              timeoutMs: PRE_SEND_CONFIG_SYNC_TIMEOUT_MS,
+              silent: true,
+              forceAttempt: true,
+            }),
+          );
+        } catch (syncError) {
+          const isTimeout = syncError instanceof ExternalBridgeError && syncError.kind === 'timeout';
+          const isAborted = syncError instanceof ExternalBridgeError && syncError.kind === 'aborted';
+          syncResult = {
+            ok: false,
+            reason: isTimeout ? 'timeout' : isAborted ? 'other' : 'network',
+            promptLayersDirty: consoleClient.hasPendingPromptLayersSync(),
+          };
+        }
         if (disposed || !canAttachTurnTicket(data, t)) return;
+        if (!syncResult.ok && (syncResult.promptLayersDirty || consoleClient.hasPendingPromptLayersSync())) {
+          const message = formatBlockedPromptSyncMessage(syncResult);
+          notify(message);
+          report(null, message, { promptSyncBlocked: true });
+          return;
+        }
       }
 
       // 2. Best-effort tool-prompt macro expansion & hash-deduped sync (bounded, never blocks send).
@@ -1662,6 +1791,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       if (view.offline) {
         view.offline = false;
         view.error = '';
+        promptSyncBlockedError = false;
         render();
       }
       let headersYaml = mergeCustomIncludeHeadersYaml(
@@ -1671,6 +1801,14 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       record.custom_include_headers = headersYaml;
       record.custom_prompt_post_processing = '';
       signedTurnActive = true;
+      lastSignedTurnSeq += 1;
+      unreconciledTurnPending = true;
+      lastTurnResumeRefreshAt = 0;
+      if (promptSyncBlockedError) {
+        promptSyncBlockedError = false;
+        view.error = '';
+        render();
+      }
     } catch (error) {
       if (!disposed && current(t)) {
         if (error instanceof ExternalBridgeError) {
@@ -1753,7 +1891,10 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       }
       const wasOffline = view.offline;
       view.offline = false;
-      if (wasOffline) view.error = '';
+      if (wasOffline) {
+        view.error = '';
+        promptSyncBlockedError = false;
+      }
       view.busy = status.busy;
       view.credentialState = 'valid';
       if (before === modelSeq) view.selectedModel = status.selectedModel;
@@ -1772,6 +1913,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       }
       cachedSessionId = status.acpSessionId ?? null;
       if (status.contextUsage !== undefined) cachedContextUsage = status.contextUsage;
+      cachedContextBreakdown = cachedContextUsage ? (status.contextBreakdown ?? null) : null;
+      cachedSessionRefreshHint = status.sessionRefreshHint ?? null;
       if (status.cacheFreshness !== undefined) cachedCacheFreshness = status.cacheFreshness;
       if (typeof status.sessionTurnCount === 'number' && Number.isFinite(status.sessionTurnCount)) {
         cachedSessionTurnCount = Math.max(0, Math.trunc(status.sessionTurnCount));
@@ -1779,13 +1922,27 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       if (typeof status.keepAlivePendingOnce === 'boolean') {
         cachedKeepAlivePendingOnce = status.keepAlivePendingOnce;
       }
+      if ('nodePromptProfile' in status) {
+        cachedNodePromptProfile = status.nodePromptProfile ?? null;
+      }
       const mergedAccount = mergeTtAccount({
         accountLabel: cachedAccountLabel,
         authenticated: cachedAuthenticated,
         authState: cachedAuthState,
         quota: cachedQuota,
       }, status);
-      applyAccount(mergedAccount);
+      applyAccount(mergedAccount, { source: 'status' });
+      if (
+        cachedQuotaFromServer &&
+        isQuotaAutoRefreshInCooldown(a.nodeId) &&
+        cachedQuota?.available &&
+        !cachedQuota.error &&
+        typeof cachedQuota.fetchedAt === 'number' &&
+        Number.isFinite(cachedQuota.fetchedAt)
+      ) {
+        rememberQuotaSnapshot(a.nodeId, cachedQuota.fetchedAt);
+        cachedQuotaFromServer = false;
+      }
       consoleClient.noteQuotaSnapshot(mergedAccount.quota);
       if (cachedAuthState === 'unknown' && !cachedAuthenticated) {
         scheduleUnknownAuthRetry(a.nodeId, accountEpoch);
@@ -1795,6 +1952,15 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       ensureHostOnlineStatus();
       render();
       reconcileLastTurnError(status, a);
+      if (
+        !signedTurnActive &&
+        endedSignedTurnSeq >= lastSignedTurnSeq &&
+        inFlightTurns.size === 0 &&
+        !status.busy
+      ) {
+        unreconciledTurnPending = false;
+        backgroundedDuringTurnOrWork = false;
+      }
 
       // Re-push dirty local preferences/promptLayers if remote generation/revision drifted.
       if (consoleClient.hasPendingConfigSync()) {
@@ -1828,6 +1994,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
           clearRetryTimer();
           view.credentialState = 'acp_auth_required';
           view.offline = false;
+          promptSyncBlockedError = false;
           view.error = describeError(error, '节点需要登录 ACP');
           render();
           return false;
@@ -1863,7 +2030,10 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       if (auth !== a || seq !== modelSeq || view.route !== 'bridge') return;
       view.models = result.ok && result.available ? result.models : [];
       view.selectedModel = result.selectedModel;
-      if (!view.models.length) view.error = '模型列表暂不可用';
+      if (!view.models.length) {
+        promptSyncBlockedError = false;
+        view.error = '模型列表暂不可用';
+      }
     } catch (error) {
       if (auth === a && seq === modelSeq && view.route === 'bridge') {
         if (error instanceof ExternalBridgeError && error.kind === 'acp_auth_required') {
@@ -1900,6 +2070,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     const seq = ++modelSeq;
     ++statusSeq;
     view.error = '';
+    promptSyncBlockedError = false;
     view.loading = true;
     render();
     try {
@@ -1907,6 +2078,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       if (auth !== a || seq !== modelSeq) return;
       view.selectedModel = result.selectedModel;
       if (isModelRejected(result)) {
+        promptSyncBlockedError = false;
         view.error = '模型切换被拒绝，已保留服务端实际模型';
         notify(view.error);
       }
@@ -1952,6 +2124,8 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     sessionEpoch++;
     invalidateTurnGate();
     resetFreshSessionUi();
+    cachedContextBreakdown = null;
+    cachedSessionRefreshHint = null;
     syncRouteState();
     if (disposed) return;
     render();
@@ -1998,11 +2172,14 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     const valid = () => !disposed && sessionEpoch === session && bindingOpSeq === opSeq &&
       routeEpoch === route && chatEpoch === chat;
     view.error = '';
+    promptSyncBlockedError = false;
     try {
       const result = await a.client.freshSession(key, explicitModel || view.selectedModel || undefined, signal);
       if (!valid() || auth !== a) return false;
       if (result.ok && result.reset && result.chatKey === key) {
         cachedContextUsage = null;
+        cachedContextBreakdown = null;
+        cachedSessionRefreshHint = null;
         cachedCacheFreshness = null;
         cachedSessionId = null;
         cachedSessionTurnCount = 0;
@@ -2082,6 +2259,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     resetFreshSessionUi();
     view.working = true;
     view.error = '';
+    promptSyncBlockedError = false;
     view.errorScope = 'global';
     view.authorized = false;
     view.owned = false;
@@ -2112,6 +2290,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
         if (!disposed) {
           view.working = false;
           syncRouteState();
+          consoleModal?.invalidateNodes();
           render();
         } else {
           view.working = false;
@@ -2130,6 +2309,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   }
 
   function applyReconcileStatus(status: ReconcileResult['status']) {
+    promptSyncBlockedError = false;
     recoveryStageOverride = status === 'recovery_required';
     const node = findActiveNode();
     const token = node ? readNodeToken(node.id, storage) : null;
@@ -2292,6 +2472,44 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     }
   }
 
+  function shouldReconcileTurnOnResume(): boolean {
+    if (disposed || view.working || turnReconcileInFlight) return false;
+    if (isDocumentHidden()) return false;
+    if (view.route !== 'bridge' || view.stage !== 'BOUND' || !view.owned) return false;
+    if (view.credentialState !== 'valid') return false;
+    if (!authorized()) return false;
+    return unreconciledTurnPending || backgroundedDuringTurnOrWork || inFlightTurns.size > 0;
+  }
+
+  async function maybeReconcileTurnOnResume(): Promise<boolean> {
+    if (!shouldReconcileTurnOnResume()) return false;
+    const ts = now();
+    if (lastTurnResumeRefreshAt > 0 && ts - lastTurnResumeRefreshAt < FOCUS_LOOPBACK_PROBE_COOLDOWN_MS) {
+      return false;
+    }
+    turnReconcileInFlight = true;
+    lastTurnResumeRefreshAt = ts;
+    const capturedSignedSeq = lastSignedTurnSeq;
+    try {
+      const ok = await refreshStatus();
+      if (
+        ok &&
+        !disposed &&
+        !view.busy &&
+        !host.isGenerating() &&
+        inFlightTurns.size === 0 &&
+        lastSignedTurnSeq === capturedSignedSeq
+      ) {
+        unreconciledTurnPending = false;
+        backgroundedDuringTurnOrWork = false;
+        signedTurnActive = false;
+      }
+      return ok;
+    } finally {
+      turnReconcileInFlight = false;
+    }
+  }
+
   async function maybeRecoverDisconnectedHost(
     recoveryOptions: { allowDelayedRetry?: boolean; force?: boolean } = {},
   ): Promise<boolean> {
@@ -2356,6 +2574,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       }
       offlineReconnectAttempt = 0;
       view.error = '';
+      promptSyncBlockedError = false;
       render();
       void refreshQuotaSilently(false);
       await Promise.all([syncChat(), refreshModels()]);
@@ -2369,6 +2588,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   async function refresh(): Promise<void> {
     if (disposed || view.working) return;
     view.error = '';
+    promptSyncBlockedError = false;
     clearRetryTimer();
     clearOfflineReconnectTimer();
     syncRouteState();
@@ -2636,6 +2856,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     let success = false;
     await transaction(async () => {
       const result = await binding.deleteNode(nodeId);
+      consoleClient.clearNodeChatDisabledToolPrompts({ nodeId, instanceId: target.instanceId });
       if (disposed) return;
       consoleModal?.invalidatePromptLayers();
       delete view.nodeTests[nodeId];
@@ -2646,6 +2867,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
         clearRuntimeAuth();
         view.credentialState = 'missing';
         view.error = '';
+        promptSyncBlockedError = false;
       } else if (auth?.nodeId === nodeId) {
         const nextNode = result.store.nodes.find(n => n.id === result.activeNodeId);
         if (nextNode) authorizeFromStorage(nextNode);
@@ -2673,6 +2895,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     }
     view.switchingToBridge = true;
     view.error = '';
+    promptSyncBlockedError = false;
     render();
     let success = false;
     try {
@@ -2719,6 +2942,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     if (view.nodeTestPending[nodeId]) return null;
     clearRetryTimer();
     view.error = '';
+    promptSyncBlockedError = false;
     view.nodeTestPending = { ...view.nodeTestPending, [nodeId]: true };
     render();
     try {
@@ -2908,18 +3132,37 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       view.offline ||
       view.credentialState !== 'valid' ||
       view.health?.capabilities?.ttConsole !== true ||
+      consoleClient.supportsQuotaRefresh?.() === false ||
       !allowsRemoteWebLogin(a.endpoint)
     ) {
       return;
     }
     if (!force) {
       if (cachedAuthState === 'unauthenticated' && !cachedAuthenticated) return;
-      if (isQuotaAutoRefreshInCooldown(a.nodeId)) return;
-      // 若首次连接时 `/tt/ui/status` 已直接带回有效额度快照且尚无本机记录，复用并启动 15 分钟冷却。
-      if (cachedQuota?.available && !cachedQuota.error) {
+      const serverFetchedAt =
+        cachedQuotaFromServer &&
+        cachedQuota?.available &&
+        !cachedQuota.error &&
+        typeof cachedQuota.fetchedAt === 'number' &&
+        Number.isFinite(cachedQuota.fetchedAt)
+          ? cachedQuota.fetchedAt
+          : null;
+      if (isQuotaAutoRefreshInCooldown(a.nodeId)) {
+        if (serverFetchedAt !== null) {
+          rememberQuotaSnapshot(a.nodeId, serverFetchedAt);
+          cachedQuotaFromServer = false;
+        }
+        return;
+      }
+      // 仅当 `/tt/ui/status` 带回该节点尚未记录过的全新有效额度快照时，才复用并启动 15 分钟冷却；
+      // 绝不拿前一次沿用的旧 cachedQuota 在冷却过期后无限续期并跳过刷新。
+      if (serverFetchedAt !== null && lastRecordedQuotaFetchedAtByNode.get(a.nodeId) !== serverFetchedAt) {
+        lastRecordedQuotaFetchedAtByNode.set(a.nodeId, serverFetchedAt);
+        cachedQuotaFromServer = false;
         recordQuotaAutoAttempt(a.nodeId);
         return;
       }
+      cachedQuotaFromServer = false;
     }
     // 发起前即以 TT 本机时钟记录尝试时间：无论成败都进入 15 分钟自动冷却，杜绝断连重连死循环。
     recordQuotaAutoAttempt(a.nodeId);
@@ -2945,6 +3188,10 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     const a = authorized();
     if (!a || view.offline) {
       notify('当前未连接可用节点，无法获取官方额度');
+      return;
+    }
+    if (consoleClient.supportsQuotaRefresh?.() === false) {
+      notify('请在 ST 宿主端刷新额度。');
       return;
     }
     const request = ++quotaSeq;
@@ -3029,6 +3276,53 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
       getNodes: () => binding.nodes,
       getActiveNodeId: () => binding.activeNodeId,
       isOffline: () => view.offline,
+      async resetPairing(node, client) {
+        const security = classifyEndpointSecurity(node.endpoint);
+        if (!security.ok || !allowsRemoteWebLogin(node.endpoint) || host.isGenerating()) return { ok: false };
+        let ok = false;
+        let error = '重置配对串失败，请检查连接和管理员权限。';
+        await transaction(async () => {
+          const previous = binding.activeNodeId;
+          const tx = await client.preparePairingReset(signal);
+          const next = new TtNodeClient({ endpoint: node.endpoint, clientId: clientId(), fetchImpl, uiToken: tx.nextUiToken });
+          const committed = await binding.updateNodeCredentials(node.id, {
+            pairing: { ...node, secret: tx.operationId, securityCategory: security.category,
+              requiresInsecureConfirm: false, hasCaPem: !!node.hasCaPem },
+            pairResult: { instanceId: node.instanceId, clientId: clientId(), uiToken: tx.nextUiToken, v1ApiKey: tx.nextDeviceKey },
+            note: node.note, signal,
+            async commitReset() {
+              try { await client.commitPairingReset(tx.operationId); }
+              catch (err) {
+                if (err instanceof ExternalBridgeError && err.status && err.status >= 400) throw err;
+                try { await next.getAuthStatus(); }
+                catch {
+                  try { await next.commitPairingReset(tx.operationId); }
+                  catch { return 'unknown'; }
+                }
+              }
+              return 'confirmed';
+            },
+          }, { activate: true });
+          ok = true;
+          authorizeNode(committed.node, tx.nextUiToken, 'valid');
+          view.offline = false;
+          if (previous && previous !== node.id) {
+            await binding.switchNode(previous);
+            const original = binding.nodes.find(n => n.id === previous);
+            const token = readNodeToken(previous, storage);
+            if (original && token) authorizeNode(original, token.uiToken, 'valid');
+          }
+        }, { onError: err => {
+          if (err instanceof ExternalBridgeError && err.status === 409) error = '节点忙或不支持在线重置，请稍后重试。';
+          if (err instanceof TtBindingError && err.code === 'RECOVERY_REQUIRED') {
+            error = '暂时无法确认重置结果，请在网络恢复后重新连接。';
+          }
+        } });
+        return ok ? { ok: true } : { ok: false, error };
+      },
+      supportsQuotaRefresh: () => view.health?.capabilities?.quotaRefresh !== false,
+      supportsHostLanAccess: () => view.health?.capabilities?.hostLanAccess === true &&
+        view.health.instanceId === findActiveNode()?.instanceId && !!authorized(),
       supportsUsageDelta: () => view.health?.capabilities?.usageDelta === true,
       isBusy: () => view.busy || host.isGenerating(),
       isExternalRoute: () => view.externalMode,
@@ -3086,7 +3380,7 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
         return ok ? { ok: true } : { ok: false, message: view.error || '换新会话失败' };
       },
       onAccountOrQuotaUpdated: (patch) => {
-        applyAccount(patch);
+        applyAccount(patch, { source: 'console' });
         render();
       },
       onQuotaRefreshAttempt: (nodeId) => {
@@ -3118,17 +3412,18 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     },
   });
 
-  // Mount shared 5-Tab Console modal (strictly TT capabilities: no localNode/safe-mode/LAN/export).
+  // Mount shared 5-Tab Console modal (strictly TT capabilities: no localNode/safe-mode).
   consoleModal = createConsoleModal({
     capabilities: {
       reconnectRequiresWebLogin: true,
       localNode: false,
       engineModeSwitch: false,
-      lanAccess: false,
-      pairingExport: false,
+      get lanAccess() { return consoleClient.supportsHostLanAccess(); },
+      pairingExport: true,
       customCertificate: false,
       nodeSaveMode: 'save-and-activate',
     },
+    lanAccessNode: () => binding.activeNodeId,
     showCaPemWebViewHint: true,
     storageKeyPrefix: 'tt:',
     storage: storage ?? undefined,
@@ -3170,6 +3465,9 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     onAuthLogout: () => {
       view.models = [];
       view.selectedModel = '';
+      cachedContextUsage = null;
+      cachedContextBreakdown = null;
+      cachedSessionRefreshHint = null;
       render();
     },
     onNodeActivated: () => {
@@ -3297,6 +3595,12 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     clearPostTurnRouteTimer();
     pendingGesture = null;
     signedTurnActive = false;
+    unreconciledTurnPending = false;
+    backgroundedDuringTurnOrWork = false;
+    lastSignedTurnSeq = 0;
+    endedSignedTurnSeq = 0;
+    turnReconcileInFlight = false;
+    lastTurnResumeRefreshAt = 0;
     activeQuietDepth = 0;
     routeEpoch++;
     bindingOpSeq++;
@@ -3354,6 +3658,12 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     const pending = refreshSecretsAndRoute();
     if (canAttemptOfflineReconnect(false)) {
       void probeOfflineRecovery({ resetBackoff: true });
+    } else if (shouldReconcileTurnOnResume()) {
+      void maybeReconcileTurnOnResume().then(ok => {
+        if (!ok && isHostDisconnected()) {
+          void maybeRecoverDisconnectedHost({ allowDelayedRetry: true });
+        }
+      });
     } else if (canAttemptOnlineHealthProbe() && now() - lastOnlineHealthProbeAt >= FOCUS_LOOPBACK_PROBE_COOLDOWN_MS) {
       void probeOnlineHealth();
     } else if (isHostDisconnected()) {
@@ -3366,6 +3676,12 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     if (disposed) return;
     if (canAttemptOfflineReconnect(false)) {
       void probeOfflineRecovery({ resetBackoff: true });
+    } else if (shouldReconcileTurnOnResume()) {
+      void maybeReconcileTurnOnResume().then(ok => {
+        if (!ok && isHostDisconnected()) {
+          void maybeRecoverDisconnectedHost({ allowDelayedRetry: true, force: true });
+        }
+      });
     } else if (isHostDisconnected()) {
       void maybeRecoverDisconnectedHost({ allowDelayedRetry: true, force: true });
     }
@@ -3374,6 +3690,9 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
   const onVisibilityChange = () => {
     if (disposed) return;
     if (isDocumentHidden()) {
+      if (unreconciledTurnPending || view.working || inFlightTurns.size > 0) {
+        backgroundedDuringTurnOrWork = true;
+      }
       clearOfflineReconnectTimer();
       clearOnlineHealthTimer();
       clearHostRecoveryTimer();
@@ -3382,6 +3701,12 @@ async function start(options: BootOptions, win: object, doc: Document, release: 
     statusBar.repaintCacheFreshness(now());
     if (canAttemptOfflineReconnect(false)) {
       void probeOfflineRecovery({ resetBackoff: true });
+    } else if (shouldReconcileTurnOnResume()) {
+      void maybeReconcileTurnOnResume().then(ok => {
+        if (!ok && isHostDisconnected()) {
+          void maybeRecoverDisconnectedHost({ allowDelayedRetry: true });
+        }
+      });
     } else if (canAttemptOnlineHealthProbe() && now() - lastOnlineHealthProbeAt >= FOCUS_LOOPBACK_PROBE_COOLDOWN_MS) {
       void probeOnlineHealth();
     } else {

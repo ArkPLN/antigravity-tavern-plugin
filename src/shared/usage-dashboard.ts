@@ -1,3 +1,4 @@
+import { resolveUsageAccounting } from './usage-accounting.js';
 import type {
   AcpUsageChatOption,
   AcpCacheFreshnessInfo,
@@ -208,7 +209,7 @@ export function resolveUsageNodeFilter(
 /**
  * 计算每秒输出 Token（含思考 Token）。
  *
- * - 分子为 `outputTokens + thoughtTokens`，`<= 0` 时返回 `null`；
+ * - 分子为含思考输出，`<= 0` 时返回 `null`；
  * - 分母优先取 `generationMs`（`>= 50ms` 才采用），过短 / 缺失时回退
  *   `elapsedMs`（同样要求 `>= 50ms`），仍不满足则返回 `null`；
  * - 结果保留 1 位小数。
@@ -219,7 +220,7 @@ export function computeTokensPerSec(
   generationMs: number | null | undefined,
   elapsedMs: number | null | undefined,
 ): number | null {
-  const numerator = nonNegativeInt(outputTokens) + nonNegativeInt(thoughtTokens);
+  const numerator = resolveUsageAccounting({ outputTokens, thoughtTokens }).outputWithThoughtTokens;
   if (numerator <= 0) return null;
   const minimumDenominatorMs = 50;
   let denominator = Number(generationMs);
@@ -469,11 +470,11 @@ export function foldRecordIntoDailyArchive(
     bucket = { date, ...emptyArchiveStats(), byNode: Object.create(null) };
     archive.set(date, bucket);
   }
-  const total = nonNegativeInt(record.totalTokens);
+  const total = resolveUsageAccounting(record).accountedTotalTokens;
   const input = nonNegativeInt(record.inputTokens);
   const cachedRead = nonNegativeInt(record.cachedReadTokens);
   const cachedWrite = nonNegativeInt(record.cachedWriteTokens);
-  const output = nonNegativeInt(record.outputTokens);
+  const output = resolveUsageAccounting(record).outputWithThoughtTokens;
   const thought = nonNegativeInt(record.thoughtTokens);
   const hour = hourKey(ts);
   const rate = Number(record.tokensPerSec);
@@ -488,12 +489,12 @@ export function foldRecordIntoDailyArchive(
       : UNNAMED_CHAT_LABEL;
 
   const foldIntoTarget = (target: AcpUsageDailyArchiveNodeStats): void => {
+    target.outputTokens = resolveUsageAccounting(target).outputWithThoughtTokens + output;
     target.calls += 1;
     target.totalTokens += total;
     target.inputTokens += input;
     target.cachedReadTokens += cachedRead;
     target.cachedWriteTokens += cachedWrite;
-    target.outputTokens += output;
     target.thoughtTokens += thought;
     if (!target.hourly) target.hourly = {};
     const hourEntry = target.hourly[hour] ?? { totalTokens: 0, calls: 0 };
@@ -587,8 +588,10 @@ export function emptyLifetime(): AcpUsageDailyArchiveBucket {
 }
 
 function mergeStats(target: AcpUsageDailyArchiveNodeStats, source: AcpUsageDailyArchiveNodeStats): void {
+  target.outputTokens = resolveUsageAccounting(target).outputWithThoughtTokens +
+    resolveUsageAccounting(source).outputWithThoughtTokens;
   for (const key of ['calls', 'totalTokens', 'inputTokens', 'cachedReadTokens',
-    'cachedWriteTokens', 'outputTokens', 'thoughtTokens'] as const) target[key] += source[key];
+    'cachedWriteTokens', 'thoughtTokens'] as const) target[key] += source[key];
   for (const field of ['byChat', 'byModel'] as const) {
     for (const [key, entry] of Object.entries(source[field])) {
       const existing = target[field][key];
@@ -692,7 +695,7 @@ function accumulateTrend(
     const key = granularity === 'hour' ? hourKey(ts) : dayKey(ts);
     const bucket = byKey.get(key);
     if (!bucket) continue;
-    bucket.totalTokens += nonNegativeInt(record.totalTokens);
+    bucket.totalTokens += resolveUsageAccounting(record).accountedTotalTokens;
     bucket.calls += 1;
   }
   for (const archived of archivedDays) {
@@ -708,7 +711,7 @@ function accumulateTrend(
     } else {
       const bucket = byKey.get(archived.date);
       if (!bucket) continue;
-      bucket.totalTokens += nonNegativeInt(archived.totalTokens);
+      bucket.totalTokens += resolveUsageAccounting(archived).accountedTotalTokens;
       bucket.calls += nonNegativeInt(archived.calls);
     }
   }
@@ -760,7 +763,7 @@ function accumulateRank(
     };
     table.set(key, item);
   }
-  item.totalTokens += nonNegativeInt(record.totalTokens);
+  item.totalTokens += resolveUsageAccounting(record).accountedTotalTokens;
   item.calls += 1;
   item.inputTokens += nonNegativeInt(record.inputTokens);
   item.cachedReadTokens += nonNegativeInt(record.cachedReadTokens);
@@ -874,11 +877,16 @@ function aggregateScopedLedger(
   let cachedWriteTokens = 0;
   let outputTokens = 0;
   let thoughtTokens = 0;
+  let outputWithThoughtTokens = 0;
+  let visibleOutputTokens = 0;
   const modelTable = new Map<string, RankAccumulator>();
   const chatTable = new Map<string, RankAccumulator>();
 
   for (const record of scoped) {
-    totalTokens += nonNegativeInt(record.totalTokens);
+    const accounting = resolveUsageAccounting(record);
+    totalTokens += accounting.accountedTotalTokens;
+    outputWithThoughtTokens += accounting.outputWithThoughtTokens;
+    visibleOutputTokens += accounting.visibleOutputTokens;
     inputTokens += nonNegativeInt(record.inputTokens);
     cachedReadTokens += nonNegativeInt(record.cachedReadTokens);
     cachedWriteTokens += nonNegativeInt(record.cachedWriteTokens);
@@ -898,7 +906,10 @@ function aggregateScopedLedger(
 
   for (const archived of scopedArchived) {
     calls += nonNegativeInt(archived.calls);
-    totalTokens += nonNegativeInt(archived.totalTokens);
+    const accounting = resolveUsageAccounting(archived);
+    totalTokens += accounting.accountedTotalTokens;
+    outputWithThoughtTokens += accounting.outputWithThoughtTokens;
+    visibleOutputTokens += accounting.visibleOutputTokens;
     inputTokens += nonNegativeInt(archived.inputTokens);
     cachedReadTokens += nonNegativeInt(archived.cachedReadTokens);
     cachedWriteTokens += nonNegativeInt(archived.cachedWriteTokens);
@@ -925,8 +936,7 @@ function aggregateScopedLedger(
   // `inputTokens + cachedReadTokens` 分母完全一致），因此新增输入直接取
   // `inputTokens`，避免高缓存命中时被二次扣减为 0。
   const newInputTokens = inputTokens;
-  const outputWithThoughtTokens = outputTokens + thoughtTokens;
-  const colourDenominator = newInputTokens + cachedReadTokens + outputWithThoughtTokens;
+  const colourDenominator = totalTokens;
   const share = (part: number): number =>
     colourDenominator > 0 ? round1((part / colourDenominator) * 100) : 0;
 
@@ -954,10 +964,11 @@ function aggregateScopedLedger(
     cachedWriteTokens,
     outputTokens,
     thoughtTokens,
+    visibleOutputTokens,
     outputWithThoughtTokens,
     cacheHitRate: computeCacheHitRate(inputTokens, cachedReadTokens),
     newInputPercent: share(newInputTokens),
-    cachedReadPercent: share(cachedReadTokens),
+    cachedReadPercent: share(cachedReadTokens + cachedWriteTokens),
     outputPercent: share(outputWithThoughtTokens),
     trendGranularity: skeleton.granularity,
     trend,
@@ -1023,7 +1034,7 @@ export function buildUsageOverview(
     if (!record) continue;
     const ts = Number(record.ts);
     if (!Number.isFinite(ts)) continue;
-    const total = nonNegativeInt(record.totalTokens);
+    const total = resolveUsageAccounting(record).accountedTotalTokens;
     if (ts >= monthStart && ts <= now) {
       monthTotalTokens += total;
     }
@@ -1037,7 +1048,7 @@ export function buildUsageOverview(
   for (const bucket of archived) {
     if (!bucket || typeof bucket.date !== 'string') continue;
     if (!ARCHIVE_DATE_KEY_PATTERN.test(bucket.date)) continue;
-    const total = nonNegativeInt(bucket.totalTokens);
+    const total = resolveUsageAccounting(bucket).accountedTotalTokens;
     if (bucket.date >= monthStartKey && bucket.date <= todayKey) {
       monthTotalTokens += total;
     }
@@ -1075,27 +1086,31 @@ export function buildUsageOverview(
 
   let totalTokens = 0;
   let cachedReadTokens = 0;
+  let cachedWriteTokens = 0;
   let newInputTokens = 0;
   let outputTokens = 0;
   for (const record of scoped) {
-    totalTokens += nonNegativeInt(record.totalTokens);
+    const accounting = resolveUsageAccounting(record);
+    totalTokens += accounting.accountedTotalTokens;
+    cachedWriteTokens += nonNegativeInt(record.cachedWriteTokens);
     cachedReadTokens += nonNegativeInt(record.cachedReadTokens);
     newInputTokens += nonNegativeInt(record.inputTokens);
-    outputTokens += nonNegativeInt(record.outputTokens) + nonNegativeInt(record.thoughtTokens);
+    outputTokens += accounting.outputWithThoughtTokens;
   }
   if (scope === 'today' && archivedTodayBucket) {
-    totalTokens += nonNegativeInt(archivedTodayBucket.totalTokens);
+    const accounting = resolveUsageAccounting(archivedTodayBucket);
+    totalTokens += accounting.accountedTotalTokens;
+    cachedWriteTokens += nonNegativeInt(archivedTodayBucket.cachedWriteTokens);
     cachedReadTokens += nonNegativeInt(archivedTodayBucket.cachedReadTokens);
     newInputTokens += nonNegativeInt(archivedTodayBucket.inputTokens);
-    outputTokens +=
-      nonNegativeInt(archivedTodayBucket.outputTokens) +
-      nonNegativeInt(archivedTodayBucket.thoughtTokens);
+    outputTokens += accounting.outputWithThoughtTokens;
   }
 
   return {
     scope,
     totalTokens,
     cachedReadTokens,
+    ...(cachedWriteTokens ? { cachedWriteTokens } : {}),
     newInputTokens,
     outputTokens,
     cacheHitRate: computeCacheHitRate(newInputTokens, cachedReadTokens),
@@ -1131,8 +1146,8 @@ const FRESHNESS_PROVEN_BAND_LOWER_RATIO = 0.25;
 /** 相邻样本间隔超过 24 小时的异常样本直接忽略。 */
 const FRESHNESS_MAX_OBSERVED_GAP_SEC = 86_400;
 
-/** `helium` 模型族的保守参考保鲜时长（秒）：实测最短约 2 分钟即可能失缓。 */
-const REFERENCE_TTL_HELIUM_SEC = 120;
+/** `helium` 模型族的保守参考保鲜时长（秒）：实测可达 20–25 分钟，保守取 15 分钟。 */
+const REFERENCE_TTL_HELIUM_SEC = 900;
 /** `claude` 模型族的保守参考保鲜时长（秒）。 */
 const REFERENCE_TTL_CLAUDE_SEC = 300;
 /** `hydrogen` 模型族的保守参考保鲜时长（秒）：实测可达 25–30 分钟，保守取 20 分钟。 */
@@ -1143,7 +1158,7 @@ const REFERENCE_TTL_NEON_SEC = 1800;
 /**
  * 模型族保守参考缓存保鲜时长（秒）。
  *
- * - 归一化小写后含 `helium` → 120（2 分钟）；
+ * - 归一化小写后含 `helium` → 900（15 分钟）；
  * - 含 `claude` → 300（5 分钟）；
  * - 含 `hydrogen` → 1200（20 分钟）；
  * - 含 `neon` → 1800（30 分钟）；
@@ -1616,6 +1631,8 @@ export function buildUsageDashboard({
     ...(hasMore && last ? { nextCursor: last.ts + ':' + last.id } : {}),
     records: rows.map(({ sessionRef: _private, ...record }) => ({
       ...record,
+      visibleOutputTokens: resolveUsageAccounting(record).visibleOutputTokens,
+      outcome: record.outcome ?? 'completed',
       stepNumber: index?.stepMap.get(record.id) ?? 1,
       ...(chatIndex?.chatStepMap.has(record.id)
         ? {

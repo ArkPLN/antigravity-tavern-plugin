@@ -6906,8 +6906,10 @@ async function bootstrap(): Promise<void> {
       });
       // bfcache 契约：手机浏览器切后台会把整页冻结进 bfcache 并派发 pagehide
       // （event.persisted === true），此时页面并未真正卸载——若照旧卸载，切回前台后
-      // 整条 ACP 状态栏与收起胶囊将永久消失。只有非 bfcache 冻结（真正离开本页）
-      // 才允许 dispose；pageshow 以 persisted 恢复时顺手做一次零副作用的挂载自愈。
+      // 整条 ACP 状态栏与收起胶囊将永久消失。严禁在 beforeunload 销毁句柄：Chromium
+      // 进入 bfcache、下载导出角色卡/聊天记录或用户取消离开确认窗时都会触发 beforeunload，
+      // 一旦卸载将永久摧毁状态栏、SSE 与签票监听。只有非 bfcache 冻结（真正离开本页）
+      // 才允许在 pagehide 中 dispose；pageshow 以 persisted 恢复时顺手做一次零副作用的挂载自愈。
       // 两个监听器一次性定义：宿主缺少 PageTransitionEvent 类型也不影响注册。
       const onAcpPageHide = (event?: PageTransitionEvent): void => {
         if (event?.persisted === true) return;
@@ -6922,7 +6924,6 @@ async function bootstrap(): Promise<void> {
         }
       };
       window.addEventListener('pagehide', onAcpPageHide);
-      window.addEventListener('beforeunload', () => handle.dispose());
       window.addEventListener('pageshow', onAcpPageShow);
       return;
     }
@@ -6938,8 +6939,11 @@ async function bootstrap(): Promise<void> {
     // 再挂载面板，保证首个 `setAudioKeepaliveState` 就是最终状态。
     //
     const keepalive = installAudioKeepalive();
-    window.addEventListener('pagehide', disposeAudioKeepalive);
-    window.addEventListener('beforeunload', disposeAudioKeepalive);
+    const onSafePageHide = (event?: PageTransitionEvent): void => {
+      if (event?.persisted === true) return;
+      disposeAudioKeepalive();
+    };
+    window.addEventListener('pagehide', onSafePageHide);
     // 页面卸载期浏览器主动中止的 generate 绝不误报 /ui/turn-error（见 pageUnloading）。
     installPageUnloadGuard();
 

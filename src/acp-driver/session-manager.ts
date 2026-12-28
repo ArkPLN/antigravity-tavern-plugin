@@ -14,6 +14,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  sleepSyncMs,
+  TRANSIENT_FS_LOCK_CODES,
+  writeJsonAtomicSync,
+} from '../shared/atomic-fs.js';
+import {
   AcpProtocolError,
   createDefaultAcpLogger,
   normalizeAcpContextUsage,
@@ -48,6 +53,14 @@ import {
   resolveNarrativeSystemPromptGuardrail,
   type NarrativeToolGuardrailMode,
 } from './workspace-guard.js';
+import {
+  createSessionPromptBinding,
+  doesSessionPromptBindingMatch,
+  normalizeSessionPromptBinding,
+  usesCustomNarrativeAgent,
+  type AcpPromptProfileTier,
+  type SessionPromptBinding,
+} from '../shared/prompt-profile.js';
 
 const BUILTIN_GUARDRAIL_PREFIXES = [
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
@@ -78,16 +91,22 @@ function normalizeCustomSystemPromptAppend(raw: unknown): string {
 /**
  * 合成下发给 `session/new` 的 `systemPrompt.append`。
  *
- * 硬红线：无论 `customAppend` 传入什么，结果**永远**以内置叙事护栏开头；
- * 自定义内容只能追加在护栏之后，绝不允许覆盖护栏。
- * 未传 `toolGuardrailMode` 或传 `'none'` 时与既有 3 行护栏逐字节一致。
+ * 硬红线：
+ * - 第一档 / 第二档以及第三档启用按需工具提示词（`always` / `on_demand`）时，结果**永远**
+ *   以内置叙事护栏开头，自定义内容只能追加在护栏之后；
+ * - 仅当调用方显式传 `omitBuiltinWhenNoTools: true`（第三档 `exclude_default`）且
+ *   `toolGuardrailMode === 'none'` 时，才省略内置 3 行全禁护栏（仅透传自定义内容）。
  */
 export function composeNarrativeSystemPromptAppend(
   customAppend?: string,
   toolGuardrailMode: NarrativeToolGuardrailMode = 'none',
+  options?: { omitBuiltinWhenNoTools?: boolean },
 ): string {
-  const guard = resolveNarrativeSystemPromptGuardrail(toolGuardrailMode);
   const custom = normalizeCustomSystemPromptAppend(customAppend);
+  if (options?.omitBuiltinWhenNoTools === true && toolGuardrailMode === 'none') {
+    return custom;
+  }
+  const guard = resolveNarrativeSystemPromptGuardrail(toolGuardrailMode);
   return custom ? guard + '\n\n' + custom : guard;
 }
 
@@ -168,7 +187,91 @@ function normalizeSessionRecord(raw: unknown): AcpSessionRecord | null {
     lastUsage: normalizeAcpUsageStats(record.lastUsage) ?? null,
     // 向后兼容旧 acp-sessions.json：字段缺失或非法时一律置 null（前端按无数据降级）。
     lastContextUsage: normalizeAcpContextUsage(record.lastContextUsage),
+    // 老版本 acp-sessions.json 无 promptBinding 时归一化为 tier='unknown'，升级后强制安全重建。
+    promptBinding: normalizeSessionPromptBinding(record.promptBinding),
   };
+}
+
+const STORE_READ_RETRY_ATTEMPTS = 5;
+const STORE_READ_RETRY_BASE_MS = 10;
+
+const TRANSIENT_RESUME_ERROR_CODES = new Set([
+  'ACP_TIMEOUT',
+  'ACP_RATE_LIMITED',
+  'ACP_AUTH_REQUIRED',
+  'ACP_NOT_CONNECTED',
+  'ACP_PROCESS_EXITED',
+  'ACP_SPAWN_FAILED',
+  'ACP_DISPOSED',
+  'ACP_CANCELLED',
+  'REMOTE_NODE_TIMEOUT',
+  'REMOTE_NODE_UNREACHABLE',
+  'REMOTE_NODE_STREAM_DROPPED',
+  'REMOTE_NODE_TLS_ERROR',
+  'REMOTE_NODE_AUTH_FAILED',
+  'REMOTE_NODE_RATE_LIMITED',
+  'REMOTE_NODE_SESSION_BUSY',
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EAI_AGAIN',
+  'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'ABORT_ERR',
+]);
+
+const TRANSIENT_RESUME_PATTERN =
+  /\b(?:401|408|429|502|503|504)\b|RATE_LIMIT|RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|TOO_MANY_REQUESTS|UNAUTHENTICATED|AUTH_REQUIRED|UNAUTHORIZED|TOKEN_EXPIRED|LOGIN_REQUIRED|DEADLINE_EXCEEDED|SERVICE_UNAVAILABLE|OVERLOADED|MODEL_CAPACITY|TIMEOUT|TIMED OUT|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|EPIPE/;
+
+/**
+ * 判定 `session/resume` 失败是否属于瞬时/环境故障（超时、限流、未登录、进程/网络瞬断）。
+ *
+ * 瞬时故障不得销毁本地会话绑定（`this.sessions`），而应原样抛给上层重试；
+ * 只有会话明确失效（`-32002` / `SESSION_NOT_FOUND` / 非瞬时恢复失败）才允许降级重建。
+ */
+export function isTransientResumeError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const rec = error as Record<string, unknown>;
+  const code = typeof rec.code === 'string' ? rec.code.trim().toUpperCase() : '';
+  const upstreamCode =
+    typeof rec.upstreamCode === 'string' ? rec.upstreamCode.trim().toUpperCase() : '';
+  const rpcCode = typeof rec.rpcCode === 'number' ? rec.rpcCode : undefined;
+  if (
+    rpcCode === -32002 ||
+    code === 'ACP_RPC_ERROR_-32002' ||
+    code === 'ACP_SESSION_LOST' ||
+    upstreamCode.includes('SESSION_NOT_FOUND')
+  ) {
+    return false;
+  }
+  if (code && TRANSIENT_RESUME_ERROR_CODES.has(code)) return true;
+  if (upstreamCode.includes('UNAVAILABLE')) return true;
+  const message = typeof rec.message === 'string' ? rec.message.trim().toUpperCase() : '';
+  if (message.includes('SESSION NOT FOUND') || message.includes('SESSION_NOT_FOUND')) {
+    return false;
+  }
+  return TRANSIENT_RESUME_PATTERN.test(`${code} ${upstreamCode} ${message}`);
+}
+
+/** 尽力备份损坏的会话存储文件，避免覆盖后彻底丢失其它节点记录。 */
+function backupCorruptedSessionStoreSync(sessionsFile: string, logger?: AcpLogger): boolean {
+  const base = `${sessionsFile}.corrupt-${Date.now()}`;
+  const candidates = [base, `${base}-${process.pid}-${Math.random().toString(16).slice(2, 6)}`];
+  for (const backupPath of candidates) {
+    try {
+      fs.copyFileSync(sessionsFile, backupPath, fs.constants.COPYFILE_EXCL);
+      logger?.('warn', '检测到损坏的会话记录文件，已备份至 ' + path.basename(backupPath));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'EEXIST') continue;
+      logger?.('warn', '备份损坏的会话记录文件失败 code=' + describeErrorCode(error));
+      return false;
+    }
+  }
+  return false;
 }
 
 /** 从磁盘无损读取 `acp-sessions.json`（兼容 v1 顶层 `sessions` 与 v2 `sessionsByNode`）。 */
@@ -178,6 +281,7 @@ export function readAcpSessionStoreSync(sessionsFile: string): {
   selectedModelsByNode: Record<string, string>;
   sessionsByNode: Record<string, Record<string, AcpSessionRecord>>;
   corrupted: boolean;
+  readErrorCode?: string;
 } {
   const empty = {
     version: 1,
@@ -186,11 +290,28 @@ export function readAcpSessionStoreSync(sessionsFile: string): {
     sessionsByNode: {} as Record<string, Record<string, AcpSessionRecord>>,
     corrupted: false,
   };
-  let raw: string;
-  try {
-    raw = fs.readFileSync(sessionsFile, 'utf8');
-  } catch {
-    return empty;
+  let raw = '';
+  let readOk = false;
+  let lastReadErrorCode = '';
+  for (let attempt = 1; attempt <= STORE_READ_RETRY_ATTEMPTS; attempt += 1) {
+    try {
+      raw = fs.readFileSync(sessionsFile, 'utf8');
+      readOk = true;
+      break;
+    } catch (error) {
+      const code = String((error as NodeJS.ErrnoException)?.code ?? '').trim();
+      if (code === 'ENOENT') {
+        return empty;
+      }
+      lastReadErrorCode = code || 'READ_ERROR';
+      if (!TRANSIENT_FS_LOCK_CODES.has(code) || attempt === STORE_READ_RETRY_ATTEMPTS) {
+        break;
+      }
+      sleepSyncMs(STORE_READ_RETRY_BASE_MS * attempt);
+    }
+  }
+  if (!readOk) {
+    return { ...empty, readErrorCode: lastReadErrorCode || 'READ_ERROR' };
   }
   let parsed: unknown;
   try {
@@ -199,7 +320,7 @@ export function readAcpSessionStoreSync(sessionsFile: string): {
     return { ...empty, corrupted: true };
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return empty;
+    return { ...empty, corrupted: true };
   }
   const store = parsed as Record<string, unknown>;
   const rawVersion = Number(store.version);
@@ -273,12 +394,36 @@ export function writeAcpSessionNodeBucketSync(
   options: {
     nodeId: string;
     sessions: ReadonlyMap<string, AcpSessionRecord>;
+    /** 仅在启动读取不完整时传入，保留本节点未触碰的记录。 */
+    deletedKeys?: ReadonlySet<string>;
     selectedModel?: string;
     logger?: AcpLogger;
   },
-): void {
+): AcpSessionStoreData | undefined {
   const nodeId = normalizeAcpSessionNodeId(options.nodeId);
-  const existing = readAcpSessionStoreSync(sessionsFile);
+  let existing = readAcpSessionStoreSync(sessionsFile);
+  if (existing.corrupted) {
+    // 偶发并发半截读：短退避复读一次，排除瞬时写入抖动。
+    sleepSyncMs(STORE_READ_RETRY_BASE_MS);
+    existing = readAcpSessionStoreSync(sessionsFile);
+  }
+  if (existing.readErrorCode) {
+    options.logger?.(
+      'warn',
+      '会话记录回读失败，已跳过写入以避免覆盖其它节点 code=' + existing.readErrorCode,
+    );
+    return;
+  }
+  if (existing.corrupted) {
+    if (options.sessions.size === 0) {
+      options.logger?.('warn', '会话记录文件损坏且当前桶为空，已跳过覆盖写入');
+      return;
+    }
+    if (!backupCorruptedSessionStoreSync(sessionsFile, options.logger)) {
+      options.logger?.('warn', '损坏的会话记录文件备份失败，已跳过写入以避免不可逆覆盖原文件');
+      return;
+    }
+  }
   const mergedByNode: Record<string, Record<string, AcpSessionRecord>> = {};
 
   for (const [existingNodeId, bucket] of Object.entries(existing.sessionsByNode)) {
@@ -294,6 +439,11 @@ export function writeAcpSessionNodeBucketSync(
   }
 
   const ownBucket: Record<string, AcpSessionRecord> = {};
+  if (options.deletedKeys) {
+    for (const [key, record] of Object.entries(existing.sessionsByNode[nodeId] ?? {})) {
+      if (!options.deletedKeys.has(key)) ownBucket[key] = record;
+    }
+  }
   for (const key of Array.from(options.sessions.keys()).sort()) {
     const rec = options.sessions.get(key);
     if (rec) ownBucket[key] = rec;
@@ -332,26 +482,11 @@ export function writeAcpSessionNodeBucketSync(
     sessionsByNode: sortedByNode,
   };
 
-  const tempPath = `${sessionsFile}.${process.pid}.${Date.now()}.${Math.random()
-    .toString(16)
-    .slice(2, 8)}.tmp`;
   try {
-    fs.mkdirSync(path.dirname(sessionsFile), { recursive: true });
-    fs.writeFileSync(tempPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fs.renameSync(tempPath, sessionsFile);
+    writeJsonAtomicSync(sessionsFile, data, { pretty: true });
+    return data;
   } catch (error) {
-    try {
-      fs.copyFileSync(tempPath, sessionsFile);
-      options.logger?.('debug', '会话记录已用 copy fallback 写入 code=' + describeErrorCode(error));
-    } catch {
-      options.logger?.('warn', '会话记录写入失败 code=' + describeErrorCode(error));
-    }
-  } finally {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // 忽略。
-    }
+    options.logger?.('warn', '会话记录写入失败 code=' + describeErrorCode(error));
   }
 }
 
@@ -372,8 +507,13 @@ export class AcpSessionManager {
   private toolGuardrailMode: NarrativeToolGuardrailMode = 'none';
   private readonly logger: AcpLogger;
   private readonly transport: AcpTransport;
+  private readonly getEffectivePromptTierFn?: () => AcpPromptProfileTier;
+  private readonly onSessionBindingCreated?: (sessionId: string, binding: SessionPromptBinding) => void;
 
   private readonly sessions = new Map<string, AcpSessionRecord>();
+  private loadIncomplete = false;
+  private readonly deletedKeys = new Set<string>();
+  private modelChanged = false;
   /** chatKey -> 当前 ACP 进程内已加载的连接代际。 */
   private readonly loadedEpoch = new Map<string, number>();
   /** chatKey -> 串行队列尾。 */
@@ -397,6 +537,8 @@ export class AcpSessionManager {
     this.nodeId = normalizeAcpSessionNodeId(options?.nodeId);
     this.logger =
       typeof options?.logger === 'function' ? options.logger : createDefaultAcpLogger();
+    this.getEffectivePromptTierFn = options?.getEffectivePromptTier;
+    this.onSessionBindingCreated = options?.onSessionBindingCreated;
     this.customSystemPromptAppend = resolveInitialCustomSystemPromptAppend(options);
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.workspaceDir =
@@ -405,9 +547,12 @@ export class AcpSessionManager {
         : ensureAcpNarrativeWorkspace(this.dataDir);
     const clientOptions = options?.clientOptions;
     const cwd = clientOptions?.cwd?.trim() || (clientOptions?.args?.length ? undefined : this.workspaceDir);
-    const useAgent = !clientOptions?.args?.length &&
-      (clientOptions?.agentName === undefined || !!clientOptions.agentName?.trim());
-    this.agentHostDir = useAgent ? path.resolve(cwd ?? this.workspaceDir) : null;
+    const explicitAgentHostDir =
+      typeof options?.agentHostDir === 'string' && options.agentHostDir.trim()
+        ? path.resolve(options.agentHostDir.trim())
+        : null;
+    const useAgent = !clientOptions?.args?.length && Boolean(clientOptions?.agentName?.trim());
+    this.agentHostDir = explicitAgentHostDir ?? (useAgent ? path.resolve(cwd ?? this.workspaceDir) : null);
     // 工作区初始化器固定追加 acp-workspace，显式 cwd 需在启动前就地准备 Agent。
     if (this.agentHostDir && this.agentHostDir !== this.workspaceDir &&
         !fs.existsSync(getWorkspaceNarrativeAgentPath(this.agentHostDir))) {
@@ -433,8 +578,14 @@ export class AcpSessionManager {
 
   private loadStore(): void {
     const store = readAcpSessionStoreSync(this.sessionsFile);
-    if (store.corrupted) {
-      this.log('warn', '会话记录文件损坏，已按空记录启动');
+    if (store.corrupted || store.readErrorCode) {
+      this.loadIncomplete = true;
+      this.log(
+        'warn',
+        store.readErrorCode
+          ? '会话记录文件读取失败，已按空记录启动 code=' + store.readErrorCode
+          : '会话记录文件损坏，已按空记录启动',
+      );
       return;
     }
     this.selectedModel = store.selectedModelsByNode[this.nodeId] || this.selectedModel;
@@ -447,12 +598,23 @@ export class AcpSessionManager {
 
   /** 原子写入：先回读并保留其它节点桶，再写临时文件并 rename，杜绝半截 JSON 或跨节点覆盖。 */
   private persist(): void {
-    writeAcpSessionNodeBucketSync(this.sessionsFile, {
+    if (this.loadIncomplete && (this.disposed ||
+        (!this.sessions.size && !this.deletedKeys.size && !this.modelChanged))) return;
+    const saved = writeAcpSessionNodeBucketSync(this.sessionsFile, {
       nodeId: this.nodeId,
       sessions: this.sessions,
-      selectedModel: this.selectedModel,
+      deletedKeys: this.loadIncomplete ? this.deletedKeys : undefined,
+      selectedModel: this.loadIncomplete && !this.modelChanged ? undefined : this.selectedModel,
       logger: this.logger,
     });
+    if (!saved || !this.loadIncomplete) return;
+    // 同步恢复内存，否则下一次常规写入仍会丢掉合并进来的历史会话。
+    for (const [key, record] of Object.entries(saved.sessionsByNode?.[this.nodeId] ?? {})) {
+      this.sessions.set(key, record);
+    }
+    this.selectedModel = saved.selectedModelsByNode?.[this.nodeId] || this.selectedModel;
+    this.deletedKeys.clear();
+    this.loadIncomplete = false;
   }
 
   /* ---------------- 会话生命周期 ---------------- */
@@ -485,7 +647,7 @@ export class AcpSessionManager {
   ): Promise<AcpEnsureSessionResult> {
     this.assertUsable();
     const expected = String(options.expectedSessionId ?? '').trim();
-    const record = this.sessions.get(key);
+    let record = this.sessions.get(key);
     if (expected && record?.sessionId !== expected) {
       throw new AcpProtocolError('本地会话已更换或不存在，请重新发送。', 'ACP_SESSION_LOST');
     }
@@ -494,8 +656,35 @@ export class AcpSessionManager {
     const customAppend = options.systemPromptAppend ?? this.customSystemPromptAppend;
     const allowSwitch = options?.switchModel !== false && explicitModel !== '';
 
+    // P1-01：先完成连接（可能触发旧 CLI --agent 回退），再解析真实生效档位与会话绑定校验。
     await this.transport.ensureConnected();
     const epoch = this.transport.getConnectionEpoch();
+    const effectiveTier = this.resolveEffectivePromptTier(options.promptProfileTier);
+
+    // 节点档位 / 工具模式变更或老会话无绑定时强制重建，杜绝静默复用旧档位会话。
+    const previousRecord = record;
+    if (record) {
+      const bindingMatches = doesSessionPromptBindingMatch(
+        record.promptBinding,
+        effectiveTier,
+        guardrailMode,
+      );
+      if (options.forceNew === true || !bindingMatches) {
+        if (expected) {
+          throw new AcpProtocolError(
+            '节点提示词档位或工具模式已变更，当前会话已失效，请重新发送以新建会话。',
+            'ACP_PROFILE_CHANGED',
+          );
+        }
+        this.log(
+          'info',
+          '会话档位/工具模式不匹配，将重建 key=' + shortKey(key) + ' targetTier=' + effectiveTier,
+        );
+        this.sessions.delete(key);
+        this.loadedEpoch.delete(key);
+        record = undefined;
+      }
+    }
 
     if (record && this.isLoaded(key, epoch)) {
       if (allowSwitch && explicitModel !== record.modelId) {
@@ -509,6 +698,8 @@ export class AcpSessionManager {
         resumed: false,
         recreated: false,
         modelId: record.modelId,
+        effectivePromptProfile: effectiveTier,
+        promptBinding: record.promptBinding,
       };
     }
 
@@ -539,8 +730,15 @@ export class AcpSessionManager {
           resumed: true,
           recreated: false,
           modelId: record.modelId,
+          effectivePromptProfile: effectiveTier,
+          promptBinding: record.promptBinding,
         };
       } catch (error) {
+        if (isTransientResumeError(error)) {
+          // 瞬时故障（超时、限流、未登录、网络/进程瞬断）：保留本地会话绑定，原样向上抛错。
+          this.log('warn', '恢复会话遇到瞬时错误，保留原绑定 key=' + shortKey(key) + ' ' + describeErrorCode(error));
+          throw error;
+        }
         if (expected) {
           throw new AcpProtocolError('本地会话恢复失败，请重新发送。', 'ACP_SESSION_LOST');
         }
@@ -552,8 +750,11 @@ export class AcpSessionManager {
     }
 
     const targetModel =
-      explicitModel || record?.modelId || this.selectedModel || DEFAULT_ACP_MODEL_ID;
-    const created = await this.createNarrativeSession(customAppend, guardrailMode);
+      explicitModel || previousRecord?.modelId || this.selectedModel || DEFAULT_ACP_MODEL_ID;
+    const created = await this.createNarrativeSession(customAppend, guardrailMode, effectiveTier);
+    const createdTier: AcpPromptProfileTier =
+      this.transport.wasAgentFlagFallback?.() === true ? 'official_default' : effectiveTier;
+    const binding = createSessionPromptBinding(createdTier, guardrailMode);
     // 记录「服务端实际生效的模型」：`set_model` 失败时绝不能把失败的脏模型 ID 落盘，
     // 否则下一次 ensure 会拿这条错误记录去恢复 / 切换，服务端与本地记录彻底漂移。
     let activeModelId = targetModel;
@@ -568,18 +769,27 @@ export class AcpSessionManager {
     const next: AcpSessionRecord = {
       sessionId: created.sessionId,
       modelId: activeModelId,
-      title: normalizeTitle(options?.title, record?.title ?? key),
-      createdAt: record?.createdAt ?? now,
+      title: normalizeTitle(options?.title, previousRecord?.title ?? key),
+      createdAt: previousRecord?.createdAt ?? now,
       updatedAt: now,
-      lastUsage: record?.lastUsage ?? null,
+      lastUsage: previousRecord?.lastUsage ?? null,
       // 重建会话绝不清空上一轮的上下文占用：刷新浏览器后胶囊仍需立即可用。
-      lastContextUsage: record?.lastContextUsage ?? null,
+      lastContextUsage: previousRecord?.lastContextUsage ?? null,
+      promptBinding: binding,
     };
     this.sessions.set(key, next);
+    this.onSessionBindingCreated?.(next.sessionId, binding);
     this.captureModels(created.models?.availableModels);
     this.markLoaded(key, epoch);
     this.persist();
-    return { sessionId: next.sessionId, resumed: false, recreated: true, modelId: next.modelId };
+    return {
+      sessionId: next.sessionId,
+      resumed: false,
+      recreated: true,
+      modelId: next.modelId,
+      effectivePromptProfile: createdTier,
+      promptBinding: binding,
+    };
   }
 
   /**
@@ -624,6 +834,8 @@ export class AcpSessionManager {
         systemPromptAppend,
         switchModel: options.switchModel,
         title: options.title,
+        forceNew: options.forceNew,
+        promptProfileTier: options.promptProfileTier,
       });
       const result = await this.transport.prompt(
         ensured.sessionId,
@@ -634,10 +846,10 @@ export class AcpSessionManager {
       const record = this.sessions.get(key);
       if (record) {
         record.updatedAt = Date.now();
-        // 取消 / 打断轮次返回的 usage 是残缺口径（cachedReadTokens 恒为 0），
-        // 绝不能覆盖上一轮真实命中率，否则 UI 状态栏会从真实值跳回 0%。
-        const cancelled = result.cancelled === true || result.stopReason === 'cancelled';
-        if (result.usage && !cancelled) record.lastUsage = result.usage;
+        // 取消轮和前置片均需记账，但不能替换上一轮完成时的命中率。
+        const cancelled = result.cancelled === true || result.stopReason === 'cancelled' ||
+          options.abortSignal?.aborted === true;
+        if (result.usage && !cancelled && !options.intermediateChunk) record.lastUsage = result.usage;
         // 上下文占用：优先用回合终值，其次用本轮流式收到的最新值；
         // 两者都没有时保留既有记录（绝不把已知占用清空成 null）。
         const finalContextUsage =
@@ -685,6 +897,7 @@ export class AcpSessionManager {
   private async resetSessionUnlocked(key: string, requestedModel?: string): Promise<void> {
     const record = this.sessions.get(key);
     this.sessions.delete(key);
+    if (this.loadIncomplete) this.deletedKeys.add(key);
     this.loadedEpoch.delete(key);
     this.persist();
     if (record) {
@@ -698,6 +911,7 @@ export class AcpSessionManager {
     const requested = normalizeAcpModelId(requestedModel);
     if (requested && requested !== this.selectedModel) {
       this.selectedModel = requested;
+      this.modelChanged = true;
       this.persist();
     }
   }
@@ -734,8 +948,27 @@ export class AcpSessionManager {
     return this.toolGuardrailMode;
   }
 
-  /** 只读返回内置护栏（默认仍返回 3 行基础禁工具护栏）。 */
+  /** 解析当前生效的节点档位（缺省 `official_default`）。 */
+  getEffectivePromptTier(): AcpPromptProfileTier {
+    return this.resolveEffectivePromptTier();
+  }
+
+  private resolveEffectivePromptTier(explicit?: AcpPromptProfileTier): AcpPromptProfileTier {
+    if (explicit === 'official_default' || explicit === 'narrative' || explicit === 'exclude_default') {
+      return explicit;
+    }
+    if (typeof this.getEffectivePromptTierFn === 'function') {
+      return this.getEffectivePromptTierFn();
+    }
+    return this.agentHostDir ? 'narrative' : 'official_default';
+  }
+
+  /** 只读返回内置护栏（第三档 `none` 态返回空串，其余按工具模式返回对应护栏）。 */
   getBuiltinSystemPromptAppend(): string {
+    const tier = this.resolveEffectivePromptTier();
+    if (tier === 'exclude_default' && this.toolGuardrailMode === 'none') {
+      return '';
+    }
     return resolveNarrativeSystemPromptGuardrail(this.toolGuardrailMode);
   }
 
@@ -745,23 +978,40 @@ export class AcpSessionManager {
   }
 
   /** 内部统一出口：绝不允许任何调用点绕过护栏拼接。 */
-  private createNarrativeSession(customAppend: string, mode: NarrativeToolGuardrailMode) {
+  private createNarrativeSession(
+    customAppend: string,
+    mode: NarrativeToolGuardrailMode,
+    tier?: AcpPromptProfileTier,
+  ) {
+    const resolvedTier = this.resolveEffectivePromptTier(tier);
+    const fallbackToOfficial = this.transport.wasAgentFlagFallback?.() === true;
+    const omitBuiltinWhenNoTools = !fallbackToOfficial && resolvedTier === 'exclude_default';
     const create = () => this.transport.createSession({
       cwd: this.workspaceDir,
-      systemPromptAppend: composeNarrativeSystemPromptAppend(customAppend, mode),
+      systemPromptAppend: composeNarrativeSystemPromptAppend(customAppend, mode, {
+        omitBuiltinWhenNoTools,
+      }),
     });
     const host = this.agentHostDir;
-    if (!host) return create();
+    if (!host || !usesCustomNarrativeAgent(resolvedTier) || fallbackToOfficial) {
+      return create();
+    }
     return withNarrativeAgentLock(host, () => {
-      syncWorkspaceNarrativeAgent(host, mode !== 'none');
+      syncWorkspaceNarrativeAgent(host, {
+        allowReadFile: mode !== 'none',
+        excludeDefaultComponents: resolvedTier === 'exclude_default',
+      });
       return create();
     });
   }
 
   private buildSystemPromptAppend(): string {
+    const resolvedTier = this.resolveEffectivePromptTier();
+    const fallbackToOfficial = this.transport.wasAgentFlagFallback?.() === true;
     return composeNarrativeSystemPromptAppend(
       this.customSystemPromptAppend,
       this.toolGuardrailMode,
+      { omitBuiltinWhenNoTools: !fallbackToOfficial && resolvedTier === 'exclude_default' },
     );
   }
 
@@ -778,6 +1028,7 @@ export class AcpSessionManager {
     if (!normalized) return '';
     if (normalized === this.selectedModel) return normalized;
     this.selectedModel = normalized;
+    this.modelChanged = true;
     this.persist();
     return normalized;
   }
@@ -802,7 +1053,9 @@ export class AcpSessionManager {
     }
     const fetchGeneration = this.modelsGeneration;
     try {
-      const created = await this.createNarrativeSession('', 'none');
+      // P1-01：模型探测也先完成连接（可能触发 --agent CLI 回退），再解析有效档位。
+      await this.transport.ensureConnected();
+      const created = await this.createNarrativeSession('', 'none', this.resolveEffectivePromptTier());
       if (fetchGeneration === this.modelsGeneration) {
         this.captureModels(created.models?.availableModels);
       }

@@ -64,6 +64,18 @@ export const ACP_TAIL_HOOK_TIMEOUT_SECONDS = 10;
 /** 尾部提醒投递文件的默认过期时间（1 小时）。 */
 export const ACP_TAIL_DISPATCH_MAX_AGE_MS = 3600_000;
 
+/** PreToolUse 会话级只读授权目录名（位于 `<workspaceDir>/.agents/tool-read-grants`）。 */
+export const ACP_TOOL_READ_GRANTS_DIRNAME = 'tool-read-grants';
+
+/** PreToolUse 会话级授权文件前缀（后接 16 位 sha256 摘要）。 */
+export const ACP_TOOL_READ_GRANT_ID_PREFIX = 'acp-read-';
+
+/** PreToolUse 工作区级活跃兜底策略文件名（当宿主未在 PreToolUse stdin 传会话 ID 时生效）。 */
+export const ACP_TOOL_READ_ACTIVE_POLICY_FILENAME = 'active-policy.json';
+
+/** PreToolUse 授权文件的默认过期时间（1 小时）。 */
+export const ACP_TOOL_READ_GRANT_MAX_AGE_MS = 3600_000;
+
 /** 按需工具提示词只读库目录名（位于 `<workspaceDir>/prompt-library`）。 */
 export const ACP_PROMPT_LIBRARY_DIR_NAME = 'prompt-library';
 
@@ -164,6 +176,7 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     ' */',
     "import fs from 'node:fs';",
     "import path from 'node:path';",
+    "import { createHash } from 'node:crypto';",
     "import { fileURLToPath } from 'node:url';",
     '',
     "const REASON = '" + NARRATIVE_TOOL_DENY_REASON + "';",
@@ -171,6 +184,17 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     "const WORKSPACE_DIR = path.resolve(AGENTS_DIR, '..');",
     "const LIBRARY_DIR = path.join(WORKSPACE_DIR, '" + ACP_PROMPT_LIBRARY_DIR_NAME + "');",
     "const SKILLS_DIR = path.join(AGENTS_DIR, '" + ACP_SKILLS_DIR_NAME + "');",
+    "const GRANTS_DIR = path.join(AGENTS_DIR, '" + ACP_TOOL_READ_GRANTS_DIRNAME + "');",
+    "const GRANT_PREFIX = '" + ACP_TOOL_READ_GRANT_ID_PREFIX + "';",
+    'function safeRealpath(p) {',
+    '  try {',
+    '    return fs.realpathSync(p);',
+    '  } catch {',
+    '    return p;',
+    '  }',
+    '}',
+    'const REAL_LIBRARY_DIR = safeRealpath(LIBRARY_DIR);',
+    'const REAL_SKILLS_DIR = safeRealpath(SKILLS_DIR);',
     "const ALLOWED_READ_TOOLS = new Set(['read_file', 'default_api:read_file']);",
     'const SCOPE_DIR_RE = /^(?:global|chat-[0-9a-f]{16})$/;',
     'const SAFE_ID_RE = /^[a-zA-Z0-9_-]{1,80}$/;',
@@ -211,15 +235,50 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '  }',
     "  return '';",
     '}',
-    'function isAllowedPromptLibraryRead(rawTarget) {',
+    'function extractConversationId(payload) {',
+    '  const candidates = [payload.conversationId, payload.conversation_id, payload.sessionId, payload.session_id];',
+    '  for (const c of candidates) {',
+    "    if (typeof c === 'string' && c.trim()) return c.trim();",
+    '  }',
+    "  return '';",
+    '}',
+    'function readJsonFileSafe(filePath) {',
+    '  try {',
+    "    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));",
+    '    return asRecord(parsed);',
+    '  } catch {',
+    '    return null;',
+    '  }',
+    '}',
+    'function loadReadGrant(payload) {',
+    '  const cid = extractConversationId(payload);',
+    '  if (!cid) return null;',
+    "  const safeId = GRANT_PREFIX + createHash('sha256').update(cid, 'utf8').digest('hex').slice(0, 16);",
+    "  const perSession = readJsonFileSafe(path.join(GRANTS_DIR, safeId + '.json'));",
+    '  if (!perSession) return null;',
+    "  if (typeof perSession.allowRead !== 'boolean') return null;",
+    "  if (typeof perSession.expiresAt !== 'number' || !Number.isFinite(perSession.expiresAt) || Date.now() > perSession.expiresAt) return null;",
+    '  return perSession;',
+    '}',
+    'function isAllowedPromptLibraryRead(rawTarget, grant) {',
+    '  if (!grant || grant.allowRead !== true) return false;',
     "  if (typeof rawTarget !== 'string' || !rawTarget.trim() || rawTarget.includes('\\u0000')) return false;",
+    "  if (rawTarget.split(/[\\\\/]/).includes('..')) return false;",
     '  const resolvedTarget = path.resolve(rawTarget);',
-    '  const relLib = path.relative(LIBRARY_DIR, resolvedTarget);',
+    '  let realTarget;',
+    '  try {',
+    '    if (!fs.lstatSync(resolvedTarget).isFile()) return false;',
+    '    realTarget = fs.realpathSync(resolvedTarget);',
+    '  } catch {',
+    '    return false;',
+    '  }',
+    '  const relLib = path.relative(REAL_LIBRARY_DIR, realTarget);',
     "  if (relLib && relLib !== '.' && !relLib.startsWith('..') && !path.isAbsolute(relLib)) {",
     '    const parts = relLib.split(path.sep);',
     '    if (parts.length === 2) {',
     '      const [scopeDirName, fileName] = parts;',
     '      if (!SCOPE_DIR_RE.test(scopeDirName) || !SAFE_MD_FILE_RE.test(fileName)) return false;',
+    "      if (typeof grant.allowedScopeDir !== 'string' || grant.allowedScopeDir !== scopeDirName) return false;",
     '      try {',
     '        const realWorkspace = fs.realpathSync(WORKSPACE_DIR);',
     "        const expectedLib = path.join(realWorkspace, '" + ACP_PROMPT_LIBRARY_DIR_NAME + "');",
@@ -228,9 +287,9 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '        const expectedScope = path.join(realLib, scopeDirName);',
     '        const realScope = fs.realpathSync(path.join(LIBRARY_DIR, scopeDirName));',
     '        if (!isSamePath(realScope, expectedScope)) return false;',
-    '        const realTarget = fs.realpathSync(resolvedTarget);',
     '        const expectedTarget = path.join(realScope, fileName);',
     '        if (!isSamePath(realTarget, expectedTarget)) return false;',
+    '        if (!fs.lstatSync(path.dirname(resolvedTarget)).isDirectory()) return false;',
     '        return fs.statSync(realTarget).isFile();',
     '      } catch {',
     '        return false;',
@@ -239,6 +298,7 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '    if (parts.length === 3) {',
     '      const [scopeDirName, itemDirName, fileName] = parts;',
     '      if (!SCOPE_DIR_RE.test(scopeDirName) || !SAFE_ID_RE.test(itemDirName) || fileName !== SKILL_FILE_NAME) return false;',
+    "      if (typeof grant.allowedScopeDir !== 'string' || grant.allowedScopeDir !== scopeDirName) return false;",
     '      try {',
     '        const realWorkspace = fs.realpathSync(WORKSPACE_DIR);',
     "        const expectedLib = path.join(realWorkspace, '" + ACP_PROMPT_LIBRARY_DIR_NAME + "');",
@@ -250,9 +310,9 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '        const expectedItemDir = path.join(realScope, itemDirName);',
     '        const realItemDir = fs.realpathSync(path.join(LIBRARY_DIR, scopeDirName, itemDirName));',
     '        if (!isSamePath(realItemDir, expectedItemDir)) return false;',
-    '        const realTarget = fs.realpathSync(resolvedTarget);',
     '        const expectedTarget = path.join(realItemDir, fileName);',
     '        if (!isSamePath(realTarget, expectedTarget)) return false;',
+    '        if (!fs.lstatSync(path.dirname(resolvedTarget)).isDirectory()) return false;',
     '        return fs.statSync(realTarget).isFile();',
     '      } catch {',
     '        return false;',
@@ -260,8 +320,9 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '    }',
     '    return false;',
     '  }',
-    '  const relSkills = path.relative(SKILLS_DIR, resolvedTarget);',
+    '  const relSkills = path.relative(REAL_SKILLS_DIR, realTarget);',
     "  if (relSkills && relSkills !== '.' && !relSkills.startsWith('..') && !path.isAbsolute(relSkills)) {",
+    '    if (grant.allowManagedSkills !== true) return false;',
     '    const parts = relSkills.split(path.sep);',
     '    if (parts.length !== 2) return false;',
     '    const [skillDirName, fileName] = parts;',
@@ -277,9 +338,9 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '      const expectedSkillDir = path.join(realSkills, skillDirName);',
     '      const realSkillDir = fs.realpathSync(path.join(SKILLS_DIR, skillDirName));',
     '      if (!isSamePath(realSkillDir, expectedSkillDir)) return false;',
-    '      const realTarget = fs.realpathSync(resolvedTarget);',
     '      const expectedTarget = path.join(realSkillDir, fileName);',
     '      if (!isSamePath(realTarget, expectedTarget)) return false;',
+    '      if (!fs.lstatSync(path.dirname(resolvedTarget)).isDirectory()) return false;',
     '      return fs.statSync(realTarget).isFile();',
     '    } catch {',
     '      return false;',
@@ -300,7 +361,8 @@ export const ACP_DENY_TOOLS_SCRIPT_SOURCE: string =
     '  if (!ALLOWED_READ_TOOLS.has(toolName)) return false;',
     '  const targetPath = extractTargetPath(rec);',
     '  if (!targetPath) return false;',
-    '  return isAllowedPromptLibraryRead(targetPath);',
+    '  const grant = loadReadGrant(rec);',
+    '  return isAllowedPromptLibraryRead(targetPath, grant);',
     '}',
     '',
     "let buffer = '';",
@@ -677,28 +739,54 @@ function writeFileIfChanged(filePath: string, content: string, mode?: number): b
   return true;
 }
 
-export function buildNarrativeAgentMarkdown(allowReadFile: boolean): string {
-  return [
+export interface NarrativeAgentMarkdownOptions {
+  allowReadFile: boolean;
+  /** 第三档高风险选项：写入 `excludeDefaultComponents: true` 并置空正文。 */
+  excludeDefaultComponents?: boolean;
+}
+
+export function buildNarrativeAgentMarkdown(
+  input: boolean | NarrativeAgentMarkdownOptions,
+): string {
+  const allowReadFile = typeof input === 'boolean' ? input : input.allowReadFile === true;
+  const excludeDefaultComponents =
+    typeof input === 'boolean' ? false : input.excludeDefaultComponents === true;
+  const lines = [
     '---',
     'name: ' + ACP_NARRATIVE_AGENT_NAME,
     'description: Pure-text narrative session agent.',
     'mainAgent: true',
-    allowReadFile ? 'tools:\n  - read_file' : 'tools: []',
-    '---',
-    '',
-    'Follow the session instructions and story context provided by the user.',
-    '',
-  ].join('\n');
+  ];
+  if (excludeDefaultComponents) {
+    lines.push('excludeDefaultComponents: true');
+  }
+  lines.push(allowReadFile ? 'tools:\n  - read_file' : 'tools: []');
+  lines.push('---', '');
+  if (!excludeDefaultComponents) {
+    lines.push('Follow the session instructions and story context provided by the user.', '');
+  }
+  return lines.join('\n');
 }
 
 export function getWorkspaceNarrativeAgentPath(workspaceDir: string): string {
   return path.join(workspaceDir, ACP_AGENTS_DIR_NAME, ACP_AGENTS_SUBDIR_NAME, ACP_NARRATIVE_AGENT_FILE_NAME);
 }
 
-export function syncWorkspaceNarrativeAgent(workspaceDir: string, allowReadFile: boolean) {
+export function syncWorkspaceNarrativeAgent(
+  workspaceDir: string,
+  input: boolean | NarrativeAgentMarkdownOptions,
+) {
+  const allowReadFile = typeof input === 'boolean' ? input : input.allowReadFile === true;
+  const excludeDefaultComponents =
+    typeof input === 'boolean' ? false : input.excludeDefaultComponents === true;
   const file = getWorkspaceNarrativeAgentPath(workspaceDir);
-  const written = writeFileIfChanged(file, buildNarrativeAgentMarkdown(allowReadFile));
-  return { path: file, allowReadFile, written };
+  const written = writeFileIfChanged(
+    file,
+    buildNarrativeAgentMarkdown({ allowReadFile, excludeDefaultComponents }),
+  );
+  return typeof input === 'boolean'
+    ? { path: file, allowReadFile, written }
+    : { path: file, allowReadFile, excludeDefaultComponents, written };
 }
 
 // agy 在 session/new 时从进程 cwd 重读 agent，直到响应返回才可切换文件。
@@ -1484,4 +1572,121 @@ export function writeWorkspaceToolPromptFile(
   }
   writeFileAtomic(filePath, payload, 0o600);
   return true;
+}
+
+/* ------------------------------------------------------------------ *
+ * PreToolUse 会话级只读授权（防第一档 `none` 及跨聊天误读残留白名单文件）
+ * ------------------------------------------------------------------ */
+
+export interface ToolReadGrantPolicy {
+  allowRead: boolean;
+  allowedScopeDir: string | null;
+  allowManagedSkills: boolean;
+}
+
+export function sanitizeToolReadGrantId(sessionId: string): string {
+  const value = typeof sessionId === 'string' ? sessionId.trim() : '';
+  return (
+    ACP_TOOL_READ_GRANT_ID_PREFIX +
+    createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16)
+  );
+}
+
+export function getToolReadGrantsDir(workspaceDir: string): string {
+  return path.join(path.resolve(workspaceDir), ACP_AGENTS_DIR_NAME, ACP_TOOL_READ_GRANTS_DIRNAME);
+}
+
+export function getToolReadGrantFilePath(workspaceDir: string, sessionId: string): string {
+  return path.join(getToolReadGrantsDir(workspaceDir), sanitizeToolReadGrantId(sessionId) + '.json');
+}
+
+/**
+ * 写入指定会话（及活跃兜底）的 PreToolUse 只读授权策略。
+ *
+ * - `allowRead: false` 时，即使工作区残留其他聊天的 `prompt-library/` 或 `agy-tp-*` 文件，
+ *   `deny-tools.mjs` 也会 fail-closed 全部拒绝；
+ * - `allowRead: true` 时，严格限定只能读 `allowedScopeDir`（及按需限定托管 skill）。
+ */
+export function writeToolReadGrant(
+  workspaceDir: string,
+  sessionId: string,
+  policy: ToolReadGrantPolicy,
+  ttlMs = ACP_TOOL_READ_GRANT_MAX_AGE_MS,
+  nowMs = Date.now(),
+): { path: string } {
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!sid) {
+    throw new Error('writeToolReadGrant requires a non-empty sessionId');
+  }
+  const dir = getToolReadGrantsDir(workspaceDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const effectiveTtl = Number.isFinite(ttlMs) && ttlMs > 0 ? Math.trunc(ttlMs) : ACP_TOOL_READ_GRANT_MAX_AGE_MS;
+  const normalized = {
+    allowRead: policy.allowRead === true,
+    allowedScopeDir:
+      policy.allowRead === true && typeof policy.allowedScopeDir === 'string' && policy.allowedScopeDir.trim()
+        ? policy.allowedScopeDir.trim()
+        : null,
+    allowManagedSkills: policy.allowRead === true && policy.allowManagedSkills === true,
+    expiresAt: nowMs + effectiveTtl,
+  };
+  const payload = JSON.stringify(normalized) + '\n';
+  const grantPath = getToolReadGrantFilePath(workspaceDir, sid);
+  writeFileIfChanged(grantPath, payload, 0o600);
+  // 顺手清理历史版本遗留的共享 active-policy.json，杜绝跨会话回退。
+  try {
+    fs.unlinkSync(path.join(dir, ACP_TOOL_READ_ACTIVE_POLICY_FILENAME));
+  } catch {
+    // 忽略 ENOENT。
+  }
+  return { path: grantPath };
+}
+
+export function clearToolReadGrant(workspaceDir: string, sessionId: string): boolean {
+  const filePath = getToolReadGrantFilePath(workspaceDir, sessionId);
+  try {
+    fs.unlinkSync(filePath);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+export function cleanupStaleToolReadGrants(
+  workspaceDir: string,
+  maxAgeMs = ACP_TOOL_READ_GRANT_MAX_AGE_MS,
+  nowMs = Date.now(),
+): number {
+  const dir = getToolReadGrantsDir(workspaceDir);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of entries) {
+    if (name === ACP_TOOL_READ_ACTIVE_POLICY_FILENAME) {
+      try {
+        fs.unlinkSync(path.join(dir, name));
+        removed += 1;
+      } catch {
+        // 忽略并发删除。
+      }
+      continue;
+    }
+    if (!name.startsWith(ACP_TOOL_READ_GRANT_ID_PREFIX) || !name.endsWith('.json')) continue;
+    const fullPath = path.join(dir, name);
+    try {
+      const stat = fs.statSync(fullPath);
+      if (nowMs - stat.mtimeMs > maxAgeMs) {
+        fs.unlinkSync(fullPath);
+        removed += 1;
+      }
+    } catch {
+      // 忽略并发删除。
+    }
+  }
+  return removed;
 }

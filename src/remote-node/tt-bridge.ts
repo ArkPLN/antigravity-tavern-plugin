@@ -1,3 +1,4 @@
+import type { LanAccessStatusResponse, LanAccessUpdateResponse } from '../shared/ui/acp-types.js';
 /**
  * TauriTavern（TT）远程节点桥接子系统。
  *
@@ -15,7 +16,7 @@
  * 依赖纯度：仅 node:* 与本地模块，零第三方依赖；绝不引入 secrets-writer / launcher /
  * hooks / st-server-plugin/index.ts。
  */
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
@@ -47,7 +48,12 @@ import {
 } from '../st-server-plugin/acp-handler.js';
 import { clientDirectory, LEGACY_CLIENT, type TtOwner } from './tt-owners.js';
 import { handleConsole, createTtLedger, type ConsoleRuntime } from './tt-console.js';
-import type { AuthRateLimiter } from './auth-rate-limit.js';
+import {
+  NODE_PROMPT_PROFILE_CAPABILITY_VERSION,
+  type NodePromptProfileSnapshot,
+  type SessionPromptBinding,
+} from '../shared/prompt-profile.js';
+import { extractBearerToken, verifyBearerSecret, type AuthRateLimiter } from './auth-rate-limit.js';
 import {
   createTtAuth,
   isTtClientId,
@@ -80,10 +86,29 @@ const DEFAULT_BODY_LIMIT = 1024 * 1024;
 
 
 const MAX_CLIENTS = 64;
-const capabilities = { ttClientIsolation: true, ttConsole: true, usageDelta: true };
+const capabilities = {
+  ttClientIsolation: true,
+  ttConsole: true,
+  usageDelta: true,
+  promptProfileVersion: NODE_PROMPT_PROFILE_CAPABILITY_VERSION,
+};
+
+interface TtClientCredential {
+  uiToken: string;
+  createdAt: number;
+  rotatedAt?: number;
+  lastSeenAt?: number;
+  role?: 'admin' | 'member';
+}
+
+// Legacy UI and the first named device administer the node. New devices
+// receive a scoped API key that ceases to work when their UI token is removed.
+function deviceKey(creds: TtBridgeCredentials, uiToken: string): string {
+  return createHmac('sha256', creds.v1ApiKey).update(uiToken).digest('hex');
+}
 
 export interface TtBridgeCredentials {
-  clients?: Record<string, { uiToken: string; createdAt: number; rotatedAt?: number }>;
+  clients?: Record<string, TtClientCredential>;
   schemaVersion: 1;
   instanceId: string;
   uiToken: string;
@@ -183,6 +208,8 @@ export function validateTtBridgeCredentials(
     for (const [id, client] of Object.entries(record.clients)) {
       if (!isTtClientId(id) || !isValidToken(client?.uiToken) || secrets.has(client.uiToken)
         || !isIsolatedInstanceId(record.instanceId, [client.uiToken])
+        || (client.role !== undefined && client.role !== 'admin' && client.role !== 'member')
+        || (client.lastSeenAt !== undefined && !Number.isFinite(client.lastSeenAt))
         || !Number.isFinite(client.createdAt)
         || (client.rotatedAt !== undefined && !Number.isFinite(client.rotatedAt))) {
         throw new Error('Invalid TT client credential');
@@ -190,7 +217,14 @@ export function validateTtBridgeCredentials(
       secrets.add(client.uiToken);
     }
   }
-  return record as unknown as TtBridgeCredentials;
+  const creds = record as unknown as TtBridgeCredentials;
+  if (creds.clients) {
+    const rows = Object.values(creds.clients).sort((a, b) => a.createdAt - b.createdAt);
+    const hasAdmin = rows.some(c => c.role === 'admin');
+    for (const c of rows) c.role ??= 'member';
+    if (!hasAdmin && rows[0]) rows[0].role = 'admin';
+  }
+  return creds;
 }
 
 /**
@@ -356,6 +390,11 @@ export function rotateTtBridgeCredentials(
 }
 
 export interface TtBridgeHost {
+  hostLanAccess?: {
+    getStatus(): Promise<LanAccessStatusResponse>;
+    update(input: Record<string, unknown>, afterResponse?: (reload: () => void) => void): Promise<LanAccessUpdateResponse>;
+  };
+  embedded?: boolean;
   dataDir: string;
   nodeSecret: string;
   pluginVersion: string;
@@ -376,8 +415,16 @@ export interface TtBridgeHost {
   acpAppDataDir: string;
   maxRuntimes: number;
   accountSnapshot(): Record<string, unknown>;
+  pairingReset: boolean;
+  nextSharingSecret?: () => string;
+  rotationBusy(): boolean;
+  persistSecret(secret: string): void;
   manage(route: string, res: ServerResponse, body: unknown): Promise<void>;
   pinTtSession?(sessionId: string): () => void;
+  getPromptProfileSnapshot(): NodePromptProfileSnapshot;
+  updatePromptProfile(body: unknown, res: ServerResponse): Promise<void>;
+  recordSessionBinding(sessionId: string, binding: SessionPromptBinding): void;
+  getSessionBinding(sessionId: string): SessionPromptBinding | undefined;
   isAdmissionBlocked(): boolean;
   beginTtTurn(): () => Promise<void>;
   beginTtOperation(): () => Promise<void>;
@@ -392,11 +439,26 @@ export interface TtBridgeHost {
   fallbackModels?: () => Promise<AcpFallbackModels>;
 }
 
+export const embeddedHostOnlyRoutes: ReadonlySet<string> = new Set([
+  'update', 'update/check', 'agy/upgrade', 'restart', 'auth/start', 'auth/submit',
+  'auth/logout', 'auth/cancel', 'auth/refresh-account', 'auth/reconnect', 'reconnect',
+  'clients/revoke',
+]);
+
+interface TtListenerContext {
+  secret: string;
+  embedded: boolean;
+}
+
 export interface TtBridge {
+  pendingSecret(): string | undefined;
+  resetPairing(res: ServerResponse, phase: string, operation: unknown, owner: string, device?: string): Promise<void>;
+  rotateCredentials(secret: string): Promise<void>;
   handleRequest(
     req: IncomingMessage,
     res: ServerResponse,
     pathname: string,
+    listener?: TtListenerContext,
   ): Promise<void>;
   notifyAccountReset(): void;
   dispose(): Promise<void>;
@@ -421,6 +483,10 @@ class SharedTtTransport implements AcpTransport {
 
   public async ensureConnected(): Promise<void> {
     await this.host.ensureTransportConnected();
+  }
+
+  public wasAgentFlagFallback(): boolean {
+    return this.host.getActiveTransport()?.wasAgentFlagFallback?.() === true;
   }
 
   private pinSession(sessionId: string): () => void {
@@ -748,6 +814,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
   const auth = createTtAuth({
     origins: () => resolveTtOrigins(host.env),
     now: host.now,
+    env: host.env,
     ...(host.mainRateLimiter ? { mainRateLimiter: host.mainRateLimiter } : {}),
   });
   const createdAtSec = Math.floor(Date.now() / 1000);
@@ -769,7 +836,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
   };
   const schedules = new Map<string, ReturnType<typeof snapshotSchedules>>();
   const clientEpochs = new Map<string, number>();
-  const tickets = new Map<string, { clientId: string; expiresAt: number }>();
+  const tickets = new Map<string, { clientId: string; expiresAt: number; profileRevision: number }>();
   const maxRuntimes = Number.isSafeInteger(host.maxRuntimes) && host.maxRuntimes > 0
     ? host.maxRuntimes : 8;
 
@@ -885,6 +952,18 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     for (const [token, route] of tickets) if (route.expiresAt <= now) dropTicket(token);
   };
 
+  const saveClients = (creds: TtBridgeCredentials, clients: Record<string, TtClientCredential>) => {
+    const updated = validateTtBridgeCredentials({ ...creds, clients }, host.nodeSecret);
+    writeJsonAtomicSync(resolveTtCredentialsPath(host.dataDir), updated, { mode: 0o600 });
+    creds.clients = clients;
+  };
+
+  const invalidateDevice = (id: string) => {
+    for (const [token, route] of tickets) if (route.clientId === id) dropTicket(token);
+    schedules.delete(id);
+    runtimes.get(id)?.gate.reset();
+  };
+
   const resetRuntime = (rt: TtRuntime) => {
     rt.manager.clearRuntimeState();
     rt.manager.clearAvailableModels();
@@ -937,8 +1016,13 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
         }
       }
       const manager = new TtSessionManager({
-        dataDir, client: new SharedTtTransport(host, { kind: 'tt', clientId }),
-        clientOptions: { cwd: host.agentHostDir }, logger: host.logger,
+        dataDir,
+        client: new SharedTtTransport(host, { kind: 'tt', clientId }),
+        clientOptions: { cwd: host.agentHostDir },
+        agentHostDir: host.agentHostDir,
+        getEffectivePromptTier: () => host.getPromptProfileSnapshot().effectiveTier,
+        onSessionBindingCreated: (sid, binding) => host.recordSessionBinding(sid, binding),
+        logger: host.logger,
       });
       const gate = new HumanIntentGate({ ticketTtlMs: TT_HUMAN_INTENT_TICKET_TTL_MS, now: host.now });
       const ledger = createTtLedger(dataDir, message => host.logger('warn', message));
@@ -977,7 +1061,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
 
   const baseInfo = (creds: TtBridgeCredentials, probe: ProbeResult) => ({
     ok: true as const,
-    capabilities,
+    capabilities: { ...capabilities, hostLanAccess: !!host.hostLanAccess, quotaRefresh: true, pairingReset: host.pairingReset },
     protocolVersion: 1 as const,
     instanceId: creds.instanceId,
     pluginVersion: host.pluginVersion,
@@ -1025,8 +1109,10 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       usageHighWatermark: runtimeRef.usageHighWatermark,
       appliedConfigRevision: runtimeRef.appliedConfigRevision,
       contextUsage: status.contextUsage,
+      contextBreakdown: status.contextBreakdown ?? null,
       cacheFreshness: status.cacheFreshness,
       sessionTurnCount: status.sessionTurnCount,
+      sessionRefreshHint: status.sessionRefreshHint ?? null,
       acpSessionPolicy: status.acpSessionPolicy,
       acpAutoCleanOnDirty: status.acpAutoCleanOnDirty,
       acpAutoRefresh: status.acpAutoRefresh,
@@ -1039,6 +1125,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       busy: status.busy,
       acpAvailable: probe.acpAvailable,
       lastTurnError: runtimeRef.controller.getLastTurnError(),
+      nodePromptProfile: host.getPromptProfileSnapshot(),
     });
   };
 
@@ -1176,6 +1263,10 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     if (authRequired) return sendAuthRequired(res, 503);
     if (generation !== accountGeneration || host.isAdmissionBlocked()) return sendAdmissionBusy(res);
     expireTickets();
+    if (runtimeRef.clientId !== LEGACY_CLIENT && !credentials?.clients?.[runtimeRef.clientId]) {
+      rejectTt(res, 401, 'invalid_client_id');
+      return;
+    }
     const result = runtimeRef.controller.engine.handleHumanIntent(body);
     if (result.ticketToken && result.ticket) {
       if (runtimeRef.pendingTickets >= 64) {
@@ -1183,7 +1274,11 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
           if (route.clientId === runtimeRef.clientId) { dropTicket(key); break; }
         }
       }
-      tickets.set(result.ticketToken, { clientId: runtimeRef.clientId, expiresAt: result.ticket.expiresAt });
+      tickets.set(result.ticketToken, {
+        clientId: runtimeRef.clientId,
+        expiresAt: result.ticket.expiresAt,
+        profileRevision: host.getPromptProfileSnapshot().revision,
+      });
       runtimeRef.pendingTickets++;
     }
     sendTtJson(res, 200, {
@@ -1222,6 +1317,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     req: IncomingMessage,
     res: ServerResponse,
     body: Record<string, unknown>,
+    apiClient: string,
   ): Promise<void> => {
     const authRequired = await host.isTtAuthRequired();
     if (authRequired) {
@@ -1235,14 +1331,31 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     expireTickets();
     const token = req.headers['x-agy-turn-ticket'];
     const route = typeof token === 'string' ? tickets.get(token) : undefined;
-    const header = req.headers['x-agy-client-id'];
+    const header = apiClient === LEGACY_CLIENT ? undefined : apiClient;
     const runtimeRef = route && runtimes.get(route.clientId);
-    if (!runtimeRef || typeof token !== 'string' || (header !== undefined && header !== runtimeRef.clientId)) {
+    if (
+      !runtimeRef ||
+      typeof token !== 'string' ||
+      (header !== undefined && header !== runtimeRef.clientId) ||
+      (runtimeRef.clientId !== LEGACY_CLIENT && !credentials?.clients?.[runtimeRef.clientId])
+    ) {
       sendTtJson(res, 403, { error: { message: 'Missing or invalid turn ticket',
         type: 'forbidden', code: 'invalid_turn_ticket' } });
       return;
     }
     if (runtimeRef.configApplying) return sendAdmissionBusy(res);
+    // P1-8：若节点档位在签发 ticket 后发生切换，拒绝本次 ticket 促使客户端重新同步。
+    if (route.profileRevision !== host.getPromptProfileSnapshot().revision) {
+      dropTicket(token);
+      sendTtJson(res, 409, {
+        error: {
+          message: '节点提示词档位已变更，请重新发送。',
+          type: 'conflict',
+          code: 'profile_changed',
+        },
+      });
+      return;
+    }
     // The engine rejects tool definitions before consuming its gate ticket.
     if (!hasOpenAiToolDefinitions(body)) dropTicket(token);
     runtimeRef.activeTurns++;
@@ -1265,6 +1378,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     req: IncomingMessage,
     res: ServerResponse,
     pathname: string,
+    listener?: TtListenerContext,
   ): Promise<void> => {
     const context = auth.authorize(req, res, pathname);
     if (!context) {
@@ -1283,7 +1397,7 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       return;
     }
     if (context.bucket === 'pair') {
-      if (!auth.verifyBearer(req, res, context, host.nodeSecret)) {
+      if (!auth.verifyBearer(req, res, context, listener?.secret ?? host.nodeSecret)) {
         return;
       }
       const body = await readTtBody(req, res, pathname);
@@ -1298,20 +1412,36 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       }
       const id = body.clientId ?? header;
       const creds = await ensureCredentials();
+      if (creds !== credentials || !verifyBearerSecret(extractBearerToken(req.headers.authorization), listener?.secret ?? host.nodeSecret)) {
+        return void rejectTt(res, 401, 'invalid_token');
+      }
       let uiToken = creds.uiToken;
       if (isTtClientId(id)) {
-        const clients = creds.clients ?? {};
+        const clients = { ...creds.clients };
         if (!clients[id]) {
+          let victim: string | undefined;
           if (Object.keys(clients).length >= MAX_CLIENTS) {
-            rejectTt(res, 409, 'tt_client_limit');
-            return;
+            expireTickets();
+            victim = Object.entries(clients).filter(([key, c]) => {
+              const rt = runtimes.get(key);
+              return c.role !== 'admin' && !rt?.activeTurns && !rt?.activeOperations &&
+                !rt?.configApplying && !rt?.pendingTickets && !rt?.initializing && !rt?.disposing;
+            }).sort(([, a], [, b]) => (a.lastSeenAt ?? a.createdAt) - (b.lastSeenAt ?? b.createdAt))[0]?.[0];
+            if (!victim) {
+              rejectTt(res, 409, 'tt_client_limit');
+              return;
+            }
+            delete clients[victim];
           }
           const token = generateDistinctToken([host.nodeSecret, creds.uiToken, creds.v1ApiKey,
             ...Object.values(clients).map(c => c.uiToken)]);
-          const next = { ...clients, [id]: { uiToken: token, createdAt: host.now() } };
-          const updated = validateTtBridgeCredentials({ ...creds, clients: next }, host.nodeSecret);
-          writeJsonAtomicSync(resolveTtCredentialsPath(host.dataDir), updated, { mode: 0o600 });
-          creds.clients = next;
+          const role = Object.keys(clients).length ? 'member' : 'admin';
+          clients[id] = { uiToken: token, createdAt: host.now(), lastSeenAt: host.now(), role };
+          saveClients(creds, clients);
+          if (victim) invalidateDevice(victim);
+        } else {
+          clients[id] = { ...clients[id], lastSeenAt: host.now() };
+          saveClients(creds, clients);
         }
         uiToken = creds.clients![id]!.uiToken;
       }
@@ -1322,8 +1452,8 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
         {
           ...baseInfo(creds, probe),
           uiToken,
-          ...(id ? { clientId: id } : {}),
-          v1ApiKey: creds.v1ApiKey,
+          ...(isTtClientId(id) ? { clientId: id, role: creds.clients?.[id]?.role } : {}),
+          v1ApiKey: isTtClientId(id) ? deviceKey(creds, uiToken) : creds.v1ApiKey,
           v1Path: '/tt/v1',
           // 过渡期兼容：继续返回 TT_LEGACY_BRIDGE_MODEL，避免未升级的旧版 TT 前端配对校验失败；
           // 新版 TT 前端同时接受 TT_BRIDGE_MODEL 与 TT_LEGACY_BRIDGE_MODEL，并统一写入 TT_BRIDGE_MODEL。
@@ -1348,22 +1478,100 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       return;
     }
     const header = req.headers['x-agy-client-id'];
-    const clientId = isTtClientId(header) ? header : LEGACY_CLIENT;
-    const expectedKey = context.bucket === 'v1' ? creds.v1ApiKey :
-      clientId === LEGACY_CLIENT ? creds.uiToken : creds.clients?.[clientId]?.uiToken ?? '';
-    if (!auth.verifyBearer(req, res, context, expectedKey)) {
+    let clientId = isTtClientId(header) ? header : LEGACY_CLIENT;
+    let expectedKey = clientId === LEGACY_CLIENT ? creds.uiToken : creds.clients?.[clientId]?.uiToken ?? '';
+    if (pathname === '/tt/ui/pairing/reset/commit' && pending?.device === clientId &&
+        pending.expires > host.now() && verifyBearerSecret(extractBearerToken(req.headers.authorization), pending.token)) {
+      expectedKey = pending.token;
+    }
+    if (context.bucket === 'v1' && expectedKey) {
+      // Keep the original shared key for pre-upgrade clients and headerless legacy requests.
+      expectedKey = creds.v1ApiKey;
+      const provided = extractBearerToken(req.headers.authorization);
+      for (const [id, client] of Object.entries(creds.clients ?? {})) {
+        if (header !== undefined && id !== header) continue;
+        const key = deviceKey(creds, client.uiToken);
+        if (verifyBearerSecret(provided, key)) {
+          clientId = id;
+          expectedKey = key;
+          break;
+        }
+      }
+    }
+    if (!auth.verifyBearer(req, res, context, expectedKey)) return;
+    const device = creds.clients?.[clientId];
+    if (device) device.lastSeenAt = host.now();
+    const route = context.bucket === 'ui' ? pathname.slice('/tt/ui/'.length) : '';
+    const pairing = route.startsWith('pairing/');
+    const hostLan = route === 'host/lan-access';
+    if (hostLan && !host.hostLanAccess) return void rejectTt(res, 404, 'host_lan_access_unavailable');
+    if ((pairing || hostLan) && (clientId === LEGACY_CLIENT || device?.role !== 'admin')) return void rejectTt(res, 403, 'admin_required');
+    if ((pairing || hostLan) && !secureTtTransport(req, host.env)) return void rejectTt(res, 403, 'insecure_transport_forbidden');
+    if (listener?.embedded && embeddedHostOnlyRoutes.has(route)) {
+      rejectTt(res, 403, 'embedded_host_forbidden');
       return;
     }
-    const route = pathname.slice('/tt/ui/'.length);
-    if ([
+    if (context.bucket === 'ui' && ['auth/start', 'auth/submit', 'auth/logout', 'auth/cancel', 'auth/refresh-account',
+      'auth/reconnect', 'update', 'agy/upgrade', 'restart', 'clients/revoke'].includes(route)
+      && clientId !== LEGACY_CLIENT && device?.role !== 'admin') {
+      rejectTt(res, 403, 'admin_required');
+      return;
+    }
+    if (context.bucket === 'ui' && [
       'auth/start', 'auth/submit', 'auth/logout', 'auth/cancel',
       'auth/refresh-account', 'auth/reconnect', 'quota/refresh',
-      'update/check', 'update', 'agy/upgrade', 'restart',
-    ].includes(route) && !secureTtTransport(req)) {
+      'update/check', 'update', 'agy/upgrade', 'restart', 'clients/revoke',
+    ].includes(route) && !secureTtTransport(req, host.env)) {
       rejectTt(res, 403, 'insecure_transport_forbidden');
       return;
     }
-    if (host.isAdmissionBlocked()) return sendAdmissionBusy(res);
+    if (host.isAdmissionBlocked() && !pairing) return sendAdmissionBusy(res);
+    if (route === 'prompt-profile') {
+      if (req.method === 'GET') {
+        sendTtJson(res, 200, { ok: true, promptProfile: host.getPromptProfileSnapshot() });
+        return;
+      }
+      if (req.method === 'POST') {
+        if (!secureTtTransport(req, host.env)) {
+          return void rejectTt(res, 403, 'insecure_transport_forbidden');
+        }
+        const body = await readTtBody(req, res, pathname);
+        if (body === null) return;
+        if (creds !== credentials || disposed || (device && creds.clients?.[clientId] !== device)) {
+          return void rejectTt(res, 401, 'invalid_token');
+        }
+        await host.updatePromptProfile(body, res);
+        return;
+      }
+    }
+    if (hostLan && host.hostLanAccess) {
+      const body = req.method === 'POST' ? await readTtBody(req, res, pathname) : undefined;
+      if (body === null) return;
+      if (creds !== credentials || disposed || creds.clients?.[clientId] !== device) {
+        return void rejectTt(res, 401, 'invalid_token');
+      }
+      if (body?.authMode === 'no_password') return void rejectTt(res, 400, 'NO_PASSWORD_FORBIDDEN');
+      try {
+        const result = body
+          ? await host.hostLanAccess.update(body, reload => res.once('finish', reload))
+          : await host.hostLanAccess.getStatus();
+        const { ok, supported, enabled, hasPassword, username, host: address, port, lanUrls,
+          managedBy, restartMode, readable, writable, requiresManualRestart, message } = result;
+        sendTtJson(res, 200, {
+          ok, supported, enabled, hasPassword, username, host: address, port, lanUrls,
+          managedBy, restartMode, readable, writable, requiresManualRestart, message,
+          restarting: 'restarting' in result && result.restarting === true,
+          allowNoPassword: false, loopbackClient: false,
+        });
+      } catch (error) {
+        const { status, code } = (error ?? {}) as { status?: number; code?: string };
+        if (status === 400 && code === 'PASSWORD_REQUIRED') rejectTt(res, 400, 'PASSWORD_REQUIRED');
+        else if (status === 400) rejectTt(res, 400, 'invalid_body');
+        else if (status === 409) rejectTt(res, 409, 'config_read_only');
+        else rejectTt(res, 500, 'lan_access_failed');
+      }
+      return;
+    }
 
     if (context.bucket === 'v1' && pathname === '/tt/v1/models') {
       sendTtJson(res, 200, {
@@ -1396,14 +1604,49 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       if (!body) {
         return;
       }
-      await handleV1Chat(req, res, body);
+      if (creds !== credentials || (device && creds.clients?.[clientId] !== device)) {
+        rejectTt(res, 401, 'invalid_client_id');
+        return;
+      }
+      await handleV1Chat(req, res, body, clientId);
       return;
     }
 
     const body = context.method === 'POST' ? await readTtBody(req, res, pathname) : {};
     if (!body) return;
+    if (creds !== credentials) return void rejectTt(res, 401, 'invalid_token');
+    if (route.startsWith('pairing/reset/') && creds.clients?.[clientId] === device && device?.role === 'admin') {
+      return resetPairing(res, route, body.operationId, 'tt:' + clientId, clientId);
+    }
     if (host.isAdmissionBlocked()) return sendAdmissionBusy(res);
-    if (route.startsWith('auth/') || ['quota/refresh', 'update/check', 'update', 'agy/upgrade', 'restart'].includes(route)) {
+    if (device && creds.clients?.[clientId] !== device) {
+      rejectTt(res, 401, 'invalid_client_id');
+      return;
+    }
+    if (route === 'clients/revoke') {
+      const id = body.clientId;
+      if (!isTtClientId(id)) {
+        rejectTt(res, 400, 'invalid_client_id');
+        return;
+      }
+      const clients = { ...creds.clients };
+      const target = clients[id];
+      if (
+        target?.role === 'admin' &&
+        !Object.entries(clients).some(([k, c]) => k !== id && c.role === 'admin') &&
+        (Object.keys(clients).length > 1 || clientId === id)
+      ) {
+        rejectTt(res, 409, 'cannot_revoke_last_admin');
+        return;
+      }
+      const revoked = !!target;
+      delete clients[id];
+      saveClients(creds, clients);
+      invalidateDevice(id);
+      sendTtJson(res, 200, { ok: true, revoked });
+      return;
+    }
+    if (route.startsWith('auth/') || ['quota/refresh', 'update/check', 'update', 'agy/upgrade', 'restart', 'pairing/export'].includes(route)) {
       return host.manage(route, res, body);
     }
     const rt = await acquireRuntime(clientId);
@@ -1413,6 +1656,10 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     }
     try {
       if (host.isAdmissionBlocked()) return sendAdmissionBusy(res);
+      if (creds !== credentials || (device && creds.clients?.[clientId] !== device)) {
+        rejectTt(res, 401, 'invalid_client_id');
+        return;
+      }
       switch (route) {
         case 'status': return await handleUiStatus(req, res, rt, creds);
         case 'models': return await handleUiModels(req, res, rt);
@@ -1433,9 +1680,10 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     req: IncomingMessage,
     res: ServerResponse,
     pathname: string,
+    listener?: TtListenerContext,
   ): Promise<void> => {
     try {
-      await dispatch(req, res, pathname);
+      await dispatch(req, res, pathname, listener);
     } catch (error) {
       if (error instanceof Error && 'statusCode' in error) throw error;
       if (error instanceof AcpProtocolError && error.code === 'TT_OWNERSHIP_UNAVAILABLE') {
@@ -1478,6 +1726,8 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
       return;
     }
     disposed = true;
+    clearTimeout(expiry);
+    pending = undefined;
     if (credentialsInit) {
       try {
         await credentialsInit;
@@ -1516,7 +1766,78 @@ export function createTtBridge(host: TtBridgeHost): TtBridge {
     }
   };
 
-  return { handleRequest, notifyAccountReset, dispose };
+  type Rotation = {
+    id: string; owner: string; device?: string; token: string; secret: string;
+    next: TtBridgeCredentials; expires: number;
+  };
+  let pending: Rotation | undefined;
+  let completed: Pick<Rotation, 'id' | 'owner' | 'expires'> | undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+
+  function plan(old: TtBridgeCredentials, secret: string, owner: string, device?: string): Rotation {
+    const excluded = [secret, host.nodeSecret, old.uiToken, old.v1ApiKey,
+      ...Object.values(old.clients ?? {}).map(c => c.uiToken)];
+    const uiToken = generateDistinctToken(excluded);
+    const v1ApiKey = generateDistinctToken([...excluded, uiToken]);
+    const token = generateDistinctToken([...excluded, uiToken, v1ApiKey]);
+    const next = validateTtBridgeCredentials({
+      ...old, rotatedAt: host.now(), uiToken, v1ApiKey,
+      clients: device ? { [device]: { ...old.clients![device], uiToken: token, role: 'admin' } } : {},
+    }, secret);
+    return { id: randomUUID(), expires: host.now() + 60_000, owner, device, token, secret, next };
+  }
+
+  // No await between checking admission, both atomic writes and publishing the new keys.
+  function publish(tx: Rotation) {
+    const file = resolveTtCredentialsPath(host.dataDir);
+    writeJsonAtomicSync(file, tx.next, { mode: 0o600 });
+    try { host.persistSecret(tx.secret); }
+    catch (error) {
+      writeJsonAtomicSync(file, credentials!, { mode: 0o600 });
+      throw error;
+    }
+    credentials = tx.next;
+    host.nodeSecret = tx.secret;
+    pending = undefined;
+    clearTimeout(expiry);
+    completed = { id: tx.id, owner: tx.owner, expires: tx.expires };
+    notifyAccountReset();
+  }
+
+  const pendingSecret = () => pending && !pending.device && pending.expires > host.now() ? pending.secret : undefined;
+  async function resetPairing(res: ServerResponse, phase: string, operation: unknown, owner: string, device?: string) {
+    const fail = (code: string, message: string) => sendTtJson(res, 409, { ok: false, error: { code, message } });
+    if (!host.pairingReset) return fail('SECRET_ENV_MANAGED', '请通过环境变量修改密钥，不支持在线重置。');
+    const old = credentials ?? await ensureCredentials();
+    if (old !== credentials || disposed) return void rejectTt(res, 401, 'invalid_token');
+    if (pending && pending.expires <= host.now()) pending = undefined;
+    if (phase.endsWith('/commit') && completed && completed.expires > host.now() &&
+        completed.owner === owner && completed.id === operation) return sendTtJson(res, 200, { ok: true });
+    if (host.rotationBusy()) return fail('NODE_BUSY', '节点忙，请稍后重试。');
+    if (phase.endsWith('/prepare')) {
+      if (pending) return fail('ROTATION_IN_PROGRESS', '已有重置操作正在进行。');
+      const tx = pending = plan(old, host.nextSharingSecret?.() ?? generateDistinctToken([host.nodeSecret]), owner, device);
+      clearTimeout(expiry);
+      expiry = setTimeout(() => { pending = undefined; }, 60_000);
+      expiry.unref();
+      return sendTtJson(res, 200, { ok: true, operationId: tx.id,
+        ...(device ? { nextUiToken: tx.token, nextDeviceKey: deviceKey(tx.next, tx.token) } : { nextSecret: tx.secret }) });
+    }
+    if (!pending || pending.id !== operation || pending.owner !== owner) {
+      return fail('INVALID_OPERATION', '重置请求已失效。');
+    }
+    publish(pending);
+    sendTtJson(res, 200, { ok: true });
+  }
+
+  const rotateCredentials = async (secret: string) => {
+    const old = await ensureCredentials();
+    if (disposed || host.rotationBusy()) throw new Error('NODE_BUSY');
+    if (pending && pending.expires > host.now()) throw new Error('ROTATION_IN_PROGRESS');
+    publish(plan(old, secret, 'local'));
+  };
+
+  return { handleRequest, notifyAccountReset, rotateCredentials, pendingSecret, resetPairing, dispose };
 }
 
 export type { TtRouteBucket };

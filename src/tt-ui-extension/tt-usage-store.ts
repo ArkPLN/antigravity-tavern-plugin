@@ -1,3 +1,4 @@
+import { resolveUsageAccounting } from '../shared/usage-accounting.js';
 import type {
   AcpContextUsage,
   AcpUsageDashboardResponse,
@@ -41,6 +42,10 @@ const STORE_NODE_HISTORY = 'nodeHistory';
 
 /** Public delta record shape returned by `GET /tt/ui/usage/delta`. */
 export interface TtRemoteUsageDeltaRecord {
+  turnId?: string;
+  outcome?: 'completed' | 'cancelled' | 'disconnected';
+  usageMissing?: boolean;
+  visibleOutputTokens?: number;
   id: number;
   ts: number;
   model?: string;
@@ -268,9 +273,8 @@ export function mapRemoteDeltaRecordToLedgerRecord(
   const cachedWriteTokens = nonNegativeInt(raw.cachedWriteTokens);
   const outputTokens = nonNegativeInt(raw.outputTokens);
   const thoughtTokens = nonNegativeInt(raw.thoughtTokens);
-  const computedTotal =
-    inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens + thoughtTokens;
-  const totalTokens = nonNegativeInt(raw.totalTokens) || computedTotal;
+  const { accountedTotalTokens: totalTokens, outputWithThoughtTokens, visibleOutputTokens } =
+    resolveUsageAccounting({ ...raw, cachedReadTokens });
   const ttftMs = nullablePositiveNumber(raw.ttftMs);
   const generationMs = nullablePositiveNumber(raw.generationMs);
   const elapsedMs = nonNegativeInt(raw.durationMs ?? raw.elapsedMs);
@@ -278,7 +282,7 @@ export function mapRemoteDeltaRecordToLedgerRecord(
   const tokensPerSec =
     typeof rawRate === 'number' && Number.isFinite(rawRate) && rawRate >= 0
       ? Math.round(rawRate * 10) / 10
-      : computeTokensPerSec(outputTokens, thoughtTokens, generationMs, elapsedMs);
+      : computeTokensPerSec(outputWithThoughtTokens, 0, generationMs, elapsedMs);
   const cacheHitRate =
     typeof raw.cacheHitRate === 'number' && Number.isFinite(raw.cacheHitRate)
       ? Math.round(Math.min(100, Math.max(0, raw.cacheHitRate)) * 10) / 10
@@ -304,6 +308,10 @@ export function mapRemoteDeltaRecordToLedgerRecord(
 
   return {
     id: localId,
+    visibleOutputTokens,
+    outcome: raw.outcome === 'cancelled' || raw.outcome === 'disconnected' ? raw.outcome : 'completed',
+    ...(raw.usageMissing === true ? { usageMissing: true } : {}),
+    ...(typeof raw.turnId === 'string' ? { turnId: raw.turnId } : {}),
     ts,
     modelId: normalizeModelId(raw.model ?? raw.modelId) || 'unknown',
     shortSessionId,

@@ -1079,6 +1079,36 @@ is_managed_launcher_file() {
   return 1
 }
 
+# 保留安装时使用的 Node，桌面和 systemd 会话通常没有加载版本管理器。
+resolve_node_bin() {
+  local node_bin
+  node_bin="$(command -v node || true)"
+  # fnm 的 multishell 链接只在当前登录会话内有效。
+  if [[ "$node_bin" == */fnm_multishells/* ]]; then
+    node_bin="$(readlink -f "$node_bin" || printf '%s' "$node_bin")"
+  fi
+  printf '%s' "$node_bin"
+}
+
+node_runtime_path() {
+  local node_bin node_dir default_path="$HOME/.local/bin:$HOME/.agy/bin:/usr/local/bin:/usr/bin:/bin"
+  node_bin="$(resolve_node_bin)"
+  if [[ "$node_bin" == /* ]]; then
+    node_dir="$(dirname "$node_bin")"
+    if [[ ":$default_path:" != *":$node_dir:"* ]]; then
+      default_path="$node_dir:$default_path"
+    fi
+  fi
+  printf '%s' "$default_path"
+}
+
+systemd_quote() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '"%s"' "${value//%/%%}"
+}
+
 write_start_script() {
   local start_script="$INSTALL_DIR/start-tavern.sh"
   local install_dir_q="" host_q="" port_arg=""
@@ -1095,8 +1125,7 @@ write_start_script() {
 # AGY-TAVERN-MANAGED-LAUNCHER
 set -euo pipefail
 
-# 补齐 agy 安装目录，避免用户为 PATH 手动重开终端。
-export PATH="\$HOME/.local/bin:\$HOME/.agy/bin:\$PATH"
+export PATH=$(printf '%q' "$(node_runtime_path)"):"\$PATH"
 
 cd $install_dir_q
 exec node dist/launcher/index.mjs --headless-acp --host $host_q$port_arg "\$@"
@@ -1226,7 +1255,10 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-ExecStart=$INSTALL_DIR/start-tavern.sh
+# WorkingDirectory 按整行解析，双引号会成为路径的一部分。
+WorkingDirectory=${INSTALL_DIR//%/%%}
+Environment=$(systemd_quote "PATH=$(node_runtime_path)")
+ExecStart=$(systemd_quote "$INSTALL_DIR/start-tavern.sh")
 Restart=on-failure
 RestartSec=3
 
@@ -1332,6 +1364,7 @@ mode_systemd() {
   local live_port="${PORT:-18765}"
   if systemctl --user daemon-reload && systemctl --user enable --now agy-tavern.service; then
     ok "systemd 用户服务已启动：agy-tavern.service"
+    enable_node_linger
     systemctl --user --no-pager status agy-tavern.service || true
     live_port="$(read_live_st_port "${AGY_TAVERN_PORT_WAIT_TRIES:-6}")"
     print_access_info "$live_port"
@@ -1550,7 +1583,7 @@ resolve_tt_exe_from_path() {
   fi
   if [ -d "$raw" ]; then
     local cand="" base_lc=""
-    for cand in "$raw/tauritavern" "$raw/TauriTavern"; do
+    for cand in "$raw"/{tauritavern,TauriTavern,tauri-tavern,tauri_tavern}; do
       if [ -f "$cand" ] && [ -x "$cand" ]; then
         canonicalize_path "$cand" 2>/dev/null || printf '%s' "$cand"
         return 0
@@ -1684,13 +1717,13 @@ discover_tauritavern_bins() {
     scan_tt_anchor "$PWD"
     scan_tt_processes
     local found_cmd=""
-    for found_cmd in tauritavern TauriTavern; do
+    for found_cmd in tauritavern TauriTavern tauri-tavern tauri_tavern; do
       if command -v "$found_cmd" >/dev/null 2>&1; then
         add_tt "$(command -v "$found_cmd")"
       fi
     done
     local p=""
-    for p in /usr/bin/tauritavern /usr/local/bin/tauritavern "$HOME/.local/bin/tauritavern" "$HOME/Applications" "$HOME/Downloads" "$HOME/TauriTavern"; do
+    for p in {/usr/bin,/usr/local/bin,"$HOME/.local/bin"}/{tauritavern,tauri-tavern,tauri_tavern} "$HOME/Applications" "$HOME/Downloads" "$HOME/TauriTavern"; do
       [ -e "$p" ] && add_tt "$p"
     done
     scan_tt_desktop_entries
@@ -2033,7 +2066,7 @@ write_tt_companion_launchers() {
 #!/usr/bin/env bash
 # AGY-TAVERN-MANAGED-LAUNCHER
 set -euo pipefail
-export PATH="\$HOME/.local/bin:\$HOME/.agy/bin:\$PATH"
+export PATH=$(printf '%q' "$(node_runtime_path)"):"\$PATH"
 cd $repo_q
 exec node "./scripts/launch-tt.mjs"
 EOF
@@ -2049,7 +2082,7 @@ EOF
 #!/usr/bin/env bash
 # AGY-TAVERN-MANAGED-LAUNCHER
 set -euo pipefail
-export PATH="\$HOME/.local/bin:\$HOME/.agy/bin:\$PATH"
+export PATH=$(printf '%q' "$(node_runtime_path)"):"\$PATH"
 export AGY_REMOTE_NODE_DATA_DIR=$data_dir_q
 exec bash $setup_script_q --mode node --pair --dir $repo_q
 EOF
@@ -2621,6 +2654,7 @@ mode_update() {
   resolve_client_mode
   if [ -z "$ST_ROOT" ] && [ "$CLIENT_MODE" != "remote-only" ] && ! has_existing_st_bridge && ! has_existing_tt_install && has_existing_remote_node; then
     info "检测到当前主机仅部署了远端运行节点（未安装 SillyTavern 桥接插件），自动切换为远端节点极速更新..."
+    MODE="node"
     mode_node_update
     return 0
   fi
@@ -2895,6 +2929,11 @@ mode_update() {
     updated_any=1
   fi
 
+  if has_node_systemd_service && systemctl --user is-active --quiet agy-tavern-node.service 2>/dev/null; then
+    restart_node_systemd_service
+    updated_any=1
+  fi
+
   local after_ver="" after_sha="" after_label=""
   after_ver="$(read_json_version_from_file "$INSTALL_DIR/package.json")"
   if [ -z "$after_ver" ]; then
@@ -3024,6 +3063,15 @@ is_same_or_subpath() {
 read_node_unit_data_dir() {
   local unit_file="$HOME/.config/systemd/user/agy-tavern-node.service"
   [ -f "$unit_file" ] || return 1
+  # 新版 unit 的环境变量独占一行，可无损还原带引号和反斜杠的路径。
+  local quoted_dir
+  quoted_dir="$(sed -n 's/^Environment="AGY_REMOTE_NODE_DATA_DIR=\(.*\)"$/\1/p' "$unit_file" | head -n 1 || true)"
+  if [ -n "$quoted_dir" ]; then
+    quoted_dir="${quoted_dir//\\\"/\"}"
+    quoted_dir="${quoted_dir//\\\\/\\}"
+    printf '%s' "${quoted_dir//%%/%}"
+    return 0
+  fi
   local exec_line=""
   exec_line="$(sed -n 's/^ExecStart=//p' "$unit_file" | head -n 1 || true)"
   if [ -n "$exec_line" ]; then
@@ -3213,7 +3261,8 @@ node_is_cloud_host() {
 }
 
 confirm_node_autostart() {
-  [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ] || return 1
+  [ "$NON_INTERACTIVE" -eq 1 ] && return 0
+  [ -t 0 ] || return 1
   local answer=""
   printf '是否设置远端节点开机自启？（回车默认：是，输入 n 仅本次启动不设开机自启）: '
   read -r answer || return 1
@@ -3516,13 +3565,10 @@ write_node_systemd_unit() {
   local unit_file="$HOME/.config/systemd/user/agy-tavern-node.service"
   local node_data_dir=""
   node_data_dir="$(resolve_node_data_dir)"
-  local data_dir_arg="$node_data_dir"
-  case "$node_data_dir" in
-    *" "*|*"	"*) data_dir_arg="\"$node_data_dir\"" ;;
-  esac
-  local exec_cmd="/usr/bin/env node $INSTALL_DIR/dist/remote-node/index.mjs --host $HOST --port $node_port --data-dir $data_dir_arg"
+  local exec_cmd
+  exec_cmd="$(systemd_quote "$(resolve_node_bin)") $(systemd_quote "$INSTALL_DIR/dist/remote-node/index.mjs") --host $HOST --port $node_port --data-dir $(systemd_quote "$node_data_dir")"
   if [ "$NODE_USE_TLS" -eq 1 ] && [ -n "$NODE_TLS_CERT" ] && [ -n "$NODE_TLS_KEY" ]; then
-    exec_cmd="$exec_cmd --tls-cert $NODE_TLS_CERT --tls-key $NODE_TLS_KEY"
+    exec_cmd="$exec_cmd --tls-cert $(systemd_quote "$NODE_TLS_CERT") --tls-key $(systemd_quote "$NODE_TLS_KEY")"
   fi
   mkdir -p "$HOME/.config/systemd/user"
   cat > "$unit_file" <<EOF
@@ -3535,9 +3581,9 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-WorkingDirectory=$INSTALL_DIR
-Environment=PATH=$HOME/.local/bin:$HOME/.agy/bin:/usr/local/bin:/usr/bin:/bin
-Environment=AGY_REMOTE_NODE_DATA_DIR=$node_data_dir
+WorkingDirectory=${INSTALL_DIR//%/%%}
+Environment=$(systemd_quote "PATH=$(node_runtime_path)")
+Environment=$(systemd_quote "AGY_REMOTE_NODE_DATA_DIR=$node_data_dir")
 ExecStart=$exec_cmd
 Restart=always
 RestartSec=3
@@ -3800,6 +3846,15 @@ mode_node_install() {
   ok "node 模式部署完成"
 }
 
+restart_node_systemd_service() {
+  step "重启 systemd 服务：agy-tavern-node.service"
+  if systemctl --user restart agy-tavern-node.service; then
+    ok "已重启 agy-tavern-node.service"
+  else
+    die "重启 agy-tavern-node.service 失败，更新未完成，请手动检查：systemctl --user status agy-tavern-node.service"
+  fi
+}
+
 mode_node_update() {
   setup_proxy
   step "更新 Remote ACP Node（agy-tavern-node）"
@@ -3825,12 +3880,7 @@ mode_node_update() {
   build_repo
 
   if has_node_systemd_service; then
-    step "重启 systemd 服务：agy-tavern-node.service"
-    if systemctl --user restart agy-tavern-node.service; then
-      ok "已重启 agy-tavern-node.service"
-    else
-      die "重启 agy-tavern-node.service 失败，更新未完成，请手动检查：systemctl --user status agy-tavern-node.service"
-    fi
+    restart_node_systemd_service
   else
     if command -v pgrep >/dev/null 2>&1 && pgrep -f "scripts/launch-tt.mjs" >/dev/null 2>&1; then
       warn "检测到 TauriTavern 伴随远端节点正在运行，请关闭 TauriTavern 后重新运行 start-tauritavern.sh 以加载新版本。"

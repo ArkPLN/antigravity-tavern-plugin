@@ -11,7 +11,8 @@
  * 红线：
  * - 仅依赖 `node:child_process` 与 `import type`（编译期擦除）的 protocol 类型，
  *   运行时零第三方依赖；
- * - 子进程参数**恒为静态** `['models']`，绝不把任何外部输入拼进 shell 命令；
+ * - 子进程仅接受静态子命令 `'models'` 及经控制字符校验的可选 `--app-data-dir` /
+ *   `--gemini-dir` 目录参数，绝不把外部输入拼进 shell 命令；
  * - 永不 throw，绝不打印环境变量或密钥。
  */
 import os from 'node:os';
@@ -112,11 +113,47 @@ export interface FetchAvailableAgyModelsResult {
   error?: string;
 }
 
-interface AgyRuntimeOptions {
+export interface AgyRuntimeOptions {
   platform?: string;
   env?: NodeJS.ProcessEnv;
   fileExists?: (file: string) => boolean;
   homeDir?: string;
+  appDataDir?: string;
+  geminiDir?: string;
+}
+
+/** 构造 `agy models` CLI 参数（支持可选隔离的 `--app-data-dir` / `--gemini-dir`，拒绝控制字符）。 */
+export function buildAgyModelsArgs(options: {
+  appDataDir?: string;
+  geminiDir?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): string[] {
+  const env = options.env ?? process.env;
+  const rawAppData =
+    options.appDataDir !== undefined
+      ? options.appDataDir
+      : typeof env.AGY_TAVERN_ACP_APP_DATA_DIR === 'string'
+        ? env.AGY_TAVERN_ACP_APP_DATA_DIR
+        : '';
+  const rawGemini =
+    options.geminiDir !== undefined
+      ? options.geminiDir
+      : typeof env.AGY_TAVERN_GEMINI_DIR === 'string'
+        ? env.AGY_TAVERN_GEMINI_DIR
+        : '';
+  if (typeof rawAppData === 'string' && /[\x00-\x1f\x7f]/.test(rawAppData)) {
+    throw new Error('Invalid agy models app-data directory');
+  }
+  if (typeof rawGemini === 'string' && /[\x00-\x1f\x7f]/.test(rawGemini)) {
+    throw new Error('Invalid agy models gemini directory');
+  }
+  const appDataDir = typeof rawAppData === 'string' ? rawAppData.trim() : '';
+  const geminiDir = typeof rawGemini === 'string' ? rawGemini.trim() : '';
+  const args: string[] = [];
+  if (appDataDir) args.push('--app-data-dir', appDataDir);
+  if (geminiDir) args.push('--gemini-dir', geminiDir);
+  args.push('models');
+  return args;
 }
 
 function isRegularFile(file: string): boolean {
@@ -158,14 +195,15 @@ function needsShell(file: string, platform: string): boolean {
 }
 
 /**
- * 执行一次 `agy models` 并返回标准输出（内部工具函数，绝不 throw）。
+ * 执行一次 `agy [flags] models` 并返回标准输出（内部工具函数，绝不 throw）。
  *
- * 参数**恒定**为静态的 `['models']`，绝不拼接任何用户输入；
+ * 参数仅包含可选的已校验 `--app-data-dir` / `--gemini-dir` 与静态 `'models'`；
  * Windows 下 `agy` 常以 `agy.cmd` 分发，`execFile` 直接调用 `agy` 会
  * `ENOENT`，因此优先尝试原生程序，再尝试 PATH 中存在的批处理文件。
  */
 function runAgyModelsOnce(
   bin: string,
+  args: string[],
   timeoutMs: number,
   runner: AgyModelsExecRunner,
   platform: string,
@@ -181,7 +219,7 @@ function runAgyModelsOnce(
     try {
       runner(
         bin,
-        ['models'],
+        args,
         {
           timeout: timeoutMs,
           windowsHide: true,
@@ -217,26 +255,44 @@ function runAgyModelsOnce(
  *
  * - 默认超时 {@link DEFAULT_FETCH_AGY_MODELS_TIMEOUT_MS}（25 秒）；
  * - Windows 下优先使用原生程序，最后尝试批处理文件（其它平台只试 `agy`）；
- * - 参数**恒为静态** `['models']`，绝不把任何外部输入拼进 shell 命令；
+ * - 可选透传经校验的 `--app-data-dir` / `--gemini-dir`（支持 `AGY_TAVERN_ACP_APP_DATA_DIR`
+ *   / `AGY_TAVERN_GEMINI_DIR` 环境变量默认值），置于 `'models'` 之前；
  * - **永不 throw**：任何失败都降级为 `{ ok:false, available:false, models:[] }`；
  * - 绝不打印 / 返回环境变量或密钥，`error` 只保留脱敏错误码。
  */
 export async function fetchAvailableAgyModels(
-  options: AgyRuntimeOptions & {
+  options: (AgyRuntimeOptions & {
     agyBin?: string;
     timeoutMs?: number;
     execRunner?: AgyModelsExecRunner;
-  } = {},
+  }) | null = {},
 ): Promise<FetchAvailableAgyModelsResult> {
-  const fetchedAt = Date.now();
+  const opts = options && typeof options === 'object' ? options : {};
   const timeoutMs = normalizeTimeout(
-    options?.timeoutMs,
+    opts.timeoutMs,
     DEFAULT_FETCH_AGY_MODELS_TIMEOUT_MS,
   );
-  const explicitBin = String(options?.agyBin ?? '').trim();
-  const platform = options.platform ?? process.platform;
-  const candidates = explicitBin ? [explicitBin] : resolveAgyRuntimeCandidates(options);
-  const runner: AgyModelsExecRunner = options.execRunner ?? ((file, args, opts, callback) => {
+  const env = opts.env ?? process.env;
+  let modelArgs: string[];
+  try {
+    modelArgs = buildAgyModelsArgs({
+      appDataDir: opts.appDataDir,
+      geminiDir: opts.geminiDir,
+      env,
+    });
+  } catch {
+    return {
+      ok: false,
+      available: false,
+      models: [],
+      fetchedAt: Date.now(),
+      error: 'AGY_MODELS_INVALID_DIR',
+    };
+  }
+  const explicitBin = String(opts.agyBin ?? '').trim();
+  const platform = opts.platform ?? process.platform;
+  const candidates = explicitBin ? [explicitBin] : resolveAgyRuntimeCandidates(opts);
+  const runner: AgyModelsExecRunner = opts.execRunner ?? ((file, args, opts, callback) => {
     if (opts.shell) {
       const invocation = buildWindowsCmdInvocation(file, args, opts.env ?? process.env);
       execFile(invocation.command, invocation.args, {
@@ -249,7 +305,7 @@ export async function fetchAvailableAgyModels(
 
   let lastCode = '';
   for (const bin of candidates) {
-    const attempt = await runAgyModelsOnce(bin, timeoutMs, runner, platform, options.env ?? process.env);
+    const attempt = await runAgyModelsOnce(bin, modelArgs, timeoutMs, runner, platform, env);
     if (attempt.ok) {
       const stdout = attempt.stdout.slice(0, FETCH_AGY_MODELS_MAX_STDOUT_BYTES);
       const models = parseAgyModelsOutput(stdout);

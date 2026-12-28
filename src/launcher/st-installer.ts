@@ -14,7 +14,8 @@ import {
   getStServerEntry,
   getTavernDataDir,
 } from '../shared/constants.js';
-import { resolveSystemToolchain } from './node-resolver.js';
+import { buildWindowsCmdInvocation } from '../shared/windows-cmd.js';
+import { resolveSystemToolchain, type SystemToolchain } from './node-resolver.js';
 
 /** 当前正在运行的安装子进程（clone / npm install），用于退出时中止。 */
 let activeInstallChild: ReturnType<typeof spawn> | null = null;
@@ -39,6 +40,7 @@ export type InstallProgress = (message: string) => void;
 
 interface RunOptions {
   cwd: string;
+  windowsVerbatimArguments?: boolean;
   env?: NodeJS.ProcessEnv;
   onProgress?: InstallProgress;
   /** 超时时间（毫秒），默认 30 分钟。 */
@@ -99,6 +101,20 @@ function killProcessTree(child: ReturnType<typeof spawn> | null): void {
   }
 }
 
+export function stNpmInstallCommand(
+  toolchain: Pick<SystemToolchain, 'nodePath' | 'npmCliPath'>,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+) {
+  const args = ['install', '--omit=dev', '--no-audit', '--no-fund'];
+  if (toolchain.npmCliPath) {
+    return { command: toolchain.nodePath, args: [toolchain.npmCliPath, ...args], windowsVerbatimArguments: false };
+  }
+  return platform === 'win32'
+    ? { ...buildWindowsCmdInvocation('npm.cmd', args, env), windowsVerbatimArguments: true }
+    : { command: 'npm', args, windowsVerbatimArguments: false };
+}
+
 function runCommand(
   command: string,
   args: string[],
@@ -110,6 +126,7 @@ function runCommand(
     const child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
+      windowsVerbatimArguments: options.windowsVerbatimArguments,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -255,28 +272,10 @@ export async function ensureSillyTavernInstalled(
 
   if (!hasNodeModules) {
     onProgress?.('正在安装 SillyTavern 生产依赖（npm install --omit=dev）…');
-    if (toolchain.npmCliPath) {
-      await runCommand(
-        toolchain.nodePath,
-        [
-          toolchain.npmCliPath,
-          'install',
-          '--omit=dev',
-          '--no-audit',
-          '--no-fund',
-        ],
-        { cwd: stDir, onProgress, timeoutMs: 60 * 60 * 1000 },
-        'npm install',
-      );
-    } else {
-      // 理论上不会走到；兜底交给 PATH 中的 npm。
-      await runCommand(
-        process.platform === 'win32' ? 'npm.cmd' : 'npm',
-        ['install', '--omit=dev', '--no-audit', '--no-fund'],
-        { cwd: stDir, onProgress, timeoutMs: 60 * 60 * 1000 },
-        'npm install',
-      );
-    }
+    const { command, args, windowsVerbatimArguments } = stNpmInstallCommand(toolchain);
+    await runCommand(command, args,
+      { cwd: stDir, onProgress, timeoutMs: 60 * 60 * 1000, windowsVerbatimArguments },
+      'npm install');
     onProgress?.('SillyTavern 依赖安装完成。');
   } else {
     onProgress?.('SillyTavern 依赖已存在，跳过 npm install。');

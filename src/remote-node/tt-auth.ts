@@ -53,8 +53,14 @@ export const TT_ROUTE_METHODS: Readonly<Record<string, readonly string[]>> = Obj
   '/tt/ui/update/check': ['POST'],
   '/tt/ui/update': ['POST'],
   '/tt/ui/agy/upgrade': ['POST'],
+  '/tt/ui/clients/revoke': ['POST'],
+  '/tt/ui/pairing/reset/prepare': ['POST'],
+  '/tt/ui/pairing/reset/commit': ['POST'],
+  '/tt/ui/pairing/export': ['POST'],
+  '/tt/ui/host/lan-access': ['GET', 'POST'],
   '/tt/ui/restart': ['POST'],
   '/tt/ui/prompt-layers': ['GET', 'POST'],
+  '/tt/ui/prompt-profile': ['GET', 'POST'],
   '/tt/ui/status': ['GET'],
   '/tt/ui/models': ['GET'],
   '/tt/ui/model': ['POST'],
@@ -84,6 +90,7 @@ export interface TtAuthOptions {
     | (() => ReadonlySet<string>)
     | readonly string[];
   now?: () => number;
+  env?: NodeJS.ProcessEnv;
   /** remote-node 主速率限制器：仅与 `/tt/pair` 联动。 */
   mainRateLimiter?: AuthRateLimiter;
   pairRateLimiter?: AuthRateLimiter;
@@ -397,10 +404,55 @@ function getSingleHeaderValue(
   return undefined;
 }
 
-function getIp(req: IncomingMessage): string {
-  const address = req.socket?.remoteAddress;
-  if (typeof address !== 'string' || !address) {
-    return '127.0.0.1';
+// Opt in only behind a proxy that overwrites forwarding headers. Trust one hop.
+function normalizePeerIp(address: string): string {
+  const trimmed = address.trim();
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed;
+}
+
+function trustsProxy(req: IncomingMessage, env: NodeJS.ProcessEnv = process.env): boolean {
+  const rawSetting = String(env.AGY_REMOTE_NODE_TRUST_PROXY ?? '').trim();
+  if (!rawSetting || rawSetting === '0' || rawSetting.toLowerCase() === 'false') {
+    return false;
+  }
+  const peerRaw = req.socket?.remoteAddress ?? '';
+  if (!peerRaw || !privateIp(peerRaw)) {
+    return false;
+  }
+  if (rawSetting === '1' || rawSetting.toLowerCase() === 'true') {
+    return true;
+  }
+  const peerNorm = normalizePeerIp(peerRaw).toLowerCase();
+  return rawSetting
+    .split(',')
+    .map((entry) => normalizePeerIp(entry).toLowerCase())
+    .some((allowed) => allowed.length > 0 && net.isIP(allowed) !== 0 && allowed === peerNorm);
+}
+
+export function getIp(req: IncomingMessage, env: NodeJS.ProcessEnv = process.env): string {
+  let address = req.socket?.remoteAddress ?? 'unknown';
+  if (trustsProxy(req, env)) {
+    const forwardedRaw = req.headers['x-forwarded-for'];
+    const forwardedJoined = Array.isArray(forwardedRaw)
+      ? forwardedRaw.join(',')
+      : typeof forwardedRaw === 'string'
+        ? forwardedRaw
+        : '';
+    const xffCandidate = forwardedJoined
+      .split(',')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0)
+      .pop();
+    const realIpRaw = req.headers['x-real-ip'];
+    const realIpCandidate = Array.isArray(realIpRaw)
+      ? realIpRaw[0]?.trim()
+      : typeof realIpRaw === 'string'
+        ? realIpRaw.trim()
+        : undefined;
+    const candidate = xffCandidate || realIpCandidate;
+    if (typeof candidate === 'string' && net.isIP(candidate)) {
+      address = candidate;
+    }
   }
   return address.startsWith('::ffff:') ? address.slice(7) : address;
 }
@@ -579,7 +631,7 @@ export function createTtAuth(options: TtAuthOptions = {}): TtAuth {
       bucket = 'v1';
     }
 
-    const ip = getIp(req);
+    const ip = getIp(req, options.env);
     if (bucket !== 'health') {
       if (bucket === 'pair') {
         const pairStatus = pairLimiter.check(ip);
@@ -679,13 +731,19 @@ function privateIp(address: string): boolean {
     privateNetworks.check(address, net.isIPv6(address) ? 'ipv6' : 'ipv4');
 }
 
-export function secureTtTransport(req: IncomingMessage): boolean {
-  if ('encrypted' in req.socket && req.socket.encrypted === true) return true;
-  if (!privateIp(req.socket.remoteAddress ?? '')) return false;
+export function secureTtTransport(
+  req: IncomingMessage,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (req.socket && 'encrypted' in req.socket && req.socket.encrypted === true) return true;
+  if (!privateIp(req.socket?.remoteAddress ?? '')) return false;
   const host = req.headers.host;
   if (!host || !isValidTtHostHeader(host)) return false;
   const name = host.toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  return privateIp(name) || /^[a-z][a-z0-9-]*$/.test(name)
+  const protoRaw = req.headers['x-forwarded-proto'];
+  const protoJoined = Array.isArray(protoRaw) ? protoRaw.join(',') : String(protoRaw ?? '');
+  const forwardedProto = protoJoined.split(',').pop()?.trim().toLowerCase() ?? '';
+  return privateIp(name)
     || /(?:^|\.)(localhost|local|lan|internal|home\.arpa)$/.test(name)
-    || req.headers['x-forwarded-proto'] === 'https';
+    || (trustsProxy(req, env) && forwardedProto === 'https');
 }

@@ -23,9 +23,14 @@ import {
   cleanupStaleTailDispatches,
   ensureAcpNarrativeWorkspace,
   resolveAcpCliDirConfig,
+  resolveNarrativeSystemPromptGuardrail,
   syncWorkspaceAgentsMd,
   type NarrativeToolGuardrailMode,
 } from '../acp-driver/index.js';
+import {
+  type NodePromptProfileSnapshot,
+  type NodePromptProfileUpdateRequest,
+} from '../shared/prompt-profile.js';
 import {
   getEnabledToolPrompts,
   resolveToolPromptReadPolicy,
@@ -104,6 +109,7 @@ import {
 import {
   AcpNodeRegistry,
   AcpNodeRouter,
+  type AcpNodeRouterOptions,
   type AcpNodesPublicState,
   type ActiveNodeInfo,
 } from './acp-node-registry.js';
@@ -878,6 +884,10 @@ export class AcpModeController {
   private readonly promptLayersStore: AcpPromptLayersStore | null;
   /** 当前活跃会话使用的 `systemPrompt` 与最新配置不一致（需刷新会话才生效）。 */
   private systemPromptNeedsSessionRefresh = false;
+  private nodePromptProfilePollAt = 0;
+  private nodePromptProfilePollNodeId = '';
+  private nodePromptProfilePollInFlight: Promise<NodePromptProfileSnapshot | null> | null = null;
+  private nodePromptProfileRepollRequested = false;
   /** 当前活跃会话实际生效的 `systemPrompt` 基线（用于精确判定是否需要刷新）。 */
   private promptLayersSessionBaseline = '';
   private promptLayersGuardrailBaseline: NarrativeToolGuardrailMode = 'none';
@@ -1283,6 +1293,7 @@ export class AcpModeController {
 
   clearAccountRuntimeState(nodeId?: string): void {
     this.lastTurnError = null;
+    if (nodeId === 'local') this.nodeRouter?.invalidateEmbeddedCaches?.();
     this.engine.clearAccountRuntimeState(nodeId);
   }
 
@@ -1535,7 +1546,10 @@ export class AcpModeController {
       task.then(settle, settle);
       return task;
     }
-    const result = await this.usageLedger.refreshOfficialQuota(options);
+    const result = this.nodeRouter?.isLocalUsingNodeProtocol?.() && this.nodeRouter.getActiveNodeId() === 'local'
+      && !this.usageLedger.hasExternalQuotaProvider?.()
+      ? normalizeRemoteQuotaRefresh(await this.nodeRouter.refreshActiveRemoteQuota(options))
+      : await this.usageLedger.refreshOfficialQuota(options);
     if (result.refreshed) {
       this.broadcastStatus();
     }
@@ -1552,8 +1566,12 @@ export class AcpModeController {
    */
   async reconnectAcp(): Promise<boolean> {
     if (this.disposed) return false;
+    if (this.engine.isBusy?.()) {
+      this.broadcastStatus();
+      return false;
+    }
     let reconnected = false;
-    if (this.nodeRouter?.isActiveRemote()) {
+    if (this.nodeRouter?.isActiveRemote() || this.nodeRouter?.isLocalUsingNodeProtocol?.()) {
       try {
         const nodeId = this.nodeRouter.getActiveNodeId();
         reconnected = (await this.nodeRouter.reconnect()) === true;
@@ -1623,7 +1641,7 @@ export class AcpModeController {
   }): Promise<AcpPromptsResponse> {
     const nodeId = query?.nodeId?.trim() || this.nodeRouter?.getActiveNodeId() || 'local';
     const base = this.getPrompts({ ...query, nodeId });
-    if (nodeId === 'local' || !this.nodeRouter || !base.sessionId) return base;
+    if (!this.nodeRouter || !base.sessionId || (nodeId === 'local' && !this.nodeRouter.isLocalUsingNodeProtocol?.())) return base;
     const target = base.sessionId;
     if (!isValidAcpSessionId(target)) return base;
     try {
@@ -1660,7 +1678,7 @@ export class AcpModeController {
       ...(sessionId ? { sessionId } : {}),
       ...(chatKey ? { chatKey } : {}),
     };
-    if (nodeId ? nodeId !== 'local' : this.nodeRouter?.isActiveRemote()) {
+    if (this.nodeRouter?.isLocalUsingNodeProtocol?.() || (nodeId ? nodeId !== 'local' : this.nodeRouter?.isActiveRemote())) {
       void this.getPromptsAsync(query)
         .then((payload) => this.writeJson(res, 200, payload))
         .catch(() => this.writeJson(res, 200, this.getPrompts(query)));
@@ -1940,6 +1958,8 @@ export class AcpModeController {
     const chatKey = normalizeAcpChatKey(input.chatKey);
     const activeChatKey = normalizeAcpChatKey(this.getActiveChatKey());
     const needsRefresh = this.computeSystemPromptNeedsRefresh(scope, chatKey, activeChatKey);
+    const effectiveScopeKey = scope === 'chat' ? chatKey : activeChatKey;
+    const effectiveGuardrailText = this.resolveDisplayedGuardrailText(effectiveScopeKey);
     const store = this.promptLayersStore;
     if (store) {
       try {
@@ -1947,9 +1967,10 @@ export class AcpModeController {
           scope,
           ...(chatKey ? { chatKey } : {}),
           systemPromptNeedsSessionRefresh: needsRefresh,
-          hasActiveSession: this.hasActiveSession(scope === 'chat' ? chatKey : activeChatKey),
+          hasActiveSession: this.hasActiveSession(effectiveScopeKey),
           activeChatKey,
           chatScopes: this.buildChatScopeOptions(),
+          guardrailText: effectiveGuardrailText,
         });
       } catch {
         // 存储读取异常绝不阻断端点：退化为全空载荷（绝不携带任何正文日志）。
@@ -1959,17 +1980,136 @@ export class AcpModeController {
     return {
       config: empty,
       compiled: getCompiledStats(empty),
-      guardrailText: DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND,
+      guardrailText: effectiveGuardrailText,
       pendingManualTrigger: false,
       systemPromptNeedsSessionRefresh: needsRefresh,
       migratedFromLegacyKeepAlive: false,
       scope,
       chatKey: scope === 'chat' ? chatKey : '',
       hasOverride: false,
-      hasActiveSession: this.hasActiveSession(scope === 'chat' ? chatKey : activeChatKey),
+      hasActiveSession: this.hasActiveSession(effectiveScopeKey),
       activeChatKey,
       chatScopes: this.buildChatScopeOptions(),
     };
+  }
+
+  /** 按当前节点有效档位与工具模式解析界面应展示的内置护栏文本（第三档 none 返回空串）。 */
+  private resolveDisplayedGuardrailText(chatKey?: string): string {
+    const guardrailMode = this.safeEffectiveToolGuardrailMode(chatKey);
+    const profile = this.getCachedNodePromptProfile();
+    if (profile?.supported && profile.effectiveTier === 'exclude_default' && guardrailMode === 'none') {
+      return '';
+    }
+    const managerWithGetter = this.manager as
+      | (AcpManagerLike & { getEffectivePromptTier?: () => string })
+      | null;
+    if (!profile && managerWithGetter?.getEffectivePromptTier?.() === 'exclude_default' && guardrailMode === 'none') {
+      return '';
+    }
+    return resolveNarrativeSystemPromptGuardrail(guardrailMode);
+  }
+
+  getCachedNodePromptProfile(): NodePromptProfileSnapshot | null {
+    if (this.nodeRouter && typeof this.nodeRouter.getCachedActiveNodePromptProfile === 'function') {
+      return this.nodeRouter.getCachedActiveNodePromptProfile();
+    }
+    return null;
+  }
+
+  async handleGetPromptProfile(
+    req: AcpModeRequestLike,
+    res: AcpResponseLike,
+  ): Promise<void> {
+    if (!this.nodeRouter || typeof this.nodeRouter.getActiveNodePromptProfile !== 'function') {
+      this.writeJson(res, 200, {
+        ok: true,
+        promptProfile: {
+          supported: true,
+          writable: false,
+          tier: 'official_default',
+          effectiveTier: 'official_default',
+          riskUnlocked: false,
+          excludeDefaultConfirmed: false,
+          riskAcknowledgedAt: null,
+          revision: 0,
+          updatedAt: 0,
+          degradedReason: 'direct_manager',
+        },
+      });
+      return;
+    }
+    try {
+      const rawUrl = typeof req.url === 'string' ? req.url : '';
+      const qIndex = rawUrl.indexOf('?');
+      const params = qIndex >= 0 ? new URLSearchParams(rawUrl.slice(qIndex + 1)) : null;
+      const nodeId = params?.get('nodeId')?.trim() || undefined;
+      const promptProfile = await this.nodeRouter.getActiveNodePromptProfile(nodeId);
+      this.writeJson(res, 200, { ok: true, promptProfile });
+    } catch (error) {
+      const status =
+        typeof (error as { statusCode?: unknown })?.statusCode === 'number'
+          ? (error as { statusCode: number }).statusCode
+          : 502;
+      const code =
+        typeof (error as { code?: unknown })?.code === 'string'
+          ? (error as { code: string }).code
+          : 'PROMPT_PROFILE_FETCH_FAILED';
+      const message =
+        error instanceof Error && error.message ? error.message : '读取节点提示词档位失败。';
+      this.writeJson(res, status, { ok: false, error: { code, message } });
+    }
+  }
+
+  async handleUpdatePromptProfile(
+    req: AcpModeRequestLike,
+    res: AcpResponseLike,
+  ): Promise<void> {
+    if (!this.nodeRouter || typeof this.nodeRouter.updateActiveNodePromptProfile !== 'function') {
+      this.writeJson(res, 409, {
+        ok: false,
+        error: { code: 'PROMPT_PROFILE_READONLY', message: '当前运行模式不支持修改节点提示词档位。' },
+      });
+      return;
+    }
+    const body = readBody(req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      this.writeJson(res, 400, {
+        ok: false,
+        error: { code: 'INVALID_PROMPT_PROFILE', message: '请求体必须为 JSON 对象。' },
+      });
+      return;
+    }
+    try {
+      const result = await this.nodeRouter.updateActiveNodePromptProfile(
+        body as unknown as NodePromptProfileUpdateRequest,
+      );
+      this.broadcastStatus();
+      this.writeJson(res, 200, result);
+    } catch (error) {
+      const status =
+        typeof (error as { statusCode?: unknown })?.statusCode === 'number'
+          ? (error as { statusCode: number }).statusCode
+          : 502;
+      const code =
+        typeof (error as { code?: unknown })?.code === 'string'
+          ? (error as { code: string }).code
+          : 'PROMPT_PROFILE_UPDATE_FAILED';
+      const message =
+        error instanceof Error && error.message ? error.message : '更新节点提示词档位失败。';
+      let latestProfile: NodePromptProfileSnapshot | null = null;
+      if (status === 409) {
+        try {
+          latestProfile = await this.nodeRouter.getActiveNodePromptProfile();
+        } catch {
+          latestProfile = this.getCachedNodePromptProfile();
+        }
+      }
+      this.writeJson(res, status, {
+        ok: false,
+        error: { code, message },
+        ...(latestProfile ? { promptProfile: latestProfile } : {}),
+      });
+    }
   }
 
   /**
@@ -2190,14 +2330,13 @@ export class AcpModeController {
   handleGetPromptLayers(req: AcpModeRequestLike, res: AcpResponseLike): void {
     const scope = this.readPromptLayersScope(req);
     const chatKey = this.readPromptLayersChatKey(req);
-    this.writeJson(
-      res,
-      200,
-      this.getPromptLayersPayload({
+    this.writeJson(res, 200, {
+      ok: true,
+      ...this.getPromptLayersPayload({
         scope,
         ...(chatKey ? { chatKey } : {}),
       }),
-    );
+    });
   }
 
   /**
@@ -2232,6 +2371,16 @@ export class AcpModeController {
     const targetChatKey = this.readPromptLayersChatKey(req);
     const targetChatLabel = this.readPromptLayersChatLabel(req);
     const chatScope = scope === 'chat' && Boolean(targetChatKey);
+    if (scope === 'chat' && !targetChatKey) {
+      // 显式指定对话作用域但 chatKey 缺失 / 规范化后为空：绝不能回落为全局保存。
+      this.writeJson(res, 400, {
+        ok: false,
+        error: 'INVALID_CONFIG',
+        code: 'INVALID_CONFIG',
+        message: '对话作用域保存必须提供有效的 chatKey。',
+      });
+      return;
+    }
     let saved;
     try {
       saved = chatScope
@@ -3238,8 +3387,74 @@ export class AcpModeController {
       compatAssistantPrefill: this.getCompatAssistantPrefill(),
       ...this.buildBatch2Fields(this.getActiveChatKey()),
       ...this.buildNodeStatusFields(),
+      nodePromptProfile: this.getCachedNodePromptProfile(),
       ...this.getAccountSnapshot?.(),
     });
+  }
+
+  /**
+   * P0-05：短限频拉取当前活跃节点的最新提示词档位快照；若检测到其他客户端（如 TT）
+   * 修改了档位或 revision，立即刷新本地缓存并向全部已连接 ST 客户端广播 STATUS_UPDATE。
+   */
+  async refreshNodePromptProfileIfStale(
+    minIntervalMs = 2000,
+  ): Promise<NodePromptProfileSnapshot | null> {
+    if (this.disposed) return this.getCachedNodePromptProfile();
+    const router = this.nodeRouter;
+    if (!router) return this.getCachedNodePromptProfile();
+    const activeId = router.getActiveNodeId();
+    if (!activeId) return null;
+    const nowMs = Date.now();
+    const prev = this.getCachedNodePromptProfile();
+    if (
+      prev &&
+      this.nodePromptProfilePollNodeId === activeId &&
+      nowMs - this.nodePromptProfilePollAt < minIntervalMs
+    ) {
+      return prev;
+    }
+    if (this.nodePromptProfilePollInFlight && this.nodePromptProfilePollNodeId === activeId) {
+      if (minIntervalMs <= 0) {
+        // P1-B：内嵌节点切档回调遇到在途旧轮询时标记补查，绝不吞掉刚发生的变更。
+        this.nodePromptProfileRepollRequested = true;
+      }
+      return this.nodePromptProfilePollInFlight;
+    }
+    this.nodePromptProfilePollNodeId = activeId;
+    this.nodePromptProfileRepollRequested = false;
+    let task!: Promise<NodePromptProfileSnapshot | null>;
+    task = (async (): Promise<NodePromptProfileSnapshot | null> => {
+      try {
+        const next = await router.getActiveNodePromptProfile(activeId);
+        if (this.disposed || router.getActiveNodeId() !== activeId) return next;
+        this.nodePromptProfilePollAt = Date.now();
+        const changed =
+          !prev ||
+          prev.nodeId !== next.nodeId ||
+          prev.supported !== next.supported ||
+          prev.revision !== next.revision ||
+          prev.tier !== next.tier ||
+          prev.effectiveTier !== next.effectiveTier ||
+          prev.riskUnlocked !== next.riskUnlocked ||
+          prev.degradedReason !== next.degradedReason;
+        if (changed) {
+          this.broadcastStatus();
+        }
+        return next;
+      } catch {
+        return this.getCachedNodePromptProfile();
+      } finally {
+        if (this.nodePromptProfilePollInFlight === task) {
+          this.nodePromptProfilePollInFlight = null;
+          if (!this.disposed && this.nodePromptProfileRepollRequested) {
+            this.nodePromptProfileRepollRequested = false;
+            void this.refreshNodePromptProfileIfStale(0);
+          }
+        }
+      }
+    })();
+    this.nodePromptProfilePollInFlight = task;
+    return task;
   }
 
   /** GET /ui/status + GET /status：ACP 状态载荷（与 STATUS_UPDATE 同一构造器）。 */
@@ -3248,6 +3463,7 @@ export class AcpModeController {
       readQueryValue(req, 'chatKey') ||
       readQueryValue(req, 'conversationId') ||
       '';
+    void this.refreshNodePromptProfileIfStale(2000);
     this.writeJson(res, 200, this.buildStatusPayload(chatKey));
   }
 
@@ -3258,13 +3474,13 @@ export class AcpModeController {
     fallback?: () => Promise<AcpFallbackModels | null>,
   ): Promise<AcpModelsPayload> {
     const refresh = readQueryValue(req, 'refresh');
-    const isRemote = this.nodeRouter?.isActiveRemote() === true;
+    const useNodeProtocol = this.nodeRouter?.isActiveRemote() || this.nodeRouter?.isLocalUsingNodeProtocol?.();
     const sequence = this.modelSwitchSequence;
     const targetId = this.nodeRouter?.getActiveNodeId() ?? '';
     const payload = await this.engine.listModels({
       refresh: refresh === '1' || refresh === 'true',
-      allowLazyProbe: isRemote,
-      onLateModelsResolved: isRemote ? (models, fetchedAt) => {
+      allowLazyProbe: useNodeProtocol,
+      onLateModelsResolved: useNodeProtocol ? (models, fetchedAt) => {
         if (!this.disposed && sequence === this.modelSwitchSequence &&
             this.nodeRouter?.getActiveNodeId() === targetId && models.length > 0) {
           this.broadcastModelsUpdated(models, fetchedAt);
@@ -3300,7 +3516,7 @@ export class AcpModeController {
     const result = await this.engine.handleFreshSession(readBody(req));
     // 会话已重建：新会话必然携带最新 systemPrompt，刷新提示立即清零。
     if (result.ok === true) this.markPromptLayersSessionRefreshed();
-    this.writeJson(res, result.ok ? 200 : 400, result);
+    this.writeJson(res, result.ok ? 200 : result.error === 'ACP_BUSY' ? 409 : 400, result);
   }
 
   /**
@@ -3444,6 +3660,7 @@ export class AcpModeController {
       conversationEnabled: true,
       ...this.buildBatch2Fields(chatKeyHint),
       ...this.buildNodeStatusFields(),
+      nodePromptProfile: this.getCachedNodePromptProfile(),
       ...this.getAccountSnapshot?.(),
     } as AcpStatusPayload & Record<string, unknown>;
   }
@@ -3823,6 +4040,7 @@ export function createAcpModeController(
     getAccountSnapshot?: () => Record<string, unknown>;
     /** 复用外部持有的运行节点路由器（可选；缺省自动创建）。 */
     nodeRouter?: AcpNodeRouter | null;
+    getEmbeddedLocalTarget?: AcpNodeRouterOptions['getEmbeddedLocalTarget'];
     /** 本机 agy 可用性探测函数（单测可注入模拟无本机 agy 场景）。 */
     probeLocalAgy?: () => boolean;
   } = {},
@@ -3889,8 +4107,10 @@ export function createAcpModeController(
     }
     nodeRouter = new AcpNodeRouter({
       registry: nodeRegistry,
-      createLocalManager,
-      localManager: nodeRegistry.isLocalAgyAvailable() ? createLocalManager() : null,
+      ...(options.getEmbeddedLocalTarget ? { getEmbeddedLocalTarget: options.getEmbeddedLocalTarget } : {
+        createLocalManager,
+        localManager: nodeRegistry.isLocalAgyAvailable() ? createLocalManager() : null,
+      }),
       dataDir: dir,
       ...(workspaceDir ? { workspaceDir } : {}),
       ...(options.promptLayersStore

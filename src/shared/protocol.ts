@@ -4,6 +4,7 @@
  * 注意：本文件仅含类型与纯数据定义，运行时零副作用，可被打包进任何入口。
  */
 import type { UpdateMode } from './remote-node-protocol.js';
+import type { NodePromptProfileSnapshot } from './prompt-profile.js';
 
 /** Launcher 对外暴露的运行态（绝不含 bridgeSecret 以外的敏感字段）。 */
 export interface RuntimeInfo {
@@ -205,6 +206,7 @@ export interface AcpUsageOverview {
   scope: 'chat' | 'today';
   totalTokens: number;
   cachedReadTokens: number;
+  cachedWriteTokens?: number;
   newInputTokens: number;
   outputTokens: number;
   cacheHitRate: number | null;
@@ -231,6 +233,10 @@ export interface AcpUsageChatOption {
 
 /** 单轮 ACP 调用脱敏账本记录（严禁含正文、提示词、密钥或令牌）。 */
 export interface AcpUsageLedgerRecord {
+  turnId?: string;
+  outcome?: 'completed' | 'cancelled' | 'disconnected';
+  usageMissing?: boolean;
+  visibleOutputTokens?: number;
   rawStTokens?: number;
   estimatedSentTokens?: number;
   sourceTurnNumber?: number;
@@ -303,6 +309,7 @@ export interface AcpUsageSummary {
   cachedWriteTokens: number;
   outputTokens: number;
   thoughtTokens: number;
+  visibleOutputTokens?: number;
   outputWithThoughtTokens: number;
   cacheHitRate: number | null;
   newInputPercent: number;
@@ -1350,6 +1357,8 @@ export interface StatusUpdatePayload {
   remoteNodeCount?: number;
   /** 方案 C 缓存保鲜估算（可选；无数据时为 `null` / 省略）。 */
   cacheFreshness?: AcpCacheFreshnessInfo | null;
+  /** 当前活跃节点的官方提示词档位快照（向后兼容可选字段）。 */
+  nodePromptProfile?: NodePromptProfileSnapshot | null;
   /**
    * 当前活跃 `chatKey` 是否已预约「下一轮立刻保活」（可选；缺省等同 `false`）。
    *

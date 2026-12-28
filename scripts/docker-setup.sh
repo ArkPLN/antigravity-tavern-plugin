@@ -2,7 +2,7 @@
 # Antigravity Tavern Bridge — NAS Docker 全挂载零污染一键运维脚本
 #
 # 核心原则：
-# - 绝不修改用户原有的 docker-compose.yml 与 config/config.yaml；
+# - 保留原 docker-compose.yml，仅在明确同意关闭白名单时备份并修改 config.yaml；
 # - 酒馆桥接文件收口在 <ST目录>/agy-bridge/，前后端插件目录可写以支持热更新；
 # - 支持 enable（安装/开启）、disable（暂停并保留登录态）、update（同步升级）、
 #   uninstall（彻底无痛卸载零残留）、status（状态巡检）；
@@ -70,6 +70,13 @@ if [ -n "${AGY_REMOTE_NODE_DOCKER_DIR:-}" ]; then
 fi
 NODE_DATA_DIR="${AGY_REMOTE_NODE_DOCKER_DIR:-${HOME:-/tmp}/.agy-tavern-node-docker}"
 NODE_PORT_EXPLICIT=0
+NODE_EXPLICIT=" "
+NODE_BIND_HOST=""
+NODE_LISTEN_HOST=0.0.0.0
+NODE_USE_TLS=0
+NODE_TLS_CERT=""
+NODE_TLS_KEY=""
+NODE_AUTOSTART=""
 NODE_PORT="${AGY_REMOTE_NODE_PORT:-18767}"
 NODE_NET_MODE="${AGY_REMOTE_NODE_NET_MODE:-auto}"
 NODE_PUBLIC_IP="${AGY_REMOTE_NODE_PUBLIC_IP:-}"
@@ -135,6 +142,10 @@ Antigravity Tavern Bridge — NAS Docker 全挂载一键运维脚本
   --node-port <n>         远端节点容器端口（默认 18767）
   --node-net-mode <mode>  远端节点组网方式：auto|vpn|lan|public|proxy（默认 auto）
   --node-public-ip <ip>   远端节点 public 模式公网 IP（写入自签 HTTPS 证书 SAN）
+  --node-bind-host <ip>   Docker 发布地址
+  --tls-cert <file>       宿主机 HTTPS 证书路径（与 --tls-key 配合）
+  --tls-key <file>        宿主机 HTTPS 私钥路径
+  --node-restart <policy> Docker 重启策略：no|always|unless-stopped|on-failure[:次数]
   --node-name <name>      远端节点配对名称
   --public-endpoint <url> 远端节点配对串自定义访问地址
   --node-dir <dir>        远端节点容器隔离数据目录（默认 ~/.agy-tavern-node-docker）
@@ -302,27 +313,56 @@ parse_args() {
       --node-port)
         [ "$#" -ge 2 ] || die "--node-port 缺少参数值"
         NODE_PORT="$2"
+        NODE_EXPLICIT+="NODE_PORT "
         NODE_PORT_EXPLICIT=1
         shift 2
         ;;
       --node-net-mode)
         [ "$#" -ge 2 ] || die "--node-net-mode 缺少参数值"
         NODE_NET_MODE="$2"
+        NODE_EXPLICIT+="NODE_NET_MODE "
         shift 2
         ;;
       --node-public-ip)
         [ "$#" -ge 2 ] || die "--node-public-ip 缺少参数值"
         NODE_PUBLIC_IP="$2"
+        NODE_EXPLICIT+="NODE_PUBLIC_IP "
+        shift 2
+        ;;
+      --node-bind-host)
+        [ -n "${2:-}" ] || die "--node-bind-host 缺少参数值"
+        NODE_BIND_HOST="$2"
+        NODE_EXPLICIT+="NODE_BIND_HOST "
+        shift 2
+        ;;
+      --tls-cert)
+        [ -n "${2:-}" ] || die "--tls-cert 缺少参数值"
+        NODE_TLS_CERT="$2"
+        NODE_EXPLICIT+="NODE_TLS_CERT "
+        shift 2
+        ;;
+      --tls-key)
+        [ -n "${2:-}" ] || die "--tls-key 缺少参数值"
+        NODE_TLS_KEY="$2"
+        NODE_EXPLICIT+="NODE_TLS_KEY "
+        shift 2
+        ;;
+      --node-restart)
+        [ -n "${2:-}" ] || die "--node-restart 缺少参数值"
+        NODE_AUTOSTART="$2"
+        NODE_EXPLICIT+="NODE_AUTOSTART "
         shift 2
         ;;
       --node-name)
         [ "$#" -ge 2 ] || die "--node-name 缺少参数值"
         NODE_NAME="$2"
+        NODE_EXPLICIT+="NODE_NAME "
         shift 2
         ;;
       --public-endpoint)
         [ "$#" -ge 2 ] || die "--public-endpoint 缺少参数值"
         NODE_PUBLIC_ENDPOINT="$2"
+        NODE_EXPLICIT+="NODE_PUBLIC_ENDPOINT "
         shift 2
         ;;
       --node-dir)
@@ -882,14 +922,16 @@ maybe_disable_docker_whitelist() {
   fi
   grep -Eq '^[[:space:]]*whitelistMode[[:space:]]*:[[:space:]]*true([[:space:]]|$|#)' "$cfg" || return 0
 
+  warn "关闭白名单并开启 securityOverride 可能使 0.0.0.0:8000 无需认证即可访问。建议保留 IP 白名单，或先配置 basicAuthMode 和强密码。"
   printf '[agy-docker] 是否自动备份 config.yaml 为 config.yaml.agy-bak，关闭白名单模式（whitelistMode: false）并重启酒馆？[Y/n]: '
   local ans=""
   read -r ans || ans=""
   case "$ans" in
     ""|y|Y|yes|YES)
       local bak="${cfg}.agy-bak"
-      cp -f "$cfg" "$bak"
-      local tmp="${cfg}.agy-tmp.$$"
+      [ -e "$bak" ] || cp -p "$cfg" "$bak" || die "备份失败：$cfg"
+      local tmp
+      tmp="$(mktemp "${cfg}.agy-tmp.XXXXXX")"
       awk '
         BEGIN { seen_sec = 0 }
         /^[[:space:]]*whitelistMode[[:space:]]*:/ {
@@ -910,7 +952,8 @@ maybe_disable_docker_whitelist() {
           }
         }
       ' "$cfg" > "$tmp"
-      mv -f "$tmp" "$cfg"
+      cat "$tmp" > "$cfg" || die "写入失败，请从 $bak 恢复"
+      rm -f "$tmp"
       local target_container="${CONTAINER_NAME:-$SERVICE_NAME}"
       docker restart "$target_container" >/dev/null || warn "容器重启失败：${target_container}（请手动执行 docker restart）"
       local wait_i=0
@@ -1122,17 +1165,26 @@ copy_dist_bundle() {
   cp -a "${dist_root}/st-ui-extension" "$out_dir/"
 }
 
+with_proxy() (
+  if [ -n "$PROXY_URL" ]; then
+    export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL" ALL_PROXY="$PROXY_URL"
+    export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL" all_proxy="$PROXY_URL"
+    export NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+  fi
+  "$@"
+)
+
 # 宿主机已有的 Node >= 20：直接在源码仓内安装依赖并构建
 build_bundle_locally() {
   local repo_root="$1"
   local out_dir="$2"
   log "检测到宿主机已有 Node.js >= 20 与 npm，正在源码仓内编译插件产物…"
   if [ -f "${repo_root}/package-lock.json" ]; then
-    ( cd "$repo_root" && npm ci --no-audit --no-fund ) || die "宿主机 npm ci 失败（源码仓：${repo_root}）。"
+    ( cd "$repo_root" && with_proxy npm ci --include=dev --no-audit --no-fund ) || die "宿主机 npm ci 失败（源码仓：${repo_root}）。"
   else
-    ( cd "$repo_root" && npm install --no-audit --no-fund ) || die "宿主机 npm install 失败（源码仓：${repo_root}）。"
+    ( cd "$repo_root" && with_proxy npm install --include=dev --no-audit --no-fund ) || die "宿主机 npm install 失败（源码仓：${repo_root}）。"
   fi
-  ( cd "$repo_root" && npm run build ) || die "宿主机 npm run build 失败（源码仓：${repo_root}）。"
+  ( cd "$repo_root" && with_proxy npm run build ) || die "宿主机 npm run build 失败（源码仓：${repo_root}）。"
   [ -f "${repo_root}/dist/st-server-plugin/index.mjs" ] || die "本地编译未产出 dist/st-server-plugin/index.mjs（源码仓：${repo_root}）。"
   copy_dist_bundle "${repo_root}/dist" "$out_dir"
   log "已在宿主机本地编译完成插件产物。"
@@ -1173,9 +1225,9 @@ mkdir -p /tmp/build
 tar -C /src --exclude=./node_modules --exclude=./dist --exclude=./.git -cf - . | tar -C /tmp/build -xf -
 cd /tmp/build
 if [ -f package-lock.json ]; then
-  npm ci --no-audit --no-fund
+  npm ci --include=dev --no-audit --no-fund
 else
-  npm install --no-audit --no-fund
+  npm install --include=dev --no-audit --no-fund
 fi
 npm run build
 mkdir -p /out
@@ -1221,11 +1273,11 @@ download_bundle_file() {
   local url="$1" dest="$2" code
   [[ "$url" == https://* || "$url" == http://* ]] || die "下载地址必须是 HTTP(S)"
   if command -v curl >/dev/null 2>&1; then
-    code="$(curl -sSL --max-time 900 -o "$dest" -w '%{http_code}' "$url")" || die "下载失败，请检查网络或使用离线包"
+    code="$(with_proxy curl -sSL --max-time 900 -o "$dest" -w '%{http_code}' "$url")" || die "下载失败，请检查网络或使用离线包"
     if [ "$code" = 404 ] && [ "${3:-}" = optional ]; then return 1; fi
     [[ "$code" == 2?? ]] || die "下载失败 (HTTP $code)"
   elif command -v wget >/dev/null 2>&1; then
-    if ! wget -S -O "$dest" "$url" 2>"$dest.log"; then
+    if ! with_proxy wget -S -O "$dest" "$url" 2>"$dest.log"; then
       if [ "${3:-}" = optional ] && grep -q 'HTTP/.* 404' "$dest.log"; then return 1; fi
       die "下载失败，请检查网络或使用离线包"
     fi
@@ -1279,12 +1331,13 @@ extract_bundle() {
     rel="${member#./}"
     case "$rel" in
       ''|st-server-plugin/|st-ui-extension/|plugins/|"$server/"|public/|public/scripts/|public/scripts/extensions/|public/scripts/extensions/third-party/|"$ui/") continue ;;
+      enable-agy-plugin.bat) [[ "$name" == *.zip ]] || die "归档含非预期成员" ;;
       README_AGY_TAVERN_INSTALL.txt|st-server-plugin/index.mjs|st-server-plugin/build-meta.json|st-ui-extension/index.js|st-ui-extension/style.css|st-ui-extension/manifest.json|"$server/index.mjs"|"$server/build-meta.json"|"$ui/index.js"|"$ui/style.css"|"$ui/manifest.json") ;;
       *) die "归档含非法或非预期成员（禁止绝对路径和 .. 穿越）" ;;
     esac
     [[ "$seen" != *"|$rel|"* ]] || die "归档成员重复"
     seen="$seen$rel|"
-    files+=("$member")
+    if [ "$rel" != enable-agy-plugin.bat ]; then files+=("$member"); fi
   done < "$names"
   for member in "${files[@]}"; do
     dest="$out/${member#./}"
@@ -1333,12 +1386,7 @@ clone_repo_shallow() {
   safe_url="$(redact_repo_url "$url")"
   if command -v git >/dev/null 2>&1; then
     log "正在克隆源码仓库：${safe_url}"
-    if [ -n "$PROXY_URL" ]; then
-      HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL" NO_PROXY="localhost,127.0.0.1,::1" \
-        git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${safe_url}"
-    else
-      git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${safe_url}"
-    fi
+    with_proxy git clone --depth 1 "$url" "$repo_dir" || die "克隆源码仓库失败：${safe_url}"
   elif command -v docker >/dev/null 2>&1; then
     log "宿主机无 git，正在用一次性容器克隆源码仓库：${safe_url}"
     mkdir -p "$repo_dir"
@@ -1482,7 +1530,9 @@ sync_bundle_files() {
     log "已同步最新插件产物到 $AGY_DIR/{server-plugin,ui-extension}"
   fi
   if [ "$DOCKER_BRIDGE_MODE" = full ]; then
-    mkdir -p "$AGY_DIR/home/agy-bin" "$AGY_DIR/bin"
+    [ ! -L "$AGY_DIR/home" ] || die "拒绝 home 符号链接"
+    (umask 077; mkdir -p "$AGY_DIR/home/agy-bin")
+    mkdir -p "$AGY_DIR/bin"
     : > "$AGY_DIR/bin/.gitkeep"
   fi
 
@@ -1545,10 +1595,13 @@ RUN set -e; \
       install -m 0755 /tmp/agy-bin/agy /usr/local/bin/agy; \
     else \
       curl -fsSL https://antigravity.google/cli/install.sh | bash; \
-      if [ -x /root/.local/bin/agy ]; then \
-        ln -sf /root/.local/bin/agy /usr/local/bin/agy; \
-      elif command -v agy >/dev/null 2>&1; then \
-        ln -sf "$(command -v agy)" /usr/local/bin/agy; \
+      AGY_FOUND=""; \
+      for cand in /root/.local/bin/agy /root/.agy/bin/agy "$(command -v agy 2>/dev/null || true)"; do \
+        if [ -n "$cand" ] && [ -x "$cand" ]; then AGY_FOUND="$cand"; break; fi; \
+      done; \
+      [ -n "$AGY_FOUND" ] || { echo "agy binary not found after install" >&2; exit 1; }; \
+      if [ "$AGY_FOUND" != "/usr/local/bin/agy" ]; then \
+        install -m 0755 "$AGY_FOUND" /usr/local/bin/agy; \
       fi; \
     fi; \
     rm -rf /tmp/agy-bin; \
@@ -1557,17 +1610,30 @@ RUN set -e; \
 RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /root/.gemini/agy-bin
-ENV PATH="/root/.gemini/agy-bin:$PATH"
+RUN mkdir -p /agy-home/.gemini/agy-bin && chmod 1777 /agy-home
+ENV HOME=/agy-home
+ENV AGY_TAVERN_GEMINI_DIR=.gemini
+ENV PATH="/agy-home/.gemini/agy-bin:$PATH"
 ENV AGY_TAVERN_DOCKER=1
 ENV AGY_TAVERN_PLUGIN_DIR=/home/node/app/plugins/agy-tavern-bridge
 ENV AGY_TAVERN_UI_DIR=/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui
-ENV AGY_TAVERN_AGY_BIN_DIR=/root/.gemini/agy-bin
+ENV AGY_TAVERN_AGY_BIN_DIR=/agy-home/.gemini/agy-bin
 ENTRYPOINT ["tini", "--", "/bin/bash", "./docker-entrypoint.sh"]
 EOF
 }
 
+compose_mount_dir() {
+  local dir="$AGY_DIR"
+  [[ "$dir" != *:* && "$dir" != *[[:cntrl:]]* ]] || die "Compose 挂载路径不能包含冒号或控制字符"
+  dir="${dir//\\/\\\\}"
+  dir="${dir//\"/\\\"}"
+  dir="${dir//\$/\$\$}"
+  printf '%s' "$dir"
+}
+
 generate_overlay_compose() {
+  local dir
+  dir="$(compose_mount_dir)" || exit 1
   local compose_out="${AGY_DIR}/docker-compose.agy.yml"
   {
     printf 'services:\n'
@@ -1575,7 +1641,7 @@ generate_overlay_compose() {
     printf '    image: %s\n' "$LOCAL_IMAGE"
     printf '    restart: unless-stopped\n'
     printf '    build:\n'
-    printf '      context: "%s"\n' "$AGY_DIR"
+    printf '      context: "%s"\n' "$dir"
     printf '      dockerfile: Dockerfile.agy\n'
     printf '      args:\n'
     printf '        BASE_IMAGE: "%s"\n' "$BASE_IMAGE"
@@ -1587,6 +1653,7 @@ generate_overlay_compose() {
     printf '    environment:\n'
     printf '      - SILLYTAVERN_ENABLESERVERPLUGINS=true\n'
     printf '      - AGY_TAVERN_DOCKER=1\n'
+    printf '      - HOME=/agy-home\n'
     printf '      - AGY_TAVERN_ST_DATA_DIR=/home/node/app/data\n'
     if [ -n "$PROXY_URL" ]; then
       printf '      - HTTP_PROXY=%s\n' "$PROXY_URL"
@@ -1597,16 +1664,16 @@ generate_overlay_compose() {
       printf '      - no_proxy=localhost,127.0.0.1,::1\n'
     fi
     printf '    volumes:\n'
-    printf '      - "%s/server-plugin:/home/node/app/plugins/agy-tavern-bridge"\n' "$AGY_DIR"
-    printf '      - "%s/ui-extension:/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui"\n' "$AGY_DIR"
-    printf '      - "%s/home:/root/.gemini"\n' "$AGY_DIR"
+    printf '      - "%s/server-plugin:/home/node/app/plugins/agy-tavern-bridge"\n' "$dir"
+    printf '      - "%s/ui-extension:/home/node/app/public/scripts/extensions/third-party/agy-tavern-bridge-ui"\n' "$dir"
+    printf '      - "%s/home:/agy-home/.gemini"\n' "$dir"
   } > "$compose_out"
 }
 
 ST_IDENTITY=""
-prepare_remote_state() {
-  local state="$AGY_DIR/state" container="${CONTAINER_NAME:-$SERVICE_NAME}"
-  local configured env_ids puid pgid owner
+detect_st_identity() {
+  local container="${CONTAINER_NAME:-$SERVICE_NAME}"
+  local configured env_ids puid pgid
   # su-exec 降权后 docker exec id 可能仍是 root，以 node server.js 的有效身份为准。
   ST_IDENTITY="$(docker exec "$container" sh -c '
     for f in /proc/[0-9]*/cmdline; do
@@ -1628,6 +1695,21 @@ prepare_remote_state() {
     esac
   fi
   [[ "$ST_IDENTITY" =~ ^[0-9]+:[0-9]+$ ]] || die "无法确定 ST 进程的 UID:GID，请先启动原酒馆容器。"
+}
+
+prepare_full_home() {
+  local home="$AGY_DIR/home"
+  detect_st_identity
+  [ ! -L "$home" ] || die "拒绝 home 符号链接"
+  # 迁移旧版 root 创建的登录态，不跟随目录内的符号链接。
+  if [ "$ST_IDENTITY" != 0:0 ]; then
+    chown -hR "$ST_IDENTITY" "$home" || die "请为 $home 配置 ST 运行身份 $ST_IDENTITY 的读写权限后重试。"
+  fi
+}
+
+prepare_remote_state() {
+  local state="$AGY_DIR/state" owner
+  detect_st_identity
   [ ! -L "$state" ] || die "拒绝 state 符号链接"
   (umask 077; mkdir -p "$state") || die "无法为 ST ($ST_IDENTITY) 创建插件状态目录：$state"
   owner="$(stat -c '%u:%g' "$state" 2>/dev/null || stat -f '%u:%g' "$state")"
@@ -1637,12 +1719,9 @@ prepare_remote_state() {
 }
 
 generate_remote_overlay() {
-  local policy dir="$AGY_DIR"
+  local policy dir
   policy="$(docker inspect "${CONTAINER_NAME:-$SERVICE_NAME}" --format '{{.HostConfig.RestartPolicy.Name}}' 2>/dev/null || true)"
-  [[ "$dir" != *:* && "$dir" != *[[:cntrl:]]* ]] || die "Compose 挂载路径不能包含冒号或控制字符"
-  dir="${dir//\\/\\\\}"
-  dir="${dir//\"/\\\"}"
-  dir="${dir//\$/\$\$}"
+  dir="$(compose_mount_dir)" || exit 1
   {
     printf 'services:\n  %s:\n' "$SERVICE_NAME"
     cat <<'EOF'
@@ -1744,7 +1823,7 @@ verify_stack() {
   log "  容器底座：${LOCAL_IMAGE}（基于 ${BASE_IMAGE}）"
   log "  官方 CLI：agy ${agy_ver} | 伪终端：${script_path:-未检测到}"
   log "  插件健康：${health_body}"
-  log "  持久化卷：${AGY_DIR}/home -> /root/.gemini"
+  log "  持久化卷：${AGY_DIR}/home -> /agy-home/.gemini"
 
   # 非致命宿主机探测：403（whitelistMode）/ 401（basicAuthMode）只提示、绝不让 enable 失败。
   local host_code=""
@@ -1901,7 +1980,7 @@ refresh_repo_for_update() {
 
   local fetch_ok=0 upstream_ref="" remote_ver="" remote_sha="" remote_label="未知" behind_count=0
   if [ -d "${repo_root}/.git" ] && command -v git >/dev/null 2>&1; then
-    if git -C "${repo_root}" fetch --quiet 2>/dev/null; then
+    if with_proxy git -C "${repo_root}" fetch --quiet 2>/dev/null; then
       fetch_ok=1
     fi
     upstream_ref="$(git -C "${repo_root}" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
@@ -1934,7 +2013,7 @@ refresh_repo_for_update() {
       log "  仓库最新版本：${remote_label}"
     fi
   elif [ -d "${repo_root}/.git" ]; then
-    warn "未能获取远程仓库最新提交信息（网络受限或未配置远端分支），可选择基于本地代码继续同步。"
+    warn "未能获取远程仓库最新提交信息（网络受限或未配置远端分支），拉取失败将中止更新。"
   fi
 
   local has_update=0
@@ -1971,7 +2050,7 @@ refresh_repo_for_update() {
           ;;
       esac
     else
-      printf '[agy-docker] 未能连接远程仓库检查更新，是否基于当前本地代码重新构建并同步？[Y/n]: '
+      printf '[agy-docker] 未能检查远端版本，是否继续尝试更新？[Y/n]: '
       read -r confirm_ans || confirm_ans=""
       case "$confirm_ans" in
         n|N|no|NO)
@@ -1983,10 +2062,10 @@ refresh_repo_for_update() {
     fi
   fi
 
-  if [ -d "${repo_root}/.git" ] && command -v git >/dev/null 2>&1; then
+  if [ -e "${repo_root}/.git" ]; then
     log "update 场景：检测到源码仓库，正在尝试拉取最新代码（git pull --ff-only）..."
-    if ! git -C "${repo_root}" pull --ff-only; then
-      warn "git pull --ff-only 失败（本地修改或网络问题），将继续基于当前本地源码重新编译。"
+    if ! with_proxy git -C "${repo_root}" pull --ff-only; then
+      die "git pull --ff-only 失败，请检查网络、上游分支及本地修改后重试：$repo_root"
     fi
   fi
 
@@ -2030,6 +2109,7 @@ cmd_enable_or_update() {
     return 0
   fi
 
+  prepare_full_home
   generate_dockerfile
   generate_overlay_compose
   if [ "$DO_PULL" -eq 1 ]; then
@@ -2395,6 +2475,13 @@ node_ensure_tls_cert() {
   local tls_dir="${NODE_DATA_DIR}/tls"
   local cert_path="${tls_dir}/cert.pem"
   local key_path="${tls_dir}/key.pem"
+  if [ -s "$cert_path" ] && [ -s "$key_path" ]; then
+    log "保留已有 TLS 证书与私钥：$tls_dir"
+    return 0
+  fi
+  if [ -s "$cert_path" ] || [ -s "$key_path" ]; then
+    die "TLS 证书或私钥缺失，请恢复完整文件对后重试：$tls_dir"
+  fi
   mkdir -p "$tls_dir"
   chmod 700 "$tls_dir" 2>/dev/null || true
 
@@ -2416,7 +2503,6 @@ node_ensure_tls_cert() {
 
 NODE_RESOLVED_PUBLISH_BIND="0.0.0.0"
 NODE_RESOLVED_ENDPOINT=""
-NODE_RESOLVED_USE_TLS=0
 
 choose_node_port() {
   local input=""
@@ -2484,7 +2570,11 @@ confirm_node_autostart() {
 
 node_resolve_network_topology() {
   local vpn_ip="" lan_ip=""
-  vpn_ip="$(node_detect_vpn_ip)"
+  if [ "$NODE_NET_MODE" = vpn ] && [ -n "$NODE_BIND_HOST" ]; then
+    vpn_ip="$NODE_BIND_HOST"
+  else
+    vpn_ip="$(node_detect_vpn_ip)"
+  fi
   lan_ip="$(node_detect_lan_ip)"
 
   local chosen_mode="$NODE_NET_MODE"
@@ -2520,7 +2610,7 @@ node_resolve_network_topology() {
   fi
 
   NODE_NET_MODE="$chosen_mode"
-  NODE_RESOLVED_USE_TLS=0
+  NODE_USE_TLS=0
 
   case "$NODE_NET_MODE" in
     vpn)
@@ -2545,8 +2635,12 @@ node_resolve_network_topology() {
         warn "未能自动探测公网 IP，暂使用 ${pub_ip} 作为证书 SAN。"
       fi
       NODE_PUBLIC_IP="$pub_ip"
-      node_ensure_tls_cert "$pub_ip"
-      NODE_RESOLVED_USE_TLS=1
+      if [ -z "$NODE_TLS_CERT$NODE_TLS_KEY" ] || {
+        [ "$NODE_TLS_CERT" = "$NODE_DATA_DIR/tls/cert.pem" ] && [ "$NODE_TLS_KEY" = "$NODE_DATA_DIR/tls/key.pem" ]
+      }; then
+        node_ensure_tls_cert "$pub_ip"
+      fi
+      NODE_USE_TLS=1
       NODE_RESOLVED_ENDPOINT="${NODE_PUBLIC_ENDPOINT:-https://${pub_ip}:${NODE_PORT}}"
       ;;
     proxy)
@@ -2560,7 +2654,7 @@ node_resolve_network_topology() {
 }
 
 node_prepare_build_context() {
-  local ctx_dir="$1"
+  local ctx_dir="$1" is_update="${2:-0}"
   local repo_src=""
   if [ -z "$REPO_URL" ]; then
     local script_dir=""
@@ -2576,6 +2670,10 @@ node_prepare_build_context() {
 
   NODE_BUILD_COMMIT=""
   if [ -n "$repo_src" ]; then
+    if [ "$is_update" = 1 ] && [ -e "$repo_src/.git" ]; then
+      log "更新节点源码：git pull --ff-only"
+      with_proxy git -C "$repo_src" pull --ff-only || die "git pull --ff-only 失败，请检查网络、上游分支及本地修改后重试：$repo_src"
+    fi
     # 仅复制构建输入，避免复用过期产物或把宿主机工作目录带进镜像。
     mkdir -p "$ctx_dir/app/scripts"
     cp -a "$repo_src"/package*.json "$repo_src/tsconfig.json" "$repo_src/src" "$ctx_dir/app/"
@@ -2637,7 +2735,8 @@ RUN set -e; \
     rm -rf /tmp/agy-bin; \
     agy --version
 COPY app/package*.json /app/
-RUN npm install --no-audit --no-fund
+RUN if [ -f package-lock.json ]; then npm ci --include=dev --no-audit --no-fund; \
+    else npm install --include=dev --no-audit --no-fund; fi
 COPY app/tsconfig.json /app/
 COPY app/scripts/build.mjs /app/scripts/build.mjs
 COPY app/src/ /app/src/
@@ -2665,7 +2764,7 @@ read_node_pairing_uri() {
   if [ -n "$NODE_NAME" ]; then
     args+=(--node-name "$NODE_NAME")
   fi
-  if [ "$NODE_RESOLVED_USE_TLS" -eq 1 ]; then
+  if [ "$NODE_USE_TLS" -eq 1 ]; then
     args+=(--tls-cert /data/tls/cert.pem)
   fi
   docker exec "$container" "${args[@]}"
@@ -2694,7 +2793,15 @@ resolve_node_data_dir() {
     existing_mount="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "$NODE_CONTAINER_NAME" 2>/dev/null || true)"
     if [ -n "$existing_mount" ]; then
       case "$existing_mount" in
-        */node-data) NODE_DATA_DIR="${existing_mount%/node-data}" ;;
+        */node-data)
+          NODE_DATA_DIR="${existing_mount%/node-data}"
+          local dir
+          for dir in "$NODE_DATA_DIR" "$existing_mount"; do
+            [[ -d "$dir" && -r "$dir" && -w "$dir" && -x "$dir" ]] || die "原节点数据目录不可访问或不可写：$dir，已保留旧容器"
+          done
+          mkdir -p "$NODE_DATA_DIR/agy-home" "$NODE_DATA_DIR/gemini-home" 2>/dev/null || die "无法创建原节点子目录：$NODE_DATA_DIR，已保留旧容器"
+          return 0
+          ;;
       esac
     fi
   fi
@@ -2744,26 +2851,140 @@ resolve_node_data_dir() {
   esac
 }
 
+NODE_META_FIELDS="NODE_NET_MODE NODE_PORT NODE_PUBLIC_IP NODE_BIND_HOST NODE_LISTEN_HOST NODE_USE_TLS NODE_TLS_CERT NODE_TLS_KEY NODE_AUTOSTART NODE_PUBLIC_ENDPOINT NODE_NAME"
+
+node_validate_meta_value() {
+  local field="$1" value="$2"
+  [[ "$value" != *'$('* && "$value" != *'`'* ]] || die "无效节点配置值：$field"
+  [[ "$value" != *[[:cntrl:]]* ]] || die "节点配置不能包含控制字符：$field"
+}
+
+node_save_meta() {
+  local tmp field
+  tmp="$(mktemp "$NODE_DATA_DIR/.node-meta.XXXXXX")"
+  chmod 600 "$tmp"
+  for field in $NODE_META_FIELDS; do
+    printf '%s=%s\n' "$field" "${!field}"
+  done > "$tmp"
+  mv -f "$tmp" "$NODE_DATA_DIR/node-meta.env"
+}
+
+# 旧版节点只发布一个 TCP 端口。无法可靠还原时保留旧容器，禁止猜测默认值。
+node_inspect_meta() {
+  local binding policy cmd arg prev="" port="" host="" cert="" key="" bind mode tls=0
+  binding="$(docker inspect --format '{{range $p, $list := .HostConfig.PortBindings}}{{range $list}}{{println .HostIp .HostPort $p}}{{end}}{{end}}' "$NODE_CONTAINER_NAME")" || return 1
+  [[ "$binding" =~ ^([^[:space:]]*)[[:space:]]([0-9]+)[[:space:]]([0-9]+)/tcp$ ]] || return 1
+  bind="${BASH_REMATCH[1]:-0.0.0.0}"
+  port="${BASH_REMATCH[2]}"
+  [ "$port" = "${BASH_REMATCH[3]}" ] || return 1
+  policy="$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}{{if .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}{{end}}' "$NODE_CONTAINER_NAME")" || return 1
+  cmd="$(docker inspect --format '{{range .Config.Cmd}}{{println .}}{{end}}' "$NODE_CONTAINER_NAME")" || return 1
+  while IFS= read -r arg; do
+    case "$prev" in
+      --host) host="$arg" ;;
+      --port) [ "$arg" = "$port" ] || return 1 ;;
+      --tls-cert) cert="$arg" ;;
+      --tls-key) key="$arg" ;;
+    esac
+    prev="$arg"
+  done <<< "$cmd"
+  [ -n "$host" ] && [ "$prev" != --tls-cert ] && [ "$prev" != --tls-key ] || return 1
+  case "$bind" in
+    127.*) mode=proxy ;;
+    0.0.0.0) mode=lan ;;
+    *) mode=vpn ;;
+  esac
+  if [ -n "$cert$key" ]; then
+    [ "$cert" = /data/tls/cert.pem ] && [ "$key" = /data/tls/key.pem ] || return 1
+    mode=public
+    tls=1
+  fi
+  printf '%s\n' "NODE_NET_MODE=$mode" "NODE_PORT=$port" "NODE_BIND_HOST=$bind" \
+    "NODE_LISTEN_HOST=$host" "NODE_USE_TLS=$tls" "NODE_AUTOSTART=$policy"
+}
+
+node_load_meta() {
+  local file="$NODE_DATA_DIR/node-meta.env" data line field value seen=" "
+  if [ -L "$file" ]; then die "无效节点配置：$file"; fi
+  if [ -e "$file" ]; then
+    [ -f "$file" ] && [ ! -L "$file" ] || die "无效节点配置：$file"
+    data="$(cat "$file")"
+  else
+    data="$(node_inspect_meta)" || die "无法从 docker inspect 恢复现有节点，请检查容器或使用 node-enable 明确指定组网和端口。"
+  fi
+  # 只读取固定字段，不执行配置内容。显式更换组网方式时重新计算发布地址和 TLS。
+  while IFS= read -r line; do
+    field="${line%%=*}"
+    value="${line#*=}"
+    [[ "$line" == *=* && "$field" =~ ^NODE_[A-Z_]+$ && " $NODE_META_FIELDS " == *" $field "* ]] || die "无效节点配置字段"
+    node_validate_meta_value "$field" "$value"
+    [[ "$seen" != *" $field "* ]] || die "节点配置字段重复：$field"
+    seen+="$field "
+    [[ "$NODE_EXPLICIT" != *" $field "* ]] || continue
+    if [[ "$NODE_EXPLICIT" == *" NODE_NET_MODE "* ]]; then
+      case "$field" in
+        NODE_BIND_HOST|NODE_USE_TLS|NODE_PUBLIC_ENDPOINT) continue ;;
+        NODE_TLS_CERT|NODE_TLS_KEY) [ "$NODE_NET_MODE" = public ] || continue ;;
+      esac
+    fi
+    printf -v "$field" '%s' "$value"
+  done <<< "$data"
+  for field in NODE_NET_MODE NODE_PORT NODE_BIND_HOST NODE_USE_TLS NODE_AUTOSTART; do
+    [[ "$seen" == *" $field "* ]] || die "节点配置缺少 $field"
+  done
+  [[ "$NODE_NET_MODE" =~ ^(lan|vpn|public|proxy|auto)$ && "$NODE_USE_TLS" =~ ^[01]$ ]] || die "节点组网配置无效"
+  if [[ "$NODE_EXPLICIT" != *" NODE_NET_MODE "* ]]; then
+    [ -n "$NODE_BIND_HOST" ] && [ "$NODE_NET_MODE" != auto ] || die "缺少已部署节点的发布地址或组网方式"
+  fi
+  [ -n "$NODE_AUTOSTART" ] || die "节点重启策略缺失"
+}
+
 cmd_node_enable_or_update() {
   validate_docker_urls
   local is_update=0
   if [ "$ACTION" = "node-update" ]; then is_update=1; fi
 
-  if [ "$NODE_PORT_EXPLICIT" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
+  resolve_node_data_dir
+  if [ "$is_update" = 1 ]; then node_load_meta; fi
+  if [ "$is_update" = 0 ] && [ "$NODE_PORT_EXPLICIT" -eq 0 ] && [ "$NON_INTERACTIVE" -eq 0 ] && [ -t 0 ]; then
     choose_node_port
   fi
   if [[ ! "$NODE_PORT" =~ ^[0-9]{1,5}$ ]] || [ "$NODE_PORT" -lt 1 ] || [ "$NODE_PORT" -gt 65535 ]; then
     die "非法 --node-port：${NODE_PORT}"
   fi
 
-  resolve_node_data_dir
   mkdir -p "${NODE_DATA_DIR}/node-data/agy-bin" "${NODE_DATA_DIR}/node-data/runtime-dist"
+  local inherited_tls="$NODE_USE_TLS" field
   node_resolve_network_topology
+  NODE_BIND_HOST="${NODE_BIND_HOST:-$NODE_RESOLVED_PUBLISH_BIND}"
+  [[ "$NODE_BIND_HOST" =~ ^[0-9.]+$ ]] || die "无效发布地址：$NODE_BIND_HOST"
+  if [ "$inherited_tls" = 1 ] || [ -n "$NODE_TLS_CERT$NODE_TLS_KEY" ]; then
+    NODE_USE_TLS=1
+    if [ -z "$NODE_PUBLIC_ENDPOINT" ]; then NODE_RESOLVED_ENDPOINT="${NODE_RESOLVED_ENDPOINT/#http:/https:}"; fi
+  fi
+  if [ "$NODE_USE_TLS" = 1 ]; then
+    NODE_TLS_CERT="${NODE_TLS_CERT:-$NODE_DATA_DIR/tls/cert.pem}"
+    NODE_TLS_KEY="${NODE_TLS_KEY:-$NODE_DATA_DIR/tls/key.pem}"
+    for field in NODE_TLS_CERT NODE_TLS_KEY; do
+      local path="${!field}"
+      [[ "$path" == /* ]] || path="$PWD/$path"
+      [[ -f "$path" && -s "$path" && "$path" != *:* ]] || die "TLS 文件无效：$path"
+      printf -v "$field" '%s' "$path"
+    done
+  fi
+  if [ "$is_update" = 0 ] && [[ "$NODE_EXPLICIT" != *" NODE_AUTOSTART "* ]]; then
+    NODE_AUTOSTART=no
+    if confirm_node_autostart; then NODE_AUTOSTART=unless-stopped; fi
+  fi
+  [[ "$NODE_AUTOSTART" =~ ^(always|unless-stopped|no|on-failure(:[0-9]+)?)$ ]] || die "无效节点重启策略"
+  for field in $NODE_META_FIELDS; do
+    node_validate_meta_value "$field" "${!field}"
+  done
 
   local ctx_dir=""
   ctx_dir="$(mktemp -d)" || die "无法创建临时构建目录"
   register_tmp_dir "$ctx_dir"
-  node_prepare_build_context "$ctx_dir"
+  node_prepare_build_context "$ctx_dir" "$is_update"
   log "正在构建独立远端节点镜像：${NODE_IMAGE}（绝不触碰 sillytavern 容器）..."
   local build_args=(
     docker build
@@ -2784,8 +3005,7 @@ cmd_node_enable_or_update() {
   # 清理旧版网页热更新残留，确保重建后的镜像内产物不会被 /data/runtime-dist 覆盖。
   rm -f "${NODE_DATA_DIR}/node-data/runtime-dist/index.mjs" "${NODE_DATA_DIR}/node-data/runtime-dist/build-meta.json"
 
-  local restart_policy=no
-  if confirm_node_autostart; then restart_policy=unless-stopped; fi
+  local restart_policy="$NODE_AUTOSTART"
   if docker inspect "$NODE_CONTAINER_NAME" >/dev/null 2>&1; then
     log "正在替换旧的 ${NODE_CONTAINER_NAME} 容器（保留隔离目录 ${NODE_DATA_DIR}）..."
     docker rm -f "$NODE_CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -2795,12 +3015,15 @@ cmd_node_enable_or_update() {
     docker run -d
     --name "$NODE_CONTAINER_NAME"
     --restart "$restart_policy"
-    -p "${NODE_RESOLVED_PUBLISH_BIND}:${NODE_PORT}:${NODE_PORT}"
+    -p "${NODE_BIND_HOST}:${NODE_PORT}:${NODE_PORT}"
     -e "AGY_REMOTE_NODE_DATA_DIR=/data"
     -v "${NODE_DATA_DIR}/node-data:/data"
     -v "${NODE_DATA_DIR}/agy-home:/root/.agy"
     -v "${NODE_DATA_DIR}/gemini-home:/root/.gemini"
   )
+  if [ "$NODE_NET_MODE" = "proxy" ] && [[ "$NODE_BIND_HOST" == 127.* ]]; then
+    run_args+=(-e "AGY_REMOTE_NODE_TRUST_PROXY=1")
+  fi
   if [ -n "$PROXY_URL" ]; then
     run_args+=(
       -e "HTTP_PROXY=${PROXY_URL}"
@@ -2812,20 +3035,21 @@ cmd_node_enable_or_update() {
     )
   fi
 
-  local node_cmd=(--host 0.0.0.0 --port "$NODE_PORT")
-  if [ "$NODE_RESOLVED_USE_TLS" -eq 1 ] && [ -f "${NODE_DATA_DIR}/tls/cert.pem" ] && [ -f "${NODE_DATA_DIR}/tls/key.pem" ]; then
-    run_args+=(-v "${NODE_DATA_DIR}/tls:/data/tls:ro")
+  local node_cmd=(--host "$NODE_LISTEN_HOST" --port "$NODE_PORT")
+  if [ "$NODE_USE_TLS" -eq 1 ]; then
+    run_args+=(-v "$NODE_TLS_CERT:/data/tls/cert.pem:ro" -v "$NODE_TLS_KEY:/data/tls/key.pem:ro")
     node_cmd+=(--tls-cert /data/tls/cert.pem --tls-key /data/tls/key.pem)
   fi
 
   "${run_args[@]}" "$NODE_IMAGE" "${node_cmd[@]}" >/dev/null
+  node_save_meta
   log "远端节点容器 ${NODE_CONTAINER_NAME} 已启动（隔离目录：${NODE_DATA_DIR}）。"
 
-  local meta_args=(node /app/dist/remote-node/index.mjs --save-pair-meta --host 0.0.0.0 --port "$NODE_PORT" --public-endpoint "$NODE_RESOLVED_ENDPOINT")
+  local meta_args=(node /app/dist/remote-node/index.mjs --save-pair-meta --host "$NODE_LISTEN_HOST" --port "$NODE_PORT" --public-endpoint "$NODE_RESOLVED_ENDPOINT")
   if [ -n "$NODE_NAME" ]; then
     meta_args+=(--node-name "$NODE_NAME")
   fi
-  if [ "$NODE_RESOLVED_USE_TLS" -eq 1 ]; then
+  if [ "$NODE_USE_TLS" -eq 1 ]; then
     meta_args+=(--tls-cert /data/tls/cert.pem)
   fi
   docker exec "$NODE_CONTAINER_NAME" "${meta_args[@]}" >/dev/null 2>&1 || true

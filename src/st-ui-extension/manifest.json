@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "Antigravity Tavern",
-  "version": "0.0.8",
-  "homePage": "https://github.com/",
+  "version": "0.0.9",
+  "homePage": "https://github.com/Stalker457/antigravity-tavern-plugin",
   "minimum_client_version": "1.12.0"
 }

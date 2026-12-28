@@ -350,7 +350,10 @@ $script:AgyZhB64 = (
   '5L+d55WZ5ZCM5ZCN5paH5Lu244CB55uu5b2V5oiW6ZO+5o6l77yM5pyq6KaG55uW5ZCv5Yqo5Zmo77yaezB9IiwicmVwb19r' +
   'ZWVwIjoi5a6J6KOF55uu5b2V5ZCr5Y+X5L+d5oqk5pWw5o2u44CB5L6/5pC6IFRUIOaIluacquaJmOeuoeeahOWQr+WKqOWZ' +
   'qO+8jOW3sui3s+i/h+aVtOS7k+WIoOmZpO+8jOS7hea4heeQhuaJmOeuoeaWh+S7tuOAguivt+S/neeVmeebuOWFs+i3r+W+' +
-  'hOiusOW9le+8mnswfSJ9'
+  'hOiusOW9le+8mnswfSIsImJhdF9uYW1lX2xvY2FsIjoi5ZCv5Yqo5pys5py66IqC54K5LmJhdCIsImJhdF9zdG9wX2xvY2Fs' +
+  'Ijoi5YGc5q2i5pys5py66IqC54K5LmJhdCIsImJhdF9sb2NhbF9taXNzaW5nIjoi5om+5LiN5YiwIGRpc3RcXGxvY2FsLW5v' +
+  'ZGVcXGluZGV4Lm1qc++8jOivt+WFiOi/kOihjCBucG0gcnVuIGJ1aWxkIOaIlumHjeaWsOWuieijheOAgiIsImJhdF9sb2Nh' +
+  'bF9mb3JjZSI6IuS7jeimgeW8uuWItuWBnOatouacrOacuuiKgueCueWQl++8n1t5L05dIn0='
 )
 $script:M = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($script:AgyZhB64)) | ConvertFrom-Json
 
@@ -508,6 +511,30 @@ function Get-NodeMajorVersion {
   return 0
 }
 
+function Get-SetupWebParams {
+  # Windows PowerShell 5.1 ignores the proxy environment used by git/npm.
+  $proxyUrl = $env:HTTPS_PROXY
+  if (-not $proxyUrl) { $proxyUrl = $env:HTTP_PROXY }
+  if ($proxyUrl) { return @{ Proxy = $proxyUrl } }
+  return @{}
+}
+
+function Test-SetupAdministrator {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+  return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-SetupArchitecture {
+  if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { return 'arm64' }
+  try {
+    if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { return 'arm64' }
+  } catch {
+    # Older .NET Framework releases only expose the environment variables.
+  }
+  return 'x64'
+}
+
 function Ensure-NodeJs {
   Refresh-SessionPath
   $major = Get-NodeMajorVersion
@@ -517,18 +544,29 @@ function Ensure-NodeJs {
   }
 
   Write-Step $script:M.node_installing
-  $indexJson = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json'
+  $webParams = Get-SetupWebParams
+  $indexJson = Invoke-RestMethod @webParams -Uri 'https://nodejs.org/dist/index.json'
   $ltsEntry = $indexJson | Where-Object { $_.lts } | Select-Object -First 1
   if (-not $ltsEntry -or -not $ltsEntry.version) {
     throw $script:M.node_parse_err
   }
   $ltsVer = [string]$ltsEntry.version
-  $msiPath = Join-Path $env:TEMP "node-$ltsVer-x64.msi"
-  $msiUrl = "https://nodejs.org/dist/$ltsVer/node-$ltsVer-x64.msi"
+  $arch = Get-SetupArchitecture
+  $msiPath = Join-Path $env:TEMP "node-$ltsVer-$arch.msi"
+  $msiUrl = "https://nodejs.org/dist/$ltsVer/node-$ltsVer-$arch.msi"
   Write-Step (Format-Msg $script:M.node_downloading @($ltsVer))
-  Invoke-WebRequest -Uri $msiUrl -OutFile $msiPath -UseBasicParsing
+  Invoke-WebRequest @webParams -Uri $msiUrl -OutFile $msiPath -UseBasicParsing
   Write-Step (Format-Msg $script:M.node_msi_running @($ltsVer))
-  $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$msiPath`" /qn /norestart" -Wait -PassThru
+  $msiOptions = @{}
+  if (-not (Test-SetupAdministrator)) {
+    Write-Step 'Approve the Windows UAC prompt to install Node.js as administrator.'
+    $msiOptions.Verb = 'RunAs'
+  }
+  try {
+    $proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$msiPath`" /qn /norestart" -Wait -PassThru @msiOptions -ErrorAction Stop
+  } catch {
+    throw "Node.js installer could not start. Check UAC approval and retry. $($_.Exception.Message)"
+  }
   if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
     throw (Format-Msg $script:M.node_msi_err @($proc.ExitCode))
   }
@@ -551,15 +589,22 @@ function Ensure-Git {
   }
 
   Write-Step $script:M.git_fetching
-  $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest'
+  $webParams = Get-SetupWebParams
+  $release = Invoke-RestMethod @webParams -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest'
   $assets = @($release.assets)
-  $asset = $assets | Where-Object { $_.name -match '^Git-.*-64-bit\.exe$' } | Select-Object -First 1
+  $asset = $null
+  if ((Get-SetupArchitecture) -eq 'arm64') {
+    $asset = $assets | Where-Object { $_.name -match '^Git-.*-arm64\.exe$' -and $_.browser_download_url } | Select-Object -First 1
+  }
+  if (-not $asset) {
+    $asset = $assets | Where-Object { $_.name -match '^Git-.*-64-bit\.exe$' } | Select-Object -First 1
+  }
   if (-not $asset -or -not $asset.browser_download_url) {
     throw $script:M.git_parse_err
   }
   $setupPath = Join-Path $env:TEMP 'git-for-windows-setup.exe'
   Write-Step (Format-Msg $script:M.git_downloading @($asset.name))
-  Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $setupPath -UseBasicParsing
+  Invoke-WebRequest @webParams -Uri $asset.browser_download_url -OutFile $setupPath -UseBasicParsing
   Write-Step $script:M.git_installing
   $proc = Start-Process -FilePath $setupPath -ArgumentList '/VERYSILENT /NORESTART' -Wait -PassThru
   if ($proc.ExitCode -ne 0) {
@@ -613,7 +658,8 @@ function Ensure-AgyCli {
   Write-Step $script:M.agy_installing
   $installer = Join-Path ([IO.Path]::GetTempPath()) ('agy-install-' + [Guid]::NewGuid().ToString('N') + '.ps1')
   try {
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://antigravity.google/cli/install.ps1' -OutFile $installer
+    $webParams = Get-SetupWebParams
+    Invoke-WebRequest @webParams -UseBasicParsing -Uri 'https://antigravity.google/cli/install.ps1' -OutFile $installer
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer
     if ($LASTEXITCODE -ne 0) { throw $script:M.agy_after_err }
   } finally {
@@ -2185,7 +2231,8 @@ function Invoke-AgyTavernUninstall {
   }
   if ($ttState.Exists -and -not $ttPaths.Count) { $preservedPaths += $InstallDir }
   $preservedPaths = @($preservedPaths | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_) })
-  $batNames = @($script:M.bat_name_desktop, $script:M.bat_name_cli, $script:M.bat_name_node, $script:M.bat_stop_node)
+  $batNames = @($script:M.bat_name_desktop, $script:M.bat_name_cli, $script:M.bat_name_node, $script:M.bat_stop_node,
+    $script:M.bat_name_local, $script:M.bat_stop_local)
   $ttNames = @($script:M.tt_bat_name, $script:M.tt_pair_bat_name)
   $desktopDir = Get-NodeDesktopDir
   $managedRoot = Get-ManagedPluginDataDir
@@ -2202,6 +2249,7 @@ function Invoke-AgyTavernUninstall {
       }
     }
   }
+  Stop-LocalNode -RepoDir $InstallDir
   # 0. Stop any running Remote ACP Node and clean up its launchers & startup entries (keeps .agy-tavern-node data).
   try {
     Stop-RemoteNode -RepoDir $InstallDir
@@ -2809,6 +2857,8 @@ function Invoke-AgyTavernUpdate {
       $updatedAny = $true
     }
 
+    if ($updatedAny) { Write-LocalNodeLaunchers -RepoDir $repoDir }
+
     # 4. Attached local TauriTavern extension & companion launcher (preserves custom port & TT path).
     if ($ttProfile -and $ttProfile.PSObject.Properties['ttExtDir'] -and [string]$ttProfile.ttExtDir) {
       Write-Step (Format-Msg $script:M.tt_update_sync @([string]$ttProfile.ttExtDir))
@@ -2907,6 +2957,62 @@ function Invoke-AgyTavernUpdate {
   } else {
     Write-Ok (Format-Msg $script:M.update_ver_result_same @($afterLabel))
   }
+}
+
+function Stop-LocalNode {
+  param([string]$RepoDir)
+  $entry = Join-Path $RepoDir 'dist\local-node\index.mjs'
+  if (-not [IO.File]::Exists($entry)) { return }
+  $data = if ($env:AGY_TAVERN_PLUGIN_DATA) { $env:AGY_TAVERN_PLUGIN_DATA }
+          elseif ($env:PLUGIN_DATA) { $env:PLUGIN_DATA }
+          else { Get-ManagedPluginDataDir }
+  if (-not [IO.File]::Exists((Join-Path $data 'embedded-node\service.lock'))) { return }
+  $nodeExe = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+  & $nodeExe $entry stop --force
+  if ($LASTEXITCODE -ne 0) { throw $script:M.bat_failed }
+}
+
+function Write-LocalNodeLaunchers {
+  param([string]$RepoDir)
+  $nodeExe = (Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+  $common = @(
+    '@echo off'
+    'chcp 65001 >nul'
+    'setlocal DisableDelayedExpansion'
+    'set "PATH=%LOCALAPPDATA%\agy\bin;%ProgramFiles%\nodejs;%ProgramFiles%\Git\cmd;%PATH%"'
+    ('set "AGY_NODE={0}"' -f $nodeExe.Replace('%', '%%'))
+    'if not exist "%AGY_NODE%" set "AGY_NODE=node.exe"'
+    'set "ENTRY=%~dp0dist\local-node\index.mjs"'
+    'if exist "%ENTRY%" goto run'
+    "echo $($script:M.bat_local_missing)"
+    'set "rc=1"'
+    'goto done'
+    ':run'
+  )
+  $finish = @(
+    ':done'
+    'if not "%AGY_LOCAL_NODE_BAT_NONINTERACTIVE%"=="1" pause'
+    'exit /b %rc%'
+  )
+  $start = $common + @(
+    '"%AGY_NODE%" "%ENTRY%" start'
+    'set "rc=%errorlevel%"'
+  ) + $finish
+  $stop = $common + @(
+    '"%AGY_NODE%" "%ENTRY%" stop'
+    'set "rc=%errorlevel%"'
+    'if not "%rc%"=="2" goto done'
+    'if "%AGY_LOCAL_NODE_BAT_NONINTERACTIVE%"=="1" goto done'
+    'set "rc=0"'
+    'set "AGY_CONFIRM="'
+    ('set /p "AGY_CONFIRM={0} "' -f $script:M.bat_local_force)
+    'powershell.exe -NoProfile -Command "if ($env:AGY_CONFIRM -notin ''y'',''yes'') { exit 1 }"'
+    'if errorlevel 1 goto done'
+    '"%AGY_NODE%" "%ENTRY%" stop --force'
+    'set "rc=%errorlevel%"'
+  ) + $finish
+  [void](Write-ManagedLauncher (Join-Path $RepoDir $script:M.bat_name_local) $start)
+  [void](Write-ManagedLauncher (Join-Path $RepoDir $script:M.bat_stop_local) $stop)
 }
 
 function Write-LauncherBat {
@@ -3064,7 +3170,8 @@ function Get-NodeVpnIp {
 
   try {
     $nics = if ($null -ne $Adapters) { $Adapters } else { [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() }
-    $exclude = '^uu$|uu\b|wintun|tap-windows|clash|mihomo|sing-box|meta|leigod|netch|radmin|hamachi|vethernet|wsl|docker|hyper-v|vmware|virtualbox|vbox|virtual|' + $script:M.node_accelerator
+    # Generic virtual, wintun and tap-windows drivers neither identify nor disqualify a mesh VPN.
+    $exclude = '^uu|uu\b|netease|clash|mihomo|v2ray|sing-box|meta|leigod|netch|radmin|hamachi|vethernet|wsl|docker|hyper-v|vmware|virtualbox|vbox|bluetooth|loopback|' + $script:M.node_accelerator
     foreach ($nic in $nics) {
       if ([string]$nic.OperationalStatus -ne 'Up') { continue }
       if ($nic.Name -match $exclude -or $nic.Description -match $exclude) { continue }
@@ -3221,9 +3328,10 @@ function Read-NodePort {
 function Get-NodePublicIp {
   param([string]$PresetIp = '')
   if ($PresetIp) { return $PresetIp.Trim() }
+  $webParams = Get-SetupWebParams
   foreach ($url in @('https://api.ipify.org', 'https://ifconfig.me/ip')) {
     try {
-      $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 4
+      $resp = Invoke-WebRequest @webParams -Uri $url -UseBasicParsing -TimeoutSec 4
       $val = ([string]$resp.Content).Trim()
       if ($val -match '^\d+\.\d+\.\d+\.\d+$') { return $val }
     } catch {
@@ -3248,6 +3356,10 @@ function Find-OpenSslExe {
 
 function New-NodeSelfSignedCert {
   param([string]$SanIp)
+  $parsedIp = $null
+  if ($SanIp -notmatch '\A[0-9]+(\.[0-9]+){3}\z' -or -not [ipaddress]::TryParse($SanIp, [ref]$parsedIp) -or $parsedIp.ToString() -ne $SanIp) {
+    throw 'Invalid IPv4 address for certificate SAN.'
+  }
   $nodeData = Get-NodeDataDir
   $tlsDir = Join-Path $nodeData 'tls'
   if (-not (Test-Path -LiteralPath $tlsDir)) {
@@ -3258,8 +3370,18 @@ function New-NodeSelfSignedCert {
 
   $openssl = Find-OpenSslExe
   if ($openssl) {
-    $cnfPath = Join-Path $tlsDir 'openssl-node.cnf'
+    $id = [Guid]::NewGuid().ToString('N')
+    $cnfPath = Join-Path $tlsDir "openssl-node.$id.cnf"
+    $tmpKey = "$keyPath.tmp.$id"
+    $tmpCert = "$certPath.tmp.$id"
+    $oldKey = "$keyPath.bak.$id"
+    $oldCert = "$certPath.bak.$id"
+    $certExistedBefore = Test-Path -LiteralPath $certPath
+    $keyExistedBefore = Test-Path -LiteralPath $keyPath
+    $opensslCertified = $false
+    $previousPreference = $ErrorActionPreference
     try {
+      $ErrorActionPreference = 'Continue'
       $cnfLines = @(
         '[req]',
         'distinguished_name = req_dn',
@@ -3276,22 +3398,63 @@ function New-NodeSelfSignedCert {
       )
       $utf8NoBomCnf = New-Object System.Text.UTF8Encoding($false)
       [System.IO.File]::WriteAllText($cnfPath, ($cnfLines -join "`n") + "`n", $utf8NoBomCnf)
-      & $openssl ecparam -name prime256v1 -genkey -noout -out $keyPath 2>$null
+      & $openssl ecparam -name prime256v1 -genkey -noout -out $tmpKey 2>$null
       if ($LASTEXITCODE -eq 0) {
-        & $openssl req -new -x509 -sha256 -key $keyPath -out $certPath -days 3650 `
+        & $openssl req -new -x509 -sha256 -key $tmpKey -out $tmpCert -days 3650 `
           -config $cnfPath 2>$null
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $certPath) -and (Test-Path -LiteralPath $keyPath)) {
-          Write-Ok (Format-Msg $script:M.node_cert_ok @($certPath))
-          return @{ CertPath = $certPath; KeyPath = $keyPath }
+        if ($LASTEXITCODE -eq 0) {
+          $certItem = Get-Item -LiteralPath $tmpCert -ErrorAction SilentlyContinue
+          $keyItem = Get-Item -LiteralPath $tmpKey -ErrorAction SilentlyContinue
+          if ($certItem -and $keyItem -and $certItem.Length -gt 0 -and $keyItem.Length -gt 0) {
+            $ErrorActionPreference = 'Stop'
+            if ($keyExistedBefore) {
+              [IO.File]::Replace($tmpKey, $keyPath, $oldKey)
+            } else {
+              [IO.File]::Move($tmpKey, $keyPath)
+            }
+            try {
+              if ($certExistedBefore) {
+                [IO.File]::Replace($tmpCert, $certPath, $oldCert)
+              } else {
+                [IO.File]::Move($tmpCert, $certPath)
+              }
+            } catch {
+              if ($keyExistedBefore) {
+                [IO.File]::Replace($oldKey, $keyPath, $tmpKey)
+              } else {
+                [IO.File]::Move($keyPath, $tmpKey)
+              }
+              throw
+            }
+            $opensslCertified = $true
+          }
         }
       }
+    } catch {
+      if ($keyExistedBefore -or $certExistedBefore) { throw }
     } finally {
-      Remove-Item -LiteralPath $cnfPath -Force -ErrorAction SilentlyContinue
+      $ErrorActionPreference = $previousPreference
+      Remove-Item -LiteralPath $cnfPath, $tmpCert, $tmpKey -Force -ErrorAction SilentlyContinue
+      if ($opensslCertified) {
+        Remove-Item -LiteralPath $oldKey, $oldCert -Force -ErrorAction SilentlyContinue
+      }
+    }
+    if (-not $opensslCertified -and ($keyExistedBefore -or $certExistedBefore)) {
+      throw "$($script:M.node_cert_err) OpenSSL failed. Existing TLS files preserved."
+    }
+    if ($opensslCertified) {
+      Write-Ok (Format-Msg $script:M.node_cert_ok @($certPath))
+      return @{ CertPath = $certPath; KeyPath = $keyPath }
     }
   }
 
+  if (-not [Security.Cryptography.ECDsa].GetMethod('ExportPkcs8PrivateKey')) {
+    throw "$($script:M.node_cert_err) Use OpenSSL (included with Git for Windows) or PowerShell 7+."
+  }
+  $cert = $null
+  $ecdsa = $null
   try {
-    $cert = New-SelfSignedCertificate -DnsName 'agy-tavern-node' -CertStoreLocation 'Cert:\CurrentUser\My' `
+    $cert = New-SelfSignedCertificate -Subject 'CN=agy-tavern-node' -CertStoreLocation 'Cert:\CurrentUser\My' `
       -KeyAlgorithm ECDSA_nistP256 -KeyExportPolicy Exportable -HashAlgorithm SHA256 `
       -NotAfter (Get-Date).AddYears(10) `
       -TextExtension @("2.5.29.17={text}ipaddress=$SanIp", "2.5.29.19={text}ca=true", "2.5.29.15={text}digitalSignature,keyEncipherment,keyCertSign")
@@ -3306,11 +3469,16 @@ function New-NodeSelfSignedCert {
       $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
       [System.IO.File]::WriteAllText($certPath, $certPem, $utf8NoBom)
       [System.IO.File]::WriteAllText($keyPath, $keyPem, $utf8NoBom)
-      Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -Force -ErrorAction SilentlyContinue
       Write-Ok (Format-Msg $script:M.node_cert_ok @($certPath))
       return @{ CertPath = $certPath; KeyPath = $keyPath }
     }
   } catch {
+    throw "$($script:M.node_cert_err) $($_.Exception.Message)"
+  } finally {
+    if ($cert) {
+      Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint) -Force -ErrorAction SilentlyContinue
+    }
+    if ($ecdsa) { $ecdsa.Dispose() }
   }
 
   throw $script:M.node_cert_err
@@ -3423,7 +3591,12 @@ function Start-RemoteNode {
   $commandLine = '"{0}" {1}' -f $nodeExe, $arguments
   Write-NodeLaunchers -RepoDir $RepoDir -CommandLine $commandLine -NodeDataDir $nodeDataPath
   Set-NodeStartup -CommandLine $commandLine -RepoDir $RepoDir -Interactive $Interactive
-  $errFile = Join-Path ([System.IO.Path]::GetTempPath()) ('agy-node-stderr-' + [Guid]::NewGuid().ToString('N') + '.log')
+  $tempDir = [IO.Path]::GetTempPath()
+  Get-ChildItem -LiteralPath $tempDir -Filter 'agy-node-stderr-*.log' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^agy-node-stderr-[0-9a-f]{32}\.log$' } |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -Skip 3 |
+    Remove-Item -ErrorAction SilentlyContinue
+  $errFile = Join-Path $tempDir ('agy-node-stderr-' + [Guid]::NewGuid().ToString('N') + '.log')
   $child = Start-Process -FilePath $nodeExe -ArgumentList $arguments -WorkingDirectory $RepoDir -WindowStyle Minimized -RedirectStandardError $errFile -PassThru
   if ($child.WaitForExit(1000)) {
     $summary = ''
@@ -3499,6 +3672,29 @@ function Get-RunningRemoteNode {
   }
 }
 
+function Get-NodeCertificateValidator {
+  param([string]$CertPath)
+  $pem = [IO.File]::ReadAllText($CertPath)
+  if ($pem -notmatch '(?s)-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----') {
+    throw 'Invalid node certificate.'
+  }
+  $pin = $Matches[1] -replace '\s', ''
+  # TLS callbacks run on worker threads without a PowerShell runspace.
+  if (-not ('AgyNodeCertificate' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Net.Security;
+public static class AgyNodeCertificate {
+    public static RemoteCertificateValidationCallback Pin(string expected) {
+        return (sender, cert, chain, errors) =>
+            cert != null && Convert.ToBase64String(cert.GetRawCertData()) == expected;
+    }
+}
+'@
+  }
+  return [AgyNodeCertificate]::Pin($pin)
+}
+
 function Test-UpdatedNodeHealth {
   param($Child, $Previous, [string]$ExpectedCommit, [string]$RepoDir)
   $nodeData = Get-NodeDataDir
@@ -3507,20 +3703,30 @@ function Test-UpdatedNodeHealth {
     if (-not [IO.Path]::IsPathRooted($nodeData)) { $nodeData = Join-Path $RepoDir $nodeData }
   }
   $port = $Previous.Port
+  $scheme = 'http'
+  if ($Previous.Arguments -match '(?:^|\s)--tls-cert(?:=|\s+)("[^"]+"|\S+)') {
+    $certPath = $Matches[1].Trim('"')
+    if (-not [IO.Path]::IsPathRooted($certPath)) { $certPath = Join-Path $RepoDir $certPath }
+    try { $validator = Get-NodeCertificateValidator $certPath } catch { return $false }
+    $scheme = 'https'
+  }
   for ($attempt = 0; $attempt -lt 10; $attempt++) {
     if ($Child.WaitForExit(500)) { return $false }
     try {
       $listener = Get-NetTCPConnection -LocalPort $port -State Listen -OwningProcess $Child.Id -ErrorAction Stop | Select-Object -First 1
       if (-not $listener) { continue }
-      # Limit authenticated probes to a child-owned loopback listener.
-      if ($listener.LocalAddress -notin @('127.0.0.1', '0.0.0.0') -or $Previous.Arguments -match '--tls-cert') { return $false }
+      # Only probe the child's local listener, never the advertised endpoint.
+      $address = [ipaddress]$listener.LocalAddress
+      if ($address.AddressFamily -ne 'InterNetwork') { continue }
+      $probeIp = if ($address.Equals([ipaddress]::Any)) { '127.0.0.1' } else { $address.ToString() }
       $token = $env:AGY_REMOTE_NODE_SECRET
       if (-not $token) {
         $configFile = Join-Path $nodeData ('node-config' + '.json')
         $token = ([IO.File]::ReadAllText($configFile) | ConvertFrom-Json).secret
       }
       if (-not $token) { return $false }
-      $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$port/node/v1/health")
+      $request = [Net.HttpWebRequest]::Create("${scheme}://${probeIp}:$port/node/v1/health")
+      if ($scheme -eq 'https') { $request.ServerCertificateValidationCallback = $validator }
       $request.Proxy = $null
       $request.AllowAutoRedirect = $false
       $request.Timeout = 2000
@@ -3603,8 +3809,26 @@ function Try-AddNodeFirewallRule {
     [int]$NodePort,
     [bool]$NonInteractiveFlag = $false,
     [string]$NetMode = 'lan',
+    [string]$VpnIp = '',
     [switch]$PassThru
   )
+  $ruleName = "AgyTavernRemoteNode-$NodePort"
+  $addArgs = @('advfirewall', 'firewall', 'add', 'rule', "name=$ruleName", 'dir=in', 'action=allow', 'protocol=TCP', "localport=$NodePort")
+  if ($NetMode -eq 'lan') {
+    $addArgs += @('profile=private,domain', 'remoteip=localsubnet')
+  } elseif ($NetMode -eq 'vpn') {
+    $address = $null
+    if ([string]::IsNullOrWhiteSpace($VpnIp) -or -not [ipaddress]::TryParse($VpnIp.Trim(), [ref]$address) -or
+        $address.AddressFamily -ne 'InterNetwork' -or $address.Equals([ipaddress]::Any)) {
+      throw 'A bound VPN IPv4 address is required for the firewall rule.'
+    }
+    $addArgs += "localip=$address"
+  }
+  if (-not (Test-SetupAdministrator)) {
+    Write-WarnLine ("To allow inbound connections, run as administrator: netsh.exe " + ($addArgs -join ' '))
+    if ($PassThru) { return '' }
+    return
+  }
   if ($NonInteractiveFlag -or [Console]::IsInputRedirected) {
     if ($PassThru) { return '' }
     return
@@ -3614,12 +3838,7 @@ function Try-AddNodeFirewallRule {
     return
   }
   try {
-    $ruleName = "AgyTavernRemoteNode-$NodePort"
     & netsh.exe advfirewall firewall delete rule name="$ruleName" 2>$null | Out-Null
-    $addArgs = @('advfirewall', 'firewall', 'add', 'rule', "name=$ruleName", 'dir=in', 'action=allow', 'protocol=TCP', "localport=$NodePort")
-    if ($NetMode -eq 'lan') {
-      $addArgs += @('profile=private,domain', 'remoteip=localsubnet')
-    }
     & netsh.exe @addArgs 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) {
       Write-Ok (Format-Msg $script:M.node_fw_ok @($NodePort))
@@ -3846,10 +4065,11 @@ function Parse-SetupArgs {
       '^(-Port|--port|-NodePort|--node-port)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
         $value = [string]$RawArgs[$i + 1]
-        if ($tok -match 'Node-?Port' -and ($value -notmatch '^\d+$' -or [double]$value -gt 65535 -or [int]$value -lt 1)) {
+        $parsedPort = 0
+        if ($value -notmatch '\A[0-9]+\z' -or -not [int]::TryParse($value, [ref]$parsedPort) -or $parsedPort -lt 1 -or $parsedPort -gt 65535) {
           throw (Format-Msg $script:M.port_err @($value))
         }
-        $opts.Port = [int]$value; $i += 2
+        $opts.Port = $parsedPort; $i += 2
       }
       '^(-Proxy|--proxy)$' {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
@@ -3871,7 +4091,7 @@ function Parse-SetupArgs {
         if ($i + 1 -ge $RawArgs.Count) { throw "Missing value for $tok" }
         $opts.PublicEndpoint = [string]$RawArgs[$i + 1]; $i += 2
       }
-      default { $i++ }
+      default { throw "Unknown setup argument '$tok'. Use -Help for supported options." }
     }
   }
   if ($actionUpdate -and $actionUninstall) {
@@ -4103,7 +4323,7 @@ function Invoke-AgyTavernSetup {
     $netInfo = Resolve-NodeNetworkTopology -NodePort $nodePort -NetMode $opts.NodeNetMode -PublicIp $opts.NodePublicIp -PublicEndpoint $opts.PublicEndpoint -NonInteractiveFlag $NonInteractiveFlag
     Save-NodePairMeta -InstallDir $InstallDir -BindHost $netInfo.BindHost -NodePort $nodePort -Endpoint $netInfo.Endpoint -NodeName $opts.NodeName -CertPath $netInfo.CertPath
     if ($netInfo.NetMode -in @('vpn', 'lan', 'public')) {
-      Try-AddNodeFirewallRule -NodePort $nodePort -NonInteractiveFlag $NonInteractiveFlag -NetMode $netInfo.NetMode
+      Try-AddNodeFirewallRule -NodePort $nodePort -NonInteractiveFlag $NonInteractiveFlag -NetMode $netInfo.NetMode -VpnIp $netInfo.BindHost
     }
 
     Start-RemoteNode -RepoDir $InstallDir -Network $netInfo -NodePort $nodePort -Interactive $interactive
@@ -4186,6 +4406,7 @@ function Invoke-AgyTavernSetup {
   }
 
   if (Test-Path -LiteralPath (Join-Path $InstallDir '.git')) {
+    if ($selectedMode -in @('desktop', 'cli', 'external')) { Stop-LocalNode -RepoDir $InstallDir }
     Write-Step (Format-Msg $script:M.repo_updating @($InstallDir))
     Repair-KnownLockfileDrift -RepoDir $InstallDir
     & git.exe -C $InstallDir pull --ff-only
@@ -4261,6 +4482,7 @@ function Invoke-AgyTavernSetup {
       $batName = ''
     }
 
+    if ($selectedMode -in @('desktop', 'cli', 'external')) { Write-LocalNodeLaunchers -RepoDir $InstallDir }
     if ($batName) {
       $repoBat = Join-Path $InstallDir $batName
       if (Write-LauncherBat -TargetPath $repoBat -RepoDir $InstallDir -CustomPort $Port) {
@@ -4341,7 +4563,12 @@ function Invoke-AgyTavernSetup {
 }
 
 if ($env:AGY_TAVERN_SETUP_LOAD_ONLY -ne '1') {
-  $entryOpts = Parse-SetupArgs -RawArgs $args
+  try {
+    $entryOpts = Parse-SetupArgs -RawArgs $args
+  } catch {
+    Write-SafeHost -Text ("[agy-setup] " + $_.Exception.Message) -Color 'Red'
+    exit 1
+  }
   $entryNonInteractive = [bool]$entryOpts.NonInteractive -or ($env:AGY_TAVERN_NON_INTERACTIVE -eq '1')
   $script:NodePairShown = $false
   $entryFailed = $false

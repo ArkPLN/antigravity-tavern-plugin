@@ -7,6 +7,8 @@
  * - 使用 YAML Document API 原地修改，尽量保留模板注释；
  * - 原子临时文件 + rename，UTF-8 无 BOM。
  */
+import os from 'node:os';
+import { isIPv4 } from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -78,18 +80,40 @@ function findTemplateConfig(stDir: string): string | null {
   return null;
 }
 
-/** Windows 上 `rename` 覆盖既有文件会报的错误码（就地覆盖而非先删后建）。 */
-const ATOMIC_OVERWRITE_CODES = new Set(['EEXIST', 'EPERM', 'EACCES', 'EBUSY', 'ENOTEMPTY']);
+/** 采集本机可用的局域网 IPv4 访问地址（仅本地网卡枚举，零网络请求）。 */
+export function collectLocalLanUrls(port: number): string[] {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return [];
+  const results: string[] = [];
+  const seen = new Set<string>();
+  try {
+    const interfaces = os.networkInterfaces();
+    for (const entries of Object.values(interfaces)) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!entry || entry.internal) continue;
+        const family = String(entry.family);
+        if (family !== 'IPv4' && family !== '4') continue;
+        const ip = String(entry.address ?? '').trim();
+        if (!ip || ip.startsWith('127.') || ip.startsWith('169.254.')) continue;
+        if (seen.has(ip)) continue;
+        seen.add(ip);
+        results.push(ip);
+      }
+    }
+  } catch {
+    return [];
+  }
+  const rank = (ip: string): number => {
+    if (ip.startsWith('192.168.')) return 0;
+    if (ip.startsWith('10.')) return 1;
+    if (/^172\.(?:1[6-9]|2\d|3[01])\./.test(ip)) return 2;
+    return 3;
+  };
+  results.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+  return results.map((ip) => `http://${ip}:${port}/`);
+}
 
-/**
- * 原子写入：同目录临时文件 → rename（Windows 的 MoveFileEx 支持覆盖）。
- *
- * P1-5 加固：
- * - 临时文件名带 `pid + Date.now() + 随机后缀`，同进程并发写绝不互相覆盖；
- * - `renameSync` 失败时**绝不先 `rmSync(target)`**（删除空窗内二次失败即丢
- *   用户配置），改为 `copyFileSync(temp, target)` 就地覆盖；
- * - `finally` 中始终安全清理临时文件。
- */
+/** 仅用同目录 rename 提交，替换失败时保留原文件。 */
 function writeFileAtomic(target: string, content: string): void {
   const dir = path.dirname(target);
   fs.mkdirSync(dir, { recursive: true });
@@ -99,16 +123,14 @@ function writeFileAtomic(target: string, content: string): void {
       .toString(36)
       .slice(2, 10)}.tmp`,
   );
-  fs.writeFileSync(temp, Buffer.from(content, 'utf8'), { mode: 0o600 });
+  const fd = fs.openSync(temp, 'wx', 0o600);
   try {
     try {
-      fs.renameSync(temp, target);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code ?? '';
-      if (!ATOMIC_OVERWRITE_CODES.has(code)) throw error;
-      // 就地覆盖：目标要么被完整替换，要么保持原样，绝不出现删除空窗。
-      fs.copyFileSync(temp, target);
+      fs.writeFileSync(fd, content, 'utf8');
+    } finally {
+      fs.closeSync(fd);
     }
+    fs.renameSync(temp, target);
   } finally {
     try {
       fs.rmSync(temp, { force: true });
@@ -147,7 +169,7 @@ export function patchStConfig(
   if (doc.errors.length > 0) {
     // 用户配置损坏时拒绝改动，交由人工处理，避免半写坏。
     throw new Error(
-      `config.yaml 解析失败，已中止补丁以避免损坏用户配置：${doc.errors[0]?.message ?? 'unknown'}`,
+      `config.yaml 解析失败，已中止补丁以避免损坏用户配置`,
     );
   }
 
@@ -178,8 +200,11 @@ export function readPatchedConfig(
 ): Record<string, unknown> | null {
   try {
     const text = stripBom(fs.readFileSync(configPath, 'utf8'));
-    const parsed = YAML.parse(text);
-    return parsed && typeof parsed === 'object'
+    // YAML.parse emits warnings with source excerpts, potentially including credentials.
+    const doc = YAML.parseDocument(text, { prettyErrors: false });
+    if (doc.errors.length || !YAML.isMap(doc.contents)) return null;
+    const parsed = doc.toJS();
+    return parsed && !Array.isArray(parsed) && typeof parsed === 'object'
       ? (parsed as Record<string, unknown>)
       : null;
   } catch {
@@ -195,6 +220,8 @@ export interface StLanAccessStatus {
   enabled: boolean;
   hasPassword: boolean;
   username: string;
+  host?: string;
+  readable?: boolean;
 }
 
 /** 读取 `config.yaml` 当前局域网监听与密码保护状态（绝不返回密码原文）。 */
@@ -203,8 +230,12 @@ export function readLanAccessStatusFromStConfig(
 ): StLanAccessStatus {
   const parsed = readPatchedConfig(configPath);
   if (!parsed) {
-    return { enabled: false, hasPassword: false, username: 'user' };
+    return { enabled: false, hasPassword: false, username: 'user', readable: false };
   }
+  return lanStatus(parsed);
+}
+
+export function lanStatus(parsed: Record<string, unknown>) {
   const listen = parsed.listen === true;
   const listenAddr =
     parsed.listenAddress && typeof parsed.listenAddress === 'object'
@@ -212,8 +243,8 @@ export function readLanAccessStatusFromStConfig(
       : {};
   const ipv4 = typeof listenAddr.ipv4 === 'string' ? listenAddr.ipv4.trim() : '';
   const ipv6 = typeof listenAddr.ipv6 === 'string' ? listenAddr.ipv6.trim() : '';
-  const enabled = listen && (ipv4 === '0.0.0.0' || ipv6 === '::');
-  const hasPassword = parsed.basicAuthMode === true;
+  const externalV4 = isIPv4(ipv4) && !ipv4.startsWith('127.');
+  const enabled = listen && (externalV4 || ipv6 === '::');
   const authUser =
     parsed.basicAuthUser && typeof parsed.basicAuthUser === 'object'
       ? (parsed.basicAuthUser as Record<string, unknown>)
@@ -221,7 +252,9 @@ export function readLanAccessStatusFromStConfig(
   const rawUser = typeof authUser.username === 'string' ? authUser.username.trim() : '';
   return {
     enabled,
-    hasPassword,
+    host: enabled ? (externalV4 ? ipv4 : '::') : '127.0.0.1',
+    hasPassword: parsed.basicAuthMode === true && !!rawUser &&
+      typeof authUser.password === 'string' && !!authUser.password.trim(),
     username: rawUser || 'user',
   };
 }
@@ -250,6 +283,25 @@ export function applyLanAccessToStConfig(
   configPath: string,
   input: ApplyLanAccessInput,
 ): ApplyLanAccessResult {
+  try {
+    return applyLanConfig(configPath, input);
+  } catch {
+    return { ok: false, enabled: false, hasPassword: false, username: 'user', error: 'config_write_failed' };
+  }
+}
+
+export function writableConfig(file: string): boolean {
+  try {
+    const stat = fs.lstatSync(file);
+    fs.accessSync(file, fs.constants.W_OK);
+    fs.accessSync(path.dirname(file), fs.constants.W_OK);
+    return stat.isFile() && !!(stat.mode & 0o222);
+  } catch {
+    return false;
+  }
+}
+
+function applyLanConfig(configPath: string, input: ApplyLanAccessInput): ApplyLanAccessResult {
   if (!fs.existsSync(configPath)) {
     return {
       ok: false,
@@ -271,7 +323,10 @@ export function applyLanAccessToStConfig(
     };
   }
 
-  const current = readLanAccessStatusFromStConfig(configPath);
+  if (!YAML.isMap(doc.contents) || !writableConfig(configPath)) {
+    return { ok: false, enabled: false, hasPassword: false, username: 'user', error: 'config_not_writable' };
+  }
+  const current = lanStatus(doc.toJS());
   if (input.enabled) {
     const mode: LanAccessAuthMode = input.authMode ?? 'no_password';
     if (mode === 'keep_password' && !current.hasPassword) {
@@ -287,7 +342,7 @@ export function applyLanAccessToStConfig(
     if (mode === 'password') {
       const username = String(input.username ?? '').trim() || 'user';
       const password = String(input.password ?? '');
-      if (!password) {
+      if (!password.trim()) {
         return {
           ok: false,
           ...current,
