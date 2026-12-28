@@ -26,6 +26,7 @@ import {
   createDefaultAcpLogger,
   buildNarrativeAgentMarkdown,
   getWorkspaceNarrativeAgentPath,
+  removeWorkspaceNarrativeAgent,
   syncWorkspaceNarrativeAgent,
   withNarrativeAgentLock,
   writeToolReadGrant,
@@ -48,6 +49,7 @@ import {
   doesSessionReadPolicyMatch,
   normalizeNodePromptProfileRecord,
   normalizeSessionPromptBinding,
+  shouldOmitBuiltinSystemPromptGuardrail,
   usesCustomNarrativeAgent,
   validateAndApplyNodePromptProfileUpdate,
   type AcpPromptProfileDegradedReason,
@@ -706,13 +708,7 @@ export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): Remo
   };
 
   const agentHostDir = path.join(dataDir, 'acp-agent-host');
-  const agentFile = getWorkspaceNarrativeAgentPath(agentHostDir);
-  fs.mkdirSync(path.dirname(agentFile), { recursive: true });
-  try {
-    fs.writeFileSync(agentFile, buildNarrativeAgentMarkdown(false), { flag: 'wx' });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
+  fs.mkdirSync(agentHostDir, { recursive: true });
 
   /* ---- 节点级官方提示词档位持久化（唯一真相源，默认 official_default） ---- */
   const promptProfileFile = path.join(dataDir, NODE_PROMPT_PROFILE_FILE_NAME);
@@ -727,6 +723,18 @@ export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): Remo
   };
   let promptProfile: NodePromptProfileRecord = readPersistedPromptProfile();
   let profileChanging = false;
+
+  const syncAgentHostNarrativeFile = (tier: NodePromptProfileRecord['tier']): void => {
+    if (usesCustomNarrativeAgent(tier)) {
+      syncWorkspaceNarrativeAgent(agentHostDir, {
+        allowReadFile: false,
+        excludeDefaultComponents: tier === 'exclude_default',
+      });
+    } else {
+      removeWorkspaceNarrativeAgent(agentHostDir);
+    }
+  };
+  syncAgentHostNarrativeFile(promptProfile.tier);
 
   const persistPromptProfile = (next: NodePromptProfileRecord): void => {
     writeJsonAtomicSync(promptProfileFile, next, { mode: 0o600 });
@@ -1565,6 +1573,7 @@ export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): Remo
         // 第二档 ↔ 第三档不杀进程，但立即清空已加载会话缓存，避免绕过绑定重建。
         loadedSessions.clear();
       }
+      syncAgentHostNarrativeFile(promptProfile.tier);
       const snapshot = getPromptProfileSnapshot();
       try {
         options.onPromptProfileChanged?.(snapshot);
@@ -1698,13 +1707,11 @@ export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): Remo
       const workspaceDir = workspaceFor(clientId);
       const effectiveTier = getPromptProfileSnapshot().effectiveTier;
       const useCustomAgent = !options.acpArgs?.length && usesCustomNarrativeAgent(effectiveTier);
-      const probeAppend = composeNarrativeSystemPromptAppend('', 'none', {
-        omitBuiltinWhenNoTools: effectiveTier === 'exclude_default',
-      });
+      // 模型探活会话一律不附带 systemPrompt.append（避免对官方协议帧产生无意义系统提示注入）。
       const createProbe = () =>
         activeTransport.createSession({
           cwd: workspaceDir,
-          systemPromptAppend: probeAppend,
+          systemPromptAppend: '',
         });
       const created = useCustomAgent
         ? await withNarrativeAgentLock(agentHostDir, async () => {
@@ -1714,7 +1721,11 @@ export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): Remo
             });
             return createProbe();
           })
-        : await createProbe();
+        : await (async () => {
+            removeWorkspaceNarrativeAgent(workspaceDir);
+            removeWorkspaceNarrativeAgent(agentHostDir);
+            return createProbe();
+          })();
       claimSessionOwner(created.sessionId, nodeOwner(clientId), true);
       try {
         await activeTransport.closeSession(created.sessionId);
@@ -2162,7 +2173,7 @@ export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): Remo
         const createTier = snapshotForCreate.effectiveTier;
         const useCustomAgent = !options.acpArgs?.length && usesCustomNarrativeAgent(createTier);
         const composedAppend = composeNarrativeSystemPromptAppend(customSystemPrompt, guardrailMode, {
-          omitBuiltinWhenNoTools: createTier === 'exclude_default',
+          omitBuiltin: shouldOmitBuiltinSystemPromptGuardrail(createTier, guardrailMode),
         });
         const created = useCustomAgent
           ? await withNarrativeAgentLock(agentHostDir, async () => {
@@ -2173,7 +2184,11 @@ export function createRemoteNodeRuntime(options: RemoteNodeRuntimeOptions): Remo
               });
               return activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
             })
-          : await activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
+          : await (async () => {
+              removeWorkspaceNarrativeAgent(workspaceDir);
+              removeWorkspaceNarrativeAgent(agentHostDir);
+              return activeTransport.createSession({ cwd: workspaceDir, systemPromptAppend: composedAppend });
+            })();
         checkAccount();
         sessionId = created.sessionId;
         recreated = true;

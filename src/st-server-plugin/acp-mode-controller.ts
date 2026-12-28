@@ -28,6 +28,8 @@ import {
   type NarrativeToolGuardrailMode,
 } from '../acp-driver/index.js';
 import {
+  shouldOmitBuiltinSystemPromptGuardrail,
+  type AcpPromptProfileTier,
   type NodePromptProfileSnapshot,
   type NodePromptProfileUpdateRequest,
 } from '../shared/prompt-profile.js';
@@ -1993,17 +1995,20 @@ export class AcpModeController {
     };
   }
 
-  /** 按当前节点有效档位与工具模式解析界面应展示的内置护栏文本（第三档 none 返回空串）。 */
+  /** 按当前节点有效档位与工具模式解析界面应展示的内置护栏文本（第一档全态与第三档 none 返回空串）。 */
   private resolveDisplayedGuardrailText(chatKey?: string): string {
     const guardrailMode = this.safeEffectiveToolGuardrailMode(chatKey);
     const profile = this.getCachedNodePromptProfile();
-    if (profile?.supported && profile.effectiveTier === 'exclude_default' && guardrailMode === 'none') {
-      return '';
-    }
     const managerWithGetter = this.manager as
-      | (AcpManagerLike & { getEffectivePromptTier?: () => string })
+      | (AcpManagerLike & { getEffectivePromptTier?: () => AcpPromptProfileTier })
       | null;
-    if (!profile && managerWithGetter?.getEffectivePromptTier?.() === 'exclude_default' && guardrailMode === 'none') {
+    let effectiveTier: AcpPromptProfileTier = 'official_default';
+    if (profile) {
+      effectiveTier = profile.supported ? profile.effectiveTier : 'narrative';
+    } else if (typeof managerWithGetter?.getEffectivePromptTier === 'function') {
+      effectiveTier = managerWithGetter.getEffectivePromptTier();
+    }
+    if (shouldOmitBuiltinSystemPromptGuardrail(effectiveTier, guardrailMode)) {
       return '';
     }
     return resolveNarrativeSystemPromptGuardrail(guardrailMode);

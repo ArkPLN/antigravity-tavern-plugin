@@ -51,6 +51,7 @@ export {
   ACP_NARRATIVE_AGENT_FILE_NAME,
   buildNarrativeAgentMarkdown,
   getWorkspaceNarrativeAgentPath,
+  removeWorkspaceNarrativeAgent,
   syncWorkspaceNarrativeAgent,
   withNarrativeAgentLock,
   ACP_AGENTS_MD_FILE_NAME,

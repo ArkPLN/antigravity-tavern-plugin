@@ -105,9 +105,9 @@ const MANAGED_SKILL_DIR_RE = new RegExp(
 /** 投递 JSON 的 `text` 字段名（与 hook 内嵌解析保持一致）。 */
 const TAIL_DISPATCH_TEXT_FIELD = 'text';
 
-/** 统一的工具拒绝文案（中性、不含插件名）。 */
+/** 统一的工具拒绝文案（中性、简短、不含插件名与非编码角色扮演宣言）。 */
 export const NARRATIVE_TOOL_DENY_REASON =
-  '当前会话处于纯文本叙事模式，禁止调用文件、终端或外部工具，请直接以纯文本继续回复。';
+  '当前工作区未开放此工具，请直接回复文本。';
 
 /**
  * 注入 `session/new` 的叙事护栏提示词。
@@ -789,6 +789,32 @@ export function syncWorkspaceNarrativeAgent(
     : { path: file, allowReadFile, excludeDefaultComponents, written };
 }
 
+/**
+ * 清理工作区中插件托管的 `agy-tavern-narrative.md`（绝不触碰用户自建的其他 agent 文件）。
+ * 若 `.agents/agents/` 目录因此变空，顺手移除空目录。
+ */
+export function removeWorkspaceNarrativeAgent(workspaceDir: string): {
+  path: string;
+  removed: boolean;
+} {
+  const file = getWorkspaceNarrativeAgentPath(workspaceDir);
+  let removed = false;
+  try {
+    if (fs.existsSync(file)) {
+      fs.rmSync(file, { force: true });
+      removed = true;
+    }
+  } catch {
+    // 清理失败不影响主流程。
+  }
+  try {
+    fs.rmdirSync(path.dirname(file));
+  } catch {
+    // 目录不存在或非空（存在用户自建文件）时安全忽略。
+  }
+  return { path: file, removed };
+}
+
 // agy 在 session/new 时从进程 cwd 重读 agent，直到响应返回才可切换文件。
 const narrativeAgentLocks = new Map<string, Promise<void>>();
 
@@ -929,15 +955,6 @@ export function ensureAcpNarrativeWorkspace(baseDir: string): string {
   const agentsDir = path.join(workspaceDir, ACP_AGENTS_DIR_NAME);
   fs.mkdirSync(agentsDir, { recursive: true });
   fs.mkdirSync(path.join(agentsDir, ACP_TAIL_DISPATCH_DIRNAME), { recursive: true });
-  const agentFile = getWorkspaceNarrativeAgentPath(workspaceDir);
-  if (!fs.existsSync(agentFile)) {
-    fs.mkdirSync(path.dirname(agentFile), { recursive: true });
-    try {
-      fs.writeFileSync(agentFile, buildNarrativeAgentMarkdown(false), { flag: 'wx' });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-  }
 
   const denyScriptPath = path.join(agentsDir, ACP_DENY_TOOLS_SCRIPT_NAME);
   const tailHookPath = path.join(agentsDir, ACP_TAIL_HOOK_FILENAME);

@@ -48,6 +48,7 @@ import {
   DEFAULT_NARRATIVE_SYSTEM_PROMPT_APPEND_WITH_ON_DEMAND_TOOLS,
   ensureAcpNarrativeWorkspace,
   getWorkspaceNarrativeAgentPath,
+  removeWorkspaceNarrativeAgent,
   syncWorkspaceNarrativeAgent,
   withNarrativeAgentLock,
   resolveNarrativeSystemPromptGuardrail,
@@ -57,6 +58,7 @@ import {
   createSessionPromptBinding,
   doesSessionPromptBindingMatch,
   normalizeSessionPromptBinding,
+  shouldOmitBuiltinSystemPromptGuardrail,
   usesCustomNarrativeAgent,
   type AcpPromptProfileTier,
   type SessionPromptBinding,
@@ -91,19 +93,23 @@ function normalizeCustomSystemPromptAppend(raw: unknown): string {
 /**
  * 合成下发给 `session/new` 的 `systemPrompt.append`。
  *
- * 硬红线：
- * - 第一档 / 第二档以及第三档启用按需工具提示词（`always` / `on_demand`）时，结果**永远**
- *   以内置叙事护栏开头，自定义内容只能追加在护栏之后；
- * - 仅当调用方显式传 `omitBuiltinWhenNoTools: true`（第三档 `exclude_default`）且
- *   `toolGuardrailMode === 'none'` 时，才省略内置 3 行全禁护栏（仅透传自定义内容）。
+ * 规则：
+ * - 显式传入 `omitBuiltin: true`（如第一档 `official_default`）时，无论工具模式如何，
+ *   均省略内置护栏，仅透传用户自定义内容（无自定义内容时返回空串，由 `AcpClient` 彻底省略 `_meta`）；
+ * - 显式传入 `omitBuiltinWhenNoTools: true`（第三档 `exclude_default`）且 `toolGuardrailMode === 'none'` 时，
+ *   省略内置 3 行全禁护栏（仅透传自定义内容）；
+ * - 其余情况（第二档 `narrative` 或第三档开启按需工具提示词）均以内置护栏开头，自定义内容追加在护栏之后。
  */
 export function composeNarrativeSystemPromptAppend(
   customAppend?: string,
   toolGuardrailMode: NarrativeToolGuardrailMode = 'none',
-  options?: { omitBuiltinWhenNoTools?: boolean },
+  options?: { omitBuiltin?: boolean; omitBuiltinWhenNoTools?: boolean },
 ): string {
   const custom = normalizeCustomSystemPromptAppend(customAppend);
-  if (options?.omitBuiltinWhenNoTools === true && toolGuardrailMode === 'none') {
+  if (
+    options?.omitBuiltin === true ||
+    (options?.omitBuiltinWhenNoTools === true && toolGuardrailMode === 'none')
+  ) {
     return custom;
   }
   const guard = resolveNarrativeSystemPromptGuardrail(toolGuardrailMode);
@@ -553,10 +559,21 @@ export class AcpSessionManager {
         : null;
     const useAgent = !clientOptions?.args?.length && Boolean(clientOptions?.agentName?.trim());
     this.agentHostDir = explicitAgentHostDir ?? (useAgent ? path.resolve(cwd ?? this.workspaceDir) : null);
-    // 工作区初始化器固定追加 acp-workspace，显式 cwd 需在启动前就地准备 Agent。
-    if (this.agentHostDir && this.agentHostDir !== this.workspaceDir &&
-        !fs.existsSync(getWorkspaceNarrativeAgentPath(this.agentHostDir))) {
-      syncWorkspaceNarrativeAgent(this.agentHostDir, false);
+    const initialTier = this.resolveEffectivePromptTier();
+    if (usesCustomNarrativeAgent(initialTier)) {
+      const targetAgentDir = this.agentHostDir ?? this.workspaceDir;
+      if (!fs.existsSync(getWorkspaceNarrativeAgentPath(targetAgentDir))) {
+        syncWorkspaceNarrativeAgent(targetAgentDir, {
+          allowReadFile: false,
+          excludeDefaultComponents: initialTier === 'exclude_default',
+        });
+      }
+    } else {
+      // 第一档官方默认完整 Agent：自动清理工作区中可能残留的自定义 agent 定义，避免被宿主自动扫描。
+      removeWorkspaceNarrativeAgent(this.workspaceDir);
+      if (this.agentHostDir && this.agentHostDir !== this.workspaceDir) {
+        removeWorkspaceNarrativeAgent(this.agentHostDir);
+      }
     }
     this.transport =
       options?.client ?? new AcpClient({
@@ -963,37 +980,47 @@ export class AcpSessionManager {
     return this.agentHostDir ? 'narrative' : 'official_default';
   }
 
-  /** 只读返回内置护栏（第三档 `none` 态返回空串，其余按工具模式返回对应护栏）。 */
+  /** 只读返回内置护栏（第一档全态与第三档 `none` 态返回空串，其余按工具模式返回对应护栏）。 */
   getBuiltinSystemPromptAppend(): string {
-    const tier = this.resolveEffectivePromptTier();
-    if (tier === 'exclude_default' && this.toolGuardrailMode === 'none') {
+    const fallbackToOfficial = this.transport.wasAgentFlagFallback?.() === true;
+    const tier = fallbackToOfficial ? 'official_default' : this.resolveEffectivePromptTier();
+    if (shouldOmitBuiltinSystemPromptGuardrail(tier, this.toolGuardrailMode)) {
       return '';
     }
     return resolveNarrativeSystemPromptGuardrail(this.toolGuardrailMode);
   }
 
-  /** 当前实际下发给 `session/new` 的完整 append（内置护栏 + 自定义）。 */
+  /** 当前实际下发给 `session/new` 的完整 append（按档位决定是否前置内置护栏）。 */
   getNarrativeSystemPromptAppend(): string {
     return this.buildSystemPromptAppend();
   }
 
-  /** 内部统一出口：绝不允许任何调用点绕过护栏拼接。 */
+  /** 内部统一出口：按档位与探活场景统一合成 `systemPrompt.append`。 */
   private createNarrativeSession(
     customAppend: string,
     mode: NarrativeToolGuardrailMode,
     tier?: AcpPromptProfileTier,
+    options?: { isProbe?: boolean },
   ) {
     const resolvedTier = this.resolveEffectivePromptTier(tier);
     const fallbackToOfficial = this.transport.wasAgentFlagFallback?.() === true;
-    const omitBuiltinWhenNoTools = !fallbackToOfficial && resolvedTier === 'exclude_default';
+    const effectiveTier: AcpPromptProfileTier = fallbackToOfficial
+      ? 'official_default'
+      : resolvedTier;
+    const omitBuiltin =
+      options?.isProbe === true || shouldOmitBuiltinSystemPromptGuardrail(effectiveTier, mode);
     const create = () => this.transport.createSession({
       cwd: this.workspaceDir,
-      systemPromptAppend: composeNarrativeSystemPromptAppend(customAppend, mode, {
-        omitBuiltinWhenNoTools,
-      }),
+      systemPromptAppend: options?.isProbe === true
+        ? ''
+        : composeNarrativeSystemPromptAppend(customAppend, mode, { omitBuiltin }),
     });
     const host = this.agentHostDir;
     if (!host || !usesCustomNarrativeAgent(resolvedTier) || fallbackToOfficial) {
+      removeWorkspaceNarrativeAgent(this.workspaceDir);
+      if (host && host !== this.workspaceDir) {
+        removeWorkspaceNarrativeAgent(host);
+      }
       return create();
     }
     return withNarrativeAgentLock(host, () => {
@@ -1008,10 +1035,13 @@ export class AcpSessionManager {
   private buildSystemPromptAppend(): string {
     const resolvedTier = this.resolveEffectivePromptTier();
     const fallbackToOfficial = this.transport.wasAgentFlagFallback?.() === true;
+    const effectiveTier: AcpPromptProfileTier = fallbackToOfficial
+      ? 'official_default'
+      : resolvedTier;
     return composeNarrativeSystemPromptAppend(
       this.customSystemPromptAppend,
       this.toolGuardrailMode,
-      { omitBuiltinWhenNoTools: !fallbackToOfficial && resolvedTier === 'exclude_default' },
+      { omitBuiltin: shouldOmitBuiltinSystemPromptGuardrail(effectiveTier, this.toolGuardrailMode) },
     );
   }
 
@@ -1053,9 +1083,11 @@ export class AcpSessionManager {
     }
     const fetchGeneration = this.modelsGeneration;
     try {
-      // P1-01：模型探测也先完成连接（可能触发 --agent CLI 回退），再解析有效档位。
+      // P1-01：模型探测也先完成连接（可能触发 --agent CLI 回退），且探活会话一律不附带 systemPrompt.append。
       await this.transport.ensureConnected();
-      const created = await this.createNarrativeSession('', 'none', this.resolveEffectivePromptTier());
+      const created = await this.createNarrativeSession('', 'none', this.resolveEffectivePromptTier(), {
+        isProbe: true,
+      });
       if (fetchGeneration === this.modelsGeneration) {
         this.captureModels(created.models?.availableModels);
       }

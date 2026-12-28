@@ -7,6 +7,8 @@
 
 export const NODE_PROMPT_PROFILE_VERSION = 1 as const;
 export const NODE_PROMPT_PROFILE_CAPABILITY_VERSION = 1 as const;
+/** 会话创建期提示词绑定契约版本（v2：第一档 official_default 彻底省略内置 systemPrompt.append，旧 v1 会话自动重建）。 */
+export const SESSION_PROMPT_BINDING_VERSION = 2 as const;
 export const NODE_PROMPT_PROFILE_FILE_NAME = 'node-prompt-profile.json';
 
 /** 官方 Agent 提示词档位（单一状态字段，杜绝双字段非法组合）。 */
@@ -117,6 +119,23 @@ export function isPromptProfileDegradedReason(
 /** 当前档位是否需要向 `agy acp` 传递 `--agent agy-tavern-narrative`。 */
 export function usesCustomNarrativeAgent(tier: AcpPromptProfileTier): boolean {
   return tier === 'narrative' || tier === 'exclude_default';
+}
+
+/**
+ * 当前档位与工具提示词组合下，是否应省略内置 `systemPrompt.append` 叙事护栏。
+ *
+ * - 第一档 `official_default`：一律省略（最贴近官方原生 `session/new` 协议帧，
+ *   工具仍由工作区 `PreToolUse` Hook 物理兜底，按需工具提示词通过 `AGENTS.md` / 原生 Skill 生效）；
+ * - 第二档 `narrative`：保留内置叙事护栏；
+ * - 第三档 `exclude_default`：未开工具提示词（`none`）时省略，开启工具提示词时保留读取引导护栏。
+ */
+export function shouldOmitBuiltinSystemPromptGuardrail(
+  tier: AcpPromptProfileTier,
+  toolGuardrailMode: PromptBindingGuardrailMode = 'none',
+): boolean {
+  if (tier === 'official_default') return true;
+  if (tier === 'exclude_default') return toolGuardrailMode === 'none';
+  return false;
 }
 
 export function getPromptAgentMode(tier: AcpPromptProfileTier): AcpPromptAgentMode {
@@ -486,7 +505,7 @@ export function createSessionPromptBinding(
   return {
     tier,
     toolGuardrailMode,
-    promptConfigVersion: NODE_PROMPT_PROFILE_VERSION,
+    promptConfigVersion: SESSION_PROMPT_BINDING_VERSION,
     allowedReadScopeDir,
     allowManagedSkills,
     ...(chatScopeKey ? { chatScopeKey } : {}),
@@ -516,7 +535,7 @@ export function doesSessionPromptBindingMatch(
 ): boolean {
   if (!binding) return false;
   if (binding.tier === 'unknown') return false;
-  if (binding.promptConfigVersion < NODE_PROMPT_PROFILE_VERSION) return false;
+  if (binding.promptConfigVersion < SESSION_PROMPT_BINDING_VERSION) return false;
   return (
     binding.tier === expectedTier &&
     binding.toolGuardrailMode === expectedGuardrailMode

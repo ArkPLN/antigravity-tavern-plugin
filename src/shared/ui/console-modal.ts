@@ -748,6 +748,7 @@ export const CONSOLE_PROMPTS_INFO_DOCS: Readonly<
   systemPrompt: Object.freeze([
     '放较长的常驻写作总纲、文风要求或整体规范，适合装 AGENTS 里放不下的长规则，同样长期置顶、不占聊天历史。',
     '注意：修改后不会立刻影响当前对话（也不破缓存）；需点「换新会话生效」（等同状态栏的「换新会话」，不删酒馆聊天记录）或开新聊天才会生效，换新后下一轮会重算一次缓存。',
+    '说明：第一档默认留空且不发送内置 systemPrompt.append；若在此处手动添加内容仍会通过 systemPrompt.append 发送，追求最稳可保持留空、优先用 AGENTS.md 或酒馆预设。',
   ]),
   tail: Object.freeze([
     '在 AI 动笔回复前的最后一刻再提醒一次，用来防走神、拉回节奏或纠正格式；点头部规则的「↗ 引用」可一键挂到这里。',
@@ -13973,15 +13974,23 @@ export function createConsoleModal(
 
   const renderPromptGuardBox = (): HTMLElement => {
     const hasEnabledTools = promptConfig ? getEnabledToolPrompts(promptConfig.toolPrompts).length > 0 : false;
+    const isTier1Omitted =
+      promptGuardrailTextKnown &&
+      !promptGuardrailText &&
+      (nodePromptProfile?.supported === true
+        ? nodePromptProfile.effectiveTier === 'official_default'
+        : !nodePromptProfile);
     const isTier3Omitted =
       nodePromptProfile?.supported === true &&
       nodePromptProfile.effectiveTier === 'exclude_default' &&
       !hasEnabledTools &&
       promptGuardrailTextKnown &&
       !promptGuardrailText;
-    const text = isTier3Omitted
-      ? '当前节点处于第三档（excludeDefaultComponents）且未启用按需工具提示词，已省略内置 3 行叙事护栏。'
-      : promptGuardrailText || CONSOLE_PROMPTS_GUARD_FALLBACK_TEXT;
+    const text = isTier1Omitted
+      ? '当前节点处于第一档（官方默认完整 Agent），已省略内置 systemPrompt.append（工具调用仍由工作区 PreToolUse Hook 物理兜底）。'
+      : isTier3Omitted
+        ? '当前节点处于第三档（excludeDefaultComponents）且未启用按需工具提示词，已省略内置 3 行叙事护栏。'
+        : promptGuardrailText || CONSOLE_PROMPTS_GUARD_FALLBACK_TEXT;
     return createNode(doc, 'div', 'agy-console-prompt-guard', text);
   };
 
@@ -14917,7 +14926,7 @@ export function createConsoleModal(
       officialHead,
       renderProfileSpecRows([
         { label: '启动方式', value: '不传 --agent（官方原生入口）', mono: true },
-        { label: '系统提示词', value: '完整保留官方 systemInstruction', tone: 'safe' },
+        { label: '系统提示词', value: '完整保留官方 systemInstruction · 默认不注入 systemPrompt.append', tone: 'safe' },
         { label: '工具声明', value: '保留官方完整工具集 · 本地 PreToolUse 按白名单拦截' },
       ]),
     );
@@ -14927,7 +14936,7 @@ export function createConsoleModal(
         doc,
         'p',
         'agy-console-profile-explain-text',
-        '原样保留官方完整系统提示词与工具清单，最贴近官方客户端形态、最稳；虽然首轮输入较高，但后续多轮会自动走前缀缓存。',
+        '原样保留官方完整系统提示词与工具清单，且不追加内置 systemPrompt.append，最贴近官方客户端形态、最稳；虽然首轮输入较高，但后续多轮会自动走前缀缓存。',
       ),
     );
     officialBtn.append(officialTech, officialExplain);
@@ -14959,7 +14968,7 @@ export function createConsoleModal(
       narrativeHead,
       renderProfileSpecRows([
         { label: '启动方式', value: '--agent agy-tavern-narrative', mono: true },
-        { label: '系统提示词', value: '保留官方默认组件与 systemInstruction', tone: 'warn' },
+        { label: '系统提示词', value: '保留官方默认组件与 systemInstruction · 追加内置 systemPrompt.append 护栏', tone: 'warn' },
         { label: '工具声明', value: '未开工具提示词时清空；开启按需读取时仅保留 read_file' },
       ]),
     );
@@ -14979,7 +14988,7 @@ export function createConsoleModal(
         tone: 'warn',
         title: '确认将节点「' + nodeLabel + '」切换到第二档（精简工具 Agent）？',
         alert:
-          '第二档通过 --agent agy-tavern-narrative 移除酒馆用不到的官方编程工具声明（参考实测约 2,010 tokens，保留官方默认系统提示词），请求形态与官方默认存在差异。',
+          '第二档通过 --agent agy-tavern-narrative 移除酒馆用不到的官方编程工具声明，并保留内置 systemPrompt.append 叙事护栏（参考实测约 2,010 tokens），请求形态与官方默认存在差异。',
         bullets: [
           {
             head: '风控提醒',
